@@ -36,6 +36,9 @@ pub enum Error {
     #[error("{0}")]
     DefaultNotFound(String),
 
+    #[error("{msg}")]
+    SelectResponse { msg: String, data: Vec<u8> },
+
     #[error("{0}")]
     Other(String),
 }
@@ -64,7 +67,10 @@ impl From<tidb_query_common::error::StorageError> for Error {
 
 impl From<tidb_query_common::error::EvaluateError> for Error {
     fn from(err: tidb_query_common::error::EvaluateError) -> Self {
-        Error::Other(err.to_string())
+        match err {
+            tidb_query_common::error::EvaluateError::SelectResponse { msg, data, .. } => Error::SelectResponse { msg, data },
+            other => Error::Other(other.to_string()),
+        }
     }
 }
 
@@ -148,6 +154,7 @@ impl ErrorCodeExt for Error {
             Error::MemoryQuotaExceeded => error_code::coprocessor::MEMORY_QUOTA_EXCEEDED,
             Error::InvalidMaxTsUpdate(_) => error_code::coprocessor::INVALID_MAX_TS_UPDATE,
             Error::DefaultNotFound { .. } => error_code::coprocessor::DEFAULT_NOT_FOUND,
+            Error::SelectResponse { .. } => error_code::coprocessor::EVAL,
             Error::Other(_) => error_code::UNKNOWN,
         }
     }

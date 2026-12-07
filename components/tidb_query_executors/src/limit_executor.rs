@@ -393,6 +393,16 @@ impl<Src: BatchExecutor> BatchExecutor for BatchLimitExecutor<Src> {
                 self.executed_in_limit_for_test = true;
             }
 
+            // A bounded child must never receive a zero-row scan request.
+            if self.is_src_scan_executor && self.remaining_rows == 0 {
+                return BatchExecuteResult {
+                    physical_columns: LazyBatchColumnVec::empty(),
+                    logical_rows: Vec::new(),
+                    warnings: EvalWarnings::default(),
+                    is_drained: Ok(BatchExecIsDrain::Drain),
+                };
+            }
+
             let mut result = self.src.next_batch(real_scan_rows).await;
 
             // Limit compute-volume proxy: number of rows observed from child.
