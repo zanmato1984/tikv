@@ -22,6 +22,15 @@ pub struct ChunkedVecSized<T: Sized> {
 }
 
 impl<T: Sized + Clone> ChunkedVecSized<T> {
+    /// Append a contiguous slice whose values are all present.
+    pub fn extend_valid_from_slice(&mut self, values: &[T])
+    where
+        T: Copy,
+    {
+        self.data.extend_from_slice(values);
+        self.bitmap.extend_ones(values.len());
+    }
+
     #[inline]
     fn get(&self, idx: usize) -> Option<&T> {
         assert!(idx < self.data.len());

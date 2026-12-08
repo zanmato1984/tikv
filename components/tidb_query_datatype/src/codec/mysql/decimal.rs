@@ -988,6 +988,28 @@ impl Decimal {
         }
     }
 
+    /// Return the complete working image for a typed Arrow handoff.
+    pub fn tiforth_words(&self) -> (bool, u8, u8, u8, [u32; 9]) {
+        (self.negative, self.int_cnt, self.frac_cnt, self.result_frac_cnt, self.word_buf)
+    }
+
+    /// Restore an already calculated value without rounding or normalizing.
+    pub fn from_tiforth_words(
+        negative: bool,
+        int_cnt: u8,
+        frac_cnt: u8,
+        result_frac_cnt: u8,
+        word_buf: [u32; 9],
+    ) -> Option<Self> {
+        if int_cnt > 81 || frac_cnt > 81 || result_frac_cnt > 81
+            || word_cnt!(int_cnt) + word_cnt!(frac_cnt) > WORD_BUF_LEN
+            || word_buf.iter().any(|&word| word >= WORD_BASE)
+        {
+            return None;
+        }
+        Some(Self { int_cnt, frac_cnt, result_frac_cnt, negative, word_buf })
+    }
+
     pub fn is_negative(&self) -> bool {
         self.negative
     }
