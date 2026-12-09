@@ -208,6 +208,14 @@ impl EvalWarnings {
         }
     }
 
+    /// Append already encoded warning details in their final order. The count
+    /// includes any details discarded before this merge.
+    pub fn merge_ordered(&mut self, count: usize, warnings: impl Iterator<Item = tipb::Error>) {
+        self.warning_cnt += count;
+        self.warnings
+            .extend(warnings.take(self.max_warning_cnt - self.warnings.len()));
+    }
+
     pub fn merge(&mut self, other: &mut EvalWarnings) {
         self.warning_cnt += other.warning_cnt;
         if self.warnings.len() >= self.max_warning_cnt {

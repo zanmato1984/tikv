@@ -32,12 +32,39 @@ pub mod interface;
 mod limit_executor;
 mod partition_top_n_executor;
 mod projection_executor;
+// The LOCATE host suite pins its own revision of the TiForth adapter modules
+// below (feature `tiforth-locate`, see tiforth/README.md).
+#[cfg_attr(feature = "tiforth-locate", path = "tiforth_locate_suite/runner/mod.rs")]
 pub mod runner;
 mod selection_executor;
 mod simple_aggr_executor;
 mod slow_hash_aggr_executor;
 mod stream_aggr_executor;
 mod table_scan_executor;
+#[cfg_attr(feature = "tiforth-locate", path = "tiforth_locate_suite/tiforth_bigint.rs")]
+mod tiforth_bigint;
+#[cfg_attr(feature = "tiforth-locate", path = "tiforth_locate_suite/tiforth_count/mod.rs")]
+mod tiforth_count;
+#[cfg(feature = "testexport")]
+#[cfg_attr(feature = "tiforth-locate", path = "tiforth_locate_suite/tiforth_count_test.rs")]
+pub mod tiforth_count_test;
+mod tiforth_memory;
+#[cfg_attr(feature = "tiforth-locate", path = "tiforth_locate_suite/tiforth_projection/mod.rs")]
+mod tiforth_projection;
+#[cfg(feature = "testexport")]
+#[cfg_attr(feature = "tiforth-locate", path = "tiforth_locate_suite/tiforth_projection_test/mod.rs")]
+pub mod tiforth_projection_test;
+mod tiforth_resolved;
+#[cfg(feature = "tiforth-locate")]
+#[path = "tiforth_locate_suite/tiforth_ordered_bigint.rs"]
+mod tiforth_ordered_bigint;
+#[cfg(feature = "tiforth-locate")]
+#[path = "tiforth_locate_suite/tiforth_ordered_selection/mod.rs"]
+mod tiforth_ordered_selection;
+#[cfg_attr(feature = "tiforth-locate", path = "tiforth_locate_suite/tiforth_selection/mod.rs")]
+mod tiforth_selection;
+#[cfg_attr(feature = "tiforth-locate", path = "tiforth_locate_suite/tiforth_stream/mod.rs")]
+mod tiforth_stream;
 mod top_n_executor;
 mod util;
 
