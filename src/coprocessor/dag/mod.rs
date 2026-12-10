@@ -16,6 +16,7 @@ use tidb_query_common::{
     storage,
     storage::{FindRegionResult, IntervalRange, RegionStorageAccessor},
 };
+use tidb_query_executors::runner::TiforthOptions;
 use tipb::{DagRequest, SelectResponse, StreamResponse};
 
 pub use self::storage_impl::TikvStorage;
@@ -44,6 +45,7 @@ where
     max_keys_read: Option<u64>,
     paging_size_bytes: Option<u64>,
     quota_limiter: Arc<QuotaLimiter>,
+    tiforth: TiforthOptions,
     _phantom: PhantomData<F>,
 }
 
@@ -66,6 +68,7 @@ where
         max_keys_read: Option<u64>,
         paging_size_bytes: Option<u64>,
         quota_limiter: Arc<QuotaLimiter>,
+        tiforth: impl Into<TiforthOptions>,
     ) -> Self {
         DagHandlerBuilder {
             req,
@@ -81,6 +84,7 @@ where
             max_keys_read,
             paging_size_bytes,
             quota_limiter,
+            tiforth: tiforth.into(),
             _phantom: PhantomData,
         }
     }
@@ -107,6 +111,7 @@ where
             self.max_keys_read,
             self.paging_size_bytes,
             self.quota_limiter,
+            self.tiforth,
         )?
         .into_boxed())
     }
@@ -173,6 +178,7 @@ impl BatchDagHandler {
         max_keys_read: Option<u64>,
         paging_size_bytes: Option<u64>,
         quota_limiter: Arc<QuotaLimiter>,
+        tiforth: impl Into<TiforthOptions>,
     ) -> Result<Self> {
         let extra_storage_accessor =
             extra_storage_accessor.map(ExtraTiKVStorageAccessor::from_store_accessor);
@@ -189,6 +195,7 @@ impl BatchDagHandler {
                 max_keys_read,
                 paging_size_bytes,
                 quota_limiter,
+                tiforth,
             )?,
             data_version,
         })
@@ -245,9 +252,7 @@ fn handle_qe_response(
             ErrorInner::Evaluate(EvaluateError::DeadlineExceeded) => Err(Error::DeadlineExceeded),
             ErrorInner::Evaluate(err) => {
                 let mut resp = Response::default();
-                let mut sel_resp = SelectResponse::default();
-                sel_resp.mut_error().set_code(err.code());
-                sel_resp.mut_error().set_msg(err.to_string());
+                let sel_resp = tidb_query_executors::runner::evaluation_response(&err);
                 resp.set_data(box_try!(sel_resp.write_to_bytes()));
                 resp.set_can_be_cached(can_be_cached);
                 resp.set_is_cache_hit(false);
@@ -279,8 +284,7 @@ fn handle_qe_stream_response(
             ErrorInner::Evaluate(err) => {
                 let mut resp = Response::default();
                 let mut s_resp = StreamResponse::default();
-                s_resp.mut_error().set_code(err.code());
-                s_resp.mut_error().set_msg(err.to_string());
+                s_resp.set_error(tidb_query_executors::runner::evaluation_condition(&err));
                 resp.set_data(box_try!(s_resp.write_to_bytes()));
                 Ok((Some(resp), true))
             }

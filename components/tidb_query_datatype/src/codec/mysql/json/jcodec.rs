@@ -237,35 +237,46 @@ impl<T: BufferWriter> JsonEncoder for T {}
 pub trait JsonDecoder: NumberDecoder {
     // `read_json` decodes value encoded by `write_json` before.
     fn read_json(&mut self) -> Result<Json> {
+        let value = self.read_json_ref()?;
+        Ok(Json::new(value.get_type(), value.value().to_vec()))
+    }
+
+    /// Read the same wire frame while borrowing its original payload.
+    fn read_json_ref(&mut self) -> Result<JsonRef<'_>> {
+        let frame_len = |size: u64, prefix: usize| -> Result<usize> {
+            usize::try_from(size).ok()
+                .and_then(|size| size.checked_add(prefix))
+                .ok_or_else(|| box_err!("BinaryJSON payload too large"))
+        };
         if self.bytes().is_empty() {
             return Err(box_err!("Cant read json from empty bytes"));
         }
         let tp: JsonType = self.read_u8()?.try_into()?;
         let value = match tp {
             JsonType::Object | JsonType::Array => {
-                let value = self.bytes();
-                let data_size = NumberCodec::decode_u32_le(&value[ELEMENT_COUNT_LEN..]) as usize;
-                self.read_bytes(data_size)?
+                let size = self.bytes().get(ELEMENT_COUNT_LEN..ELEMENT_COUNT_LEN + size_of::<u32>())
+                    .ok_or_else(|| -> Error { box_err!("Missing BinaryJSON container size") })?;
+                self.read_bytes(NumberCodec::decode_u32_le(size) as usize)?
             }
             JsonType::String => {
                 let value = self.bytes();
                 let (str_len, len_len) = NumberCodec::try_decode_var_u64(value)?;
-                self.read_bytes(str_len as usize + len_len)?
+                self.read_bytes(frame_len(str_len, len_len)?)?
             }
             JsonType::I64 | JsonType::U64 | JsonType::Double => self.read_bytes(NUMBER_LEN)?,
             JsonType::Literal => self.read_bytes(LITERAL_LEN)?,
             JsonType::Opaque => {
                 let value = self.bytes();
                 // the first byte of opaque stores the MySQL type code
-                let (opaque_bytes_len, len_len) = NumberCodec::try_decode_var_u64(&value[1..])?;
-                self.read_bytes(opaque_bytes_len as usize + len_len + 1)?
+                let (opaque_bytes_len, len_len) = NumberCodec::try_decode_var_u64(value.get(1..).ok_or_else(|| -> Error { box_err!("Missing BinaryJSON opaque type") })?)?;
+                self.read_bytes(frame_len(opaque_bytes_len, len_len + 1)?)?
             }
             JsonType::Date | JsonType::Datetime | JsonType::Timestamp => {
                 self.read_bytes(TIME_LEN)?
             }
             JsonType::Time => self.read_bytes(DURATION_LEN)?,
         };
-        Ok(Json::new(tp, Vec::from(value)))
+        Ok(JsonRef::new(tp, value))
     }
 }
 

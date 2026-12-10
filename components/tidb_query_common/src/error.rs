@@ -18,17 +18,32 @@ pub enum EvaluateError {
     #[error("{msg}")]
     Custom { code: i32, msg: String },
 
+    #[error("{msg}")]
+    CustomBytes { code: i32, msg: String, mysql_message: Vec<u8> },
+
+    /// A typed binding error already serialized to the SQL coprocessor response.
+    #[error("{msg}")]
+    SelectResponse { code: i32, msg: String, data: Vec<u8> },
+
     #[error("{0}")]
     Other(String),
 }
 
 impl EvaluateError {
+    pub fn mysql_message(&self) -> Option<&[u8]> {
+        match self {
+            Self::CustomBytes { mysql_message, .. } => Some(mysql_message),
+            _ => None,
+        }
+    }
+
     /// Returns the error code.
     pub fn code(&self) -> i32 {
         match self {
             EvaluateError::InvalidCharacterString { .. } => 1300,
             EvaluateError::DeadlineExceeded => 9007,
-            EvaluateError::Custom { code, .. } => *code,
+            EvaluateError::Custom { code, .. } | EvaluateError::CustomBytes { code, .. } => *code,
+            EvaluateError::SelectResponse { code, .. } => *code,
             EvaluateError::Other(_) => 10000,
         }
     }
@@ -80,7 +95,8 @@ impl ErrorCodeExt for EvaluateError {
             EvaluateError::InvalidCharacterString { .. } => {
                 error_code::coprocessor::INVALID_CHARACTER_STRING
             }
-            EvaluateError::Custom { .. } => error_code::coprocessor::EVAL,
+            EvaluateError::Custom { .. } | EvaluateError::CustomBytes { .. } => error_code::coprocessor::EVAL,
+            EvaluateError::SelectResponse { .. } => error_code::coprocessor::EVAL,
             EvaluateError::Other(_) => error_code::UNKNOWN,
         }
     }
