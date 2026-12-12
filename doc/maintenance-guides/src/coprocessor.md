@@ -22,6 +22,46 @@ It is a read-heavy hot path and directly impacts query latency.
 - execute in read pool
 - collect stats and emit response
 
+### Experimental grouped COUNT memory
+
+The experimental `server.end-point-enable-tiforth-projection` option enables
+the signed BIGINT column, less-than and Boolean AND bindings in an unpaged
+unary TableScan → Projection DAG. The endpoint supplies its memory quota for
+Arrow buffers. Unsupported complete projections run on the native executor.
+The default is off.
+
+The independent, default-off `server.end-point-enable-tiforth-selection`
+option accepts a unary TableScan → Selection with one bound signed BIGINT
+less-than between columns. The native scan and result encoder retain their
+physical columns. One BP task filters the scan’s logical rows, borrows its
+survivor runs and returns their physical offsets in scan order. Its Arrow
+input and predicate buffers use the same endpoint memory quota. Unsupported
+bindings, composed DAGs and paging use native execution.
+
+When the shared scalar catalog declines a bound call, the adapter hands the
+unchanged Selection or Projection descriptor to TiKV's native executor. A
+failure after execution begins follows the normal error path. The LOCATE
+adapter delivers warnings from a warning-only scan, Selection and Projection
+as batches, with Selection before Projection for each row. Reads with possible
+terminal errors keep their delivery boundary.
+
+With `server.end-point-enable-tiforth-count` (off by default), an unpaged
+unary DAG consisting of a table scan followed by hash aggregation can run
+`COUNT(k) GROUP BY k` with TiForth. The key must be a non-null signed BIGINT
+column; DISTINCT, other aggregate functions, and intermediate output channels
+stay on the native path.
+
+The endpoint passes its existing shared `MemoryQuota` into the DAG; this is not
+the CPU/I/O limiter or a new account per request. The ordinary admission guard
+still covers the request estimate. Separately, each TiForth backing block
+reserves its bytes before physical allocation with the TiKV allocator. The
+block keeps its reservation until its final owner drops, even on another
+thread after the request completes. A refusal terminates this execution;
+only plans rejected *before selection* use the native executor. This accounts
+for TiForth's input keys, group table and Arrow output, not all TiKV scan or
+response-encoding memory.
+`tikv_coprocessor_executor_count{type="batch_tiforth_count"}` counts selections.
+
 ### Batched unary result merging
 
 - Unary handlers return `Result<HandlerOutput>`. Response data is either ready

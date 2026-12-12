@@ -1,0 +1,383 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! Transitional TiKV column codecs around the request's one compiled BP pipe.
+mod binary;
+mod bind;
+mod column_values;
+mod dual;
+pub(crate) mod resolved;
+use std::sync::Arc;
+
+use arrow_array::{Array, BinaryArray, BooleanArray, Decimal128Array, Decimal256Array, Int64Array, RecordBatch};
+use arrow_schema::{ArrowError, DataType, Schema};
+use async_trait::async_trait;
+pub(crate) use binary::BinaryLocate;
+pub(crate) use bind::Plan;
+use broken_pipeline::{
+    PipeOperator,
+    traits::arrow::{ArrowTypes, Batch},
+};
+pub(crate) use dual::bind_dual_locate;
+use tidb_query_common::{Result, error::Error, storage::IntervalRange};
+use tidb_query_datatype::codec::{
+    batch::{LazyBatchColumn, LazyBatchColumnVec},
+    data_type::{ChunkedVec, ChunkedVecSized, VectorValue},
+};
+use tiforth_memory::HostMemory;
+use tiforth_operator::projection::Projection as ProjectionOperator;
+use tiforth_types::{DecimalIntermediateLayout, binary_json::JsonEncoding};
+use tipb::FieldType;
+
+use crate::{
+    interface::*,
+    tiforth_bigint::input_column,
+    tiforth_stream::{
+        Delivery, Fragment,
+        locate::{LocateFragment, LocateTypes},
+    },
+};
+
+enum BoundPipe {
+    Projection(ProjectionOperator<ArrowTypes>),
+    Locate(ProjectionOperator<LocateTypes>),
+    Dual(dual::DualProjection),
+}
+
+impl BoundPipe {
+    fn name(&self) -> &str {
+        match self {
+            Self::Projection(op) => op.name(),
+            Self::Locate(op) => op.name(),
+            Self::Dual(op) => op.name(),
+        }
+    }
+
+    fn open(self) -> std::result::Result<ProjectionFragment, ArrowError> {
+        Ok(match self {
+            Self::Projection(op) => ProjectionFragment::General(Fragment::new(Arc::new(op))?),
+            Self::Locate(op) => ProjectionFragment::Locate(LocateFragment::new(op)?),
+            Self::Dual(op) => ProjectionFragment::General(Fragment::new(Arc::new(op))?),
+        })
+    }
+}
+
+enum ProjectionFragment {
+    General(Fragment),
+    Locate(LocateFragment),
+}
+
+impl ProjectionFragment {
+    fn push(
+        &mut self,
+        page: Option<Batch>,
+        last: bool,
+    ) -> std::result::Result<Delivery, ArrowError> {
+        match self {
+            Self::General(fragment) => fragment.push(page, last),
+            Self::Locate(fragment) => fragment.push(page, last),
+        }
+    }
+}
+
+fn diagnostic(error: impl std::fmt::Display) -> Error {
+    other_err!("TiForth projection: {}", error)
+}
+
+impl Plan {
+    pub(crate) fn build<Src: BatchExecutor>(
+        self,
+        src: Src,
+        _id: &str,
+    ) -> Result<ProjectionExec<Src>> {
+        debug_assert_eq!(
+            self.pipe.name(),
+            "projection"
+        );
+        #[cfg(feature = "testexport")]
+        let observer = crate::tiforth_projection_test::lookup(_id);
+        #[cfg(feature = "testexport")]
+        if let Some(watch) = &observer {
+            watch.lock().unwrap().opens.push(self.pipe.name().into());
+        }
+        let pipe = self.pipe;
+        #[cfg(feature = "testexport")]
+        let pipe = match pipe {
+            BoundPipe::Dual(mut dual) => {
+                dual.observe(observer.clone());
+                BoundPipe::Dual(dual)
+            }
+            other => other,
+        };
+        Ok(ProjectionExec {
+            src,
+            input: self.input,
+            slots: self.slots,
+            typed: self.typed,
+            binary: self.binary,
+            dual_binary: self.dual_binary,
+            result: self.result,
+            memory: self.memory,
+            fragment: pipe.open().map_err(diagnostic)?,
+            #[cfg(feature = "testexport")]
+            observer,
+        })
+    }
+}
+
+pub(crate) struct ProjectionExec<Src> {
+    src: Src,
+    input: Arc<Schema>,
+    slots: Vec<usize>,
+    typed: Option<resolved::TypedInputs>,
+    binary: Option<Box<binary::BinaryInput>>,
+    dual_binary: Option<Box<[binary::BinaryInput; 2]>>,
+    result: Vec<FieldType>,
+    memory: HostMemory,
+    fragment: ProjectionFragment,
+    #[cfg(feature = "testexport")]
+    observer: Option<crate::tiforth_projection_test::Observer>,
+}
+
+fn integer_column(
+    len: usize,
+    values: impl Iterator<Item = Option<i64>>,
+) -> LazyBatchColumn {
+    let mut output = ChunkedVecSized::with_capacity(len);
+    for value in values {
+        output.push(value);
+    }
+    VectorValue::Int(output).into()
+}
+
+fn output_columns(page: &RecordBatch) -> Result<LazyBatchColumnVec> {
+    page.columns()
+        .iter()
+        .zip(page.schema_ref().fields())
+        .map(|(column, field)| {
+            let output = match column.data_type() {
+                DataType::Int64 => {
+                    let array = column.as_any().downcast_ref::<Int64Array>().unwrap();
+                    integer_column(array.len(), array.iter())
+                }
+                DataType::UInt64 => {
+                    let array = column.as_any().downcast_ref::<arrow_array::UInt64Array>().unwrap();
+                    integer_column(array.len(), array.iter().map(|value| value.map(|n| n as i64)))
+                }
+                // TiKV's native result encoder expects Boolean results in BIGINT slots.
+                DataType::Boolean => {
+                    let array = column.as_any().downcast_ref::<BooleanArray>().unwrap();
+                    integer_column(array.len(), array.iter().map(|value| value.map(i64::from)))
+                }
+                DataType::FixedSizeBinary(_) => {
+                    if !DecimalIntermediateLayout::from_arrow_field(field).map_err(diagnostic)?
+                        .is_some_and(|(layout, _)| layout == DecimalIntermediateLayout::Words)
+                    {
+                        return Err(diagnostic("unexpected working DECIMAL output"));
+                    }
+                    let array = column.as_any().downcast_ref::<arrow_array::FixedSizeBinaryArray>()
+                        .ok_or_else(|| diagnostic("unexpected working DECIMAL array"))?;
+                    return column_values::write_decimal_intermediate(array);
+                }
+                DataType::Decimal128(..) => {
+                    let array = column.as_any().downcast_ref::<Decimal128Array>().unwrap();
+                    return column_values::write_decimal(array);
+                }
+                DataType::Decimal256(..) => {
+                    let array = column.as_any().downcast_ref::<Decimal256Array>().unwrap();
+                    return column_values::write_decimal(array);
+                }
+                DataType::Binary => {
+                    let array = column.as_any().downcast_ref::<BinaryArray>().unwrap();
+                    if JsonEncoding::from_arrow_field(field).map_err(diagnostic)?.is_some() {
+                        return column_values::write_json(array);
+                    }
+                    let mut bytes =
+                        tidb_query_datatype::codec::data_type::ChunkedVecBytes::with_capacity(
+                            array.len(),
+                        );
+                    for value in array {
+                        bytes.push(value.map(<[u8]>::to_vec));
+                    }
+                    VectorValue::Bytes(bytes).into()
+                }
+                _ => return Err(diagnostic("unexpected projection result type")),
+            };
+            Ok(output)
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Into::into)
+}
+
+impl<Src: BatchExecutor> ProjectionExec<Src> {
+    fn project(
+        &mut self,
+        columns: &mut LazyBatchColumnVec,
+        rows: &[usize],
+        drained: BatchExecIsDrain,
+    ) -> Result<LazyBatchColumnVec> {
+        if drained == BatchExecIsDrain::PagingDrain {
+            return Err(diagnostic("paged scan in unary projection"));
+        }
+        let last = drained == BatchExecIsDrain::Drain;
+        let input: Option<Batch> = if rows.is_empty() {
+            None
+        } else {
+            let arrays = if let Some(typed) = &mut self.typed {
+                typed.arrays(columns, rows, &self.input, &self.memory)?
+            } else if let Some(binary) = &mut self.binary {
+                vec![binary.read(&mut columns[self.slots[0]], rows, &self.memory)?]
+            } else if let Some(bytes) = &mut self.dual_binary {
+                vec![
+                    bytes[0].read(&mut columns[self.slots[0]], rows, &self.memory)?,
+                    bytes[1].read(&mut columns[self.slots[1]], rows, &self.memory)?,
+                    input_column(
+                        &columns[self.slots[2]],
+                        rows,
+                        self.input.field(2).is_nullable(),
+                        &self.memory,
+                        "TiForth LOCATE start",
+                    )?,
+                ]
+            } else {
+                self.input
+                    .fields()
+                    .iter()
+                    .zip(&self.slots)
+                    .map(|(f, &slot)| {
+                        input_column(
+                            &columns[slot],
+                            rows,
+                            f.is_nullable(),
+                            &self.memory,
+                            "TiForth projection",
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
+            // A NOT NULL field that stores a NULL is relaxed on this page; the
+            // bound Projection rejects such a NULL at its input.
+            let schema = resolved::observed_schema(&self.input, &arrays);
+            Some(Arc::new(
+                RecordBatch::try_new_with_options(
+                    schema,
+                    arrays,
+                    &arrow_array::RecordBatchOptions::new().with_row_count(Some(rows.len())),
+                ).map_err(diagnostic)?,
+            ))
+        };
+        let pushed = self.fragment.push(input, last);
+        if let Some(error) = self.typed.as_ref().and_then(|typed| typed.take_error()) {
+            return Err(error);
+        }
+        let mut output = pushed.map_err(diagnostic)?;
+        if output.pages.len() > 1 {
+            return Err(diagnostic("multiple BP outputs for one projection input"));
+        }
+        let page = output.pages.pop();
+        if page.as_ref().map_or(0, |p| p.num_rows()) != rows.len() {
+            return Err(diagnostic("BP projection output row count changed"));
+        }
+        #[cfg(feature = "testexport")]
+        if let Some(observer) = &self.observer {
+            let mut stats = observer.lock().unwrap();
+            if let Some(page) = &page {
+                stats.pages.push((page.num_rows(), last));
+                if stats.arrow_types.is_empty() {
+                    stats.arrow_types = page
+                        .columns()
+                        .iter()
+                        .map(|col| col.data_type().clone())
+                        .collect();
+                    stats.arrow_nullable = page
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|f| f.is_nullable())
+                        .collect();
+                    stats.shared_columns = (0..page.num_columns())
+                        .flat_map(|i| {
+                            (i + 1..page.num_columns()).filter_map(move |j| {
+                                Arc::ptr_eq(page.column(i), page.column(j)).then_some((i, j))
+                            })
+                        })
+                        .collect();
+                }
+            }
+            stats.finishes += usize::from(output.finished);
+        }
+        match page {
+            Some(page) => output_columns(&page),
+            None => Ok(LazyBatchColumnVec::empty()),
+        }
+    }
+}
+
+#[async_trait]
+impl<Src: BatchExecutor> BatchExecutor for ProjectionExec<Src> {
+    type StorageStats = Src::StorageStats;
+
+    fn schema(&self) -> &[FieldType] {
+        &self.result
+    }
+    fn intermediate_schema(&self, index: usize) -> Result<&[FieldType]> {
+        self.src.intermediate_schema(index)
+    }
+    fn consume_and_fill_intermediate_results(
+        &mut self,
+        results: &mut [Vec<BatchExecuteResult>],
+    ) -> Result<()> {
+        self.src.consume_and_fill_intermediate_results(results)
+    }
+    async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
+        // The parent's bounded request is safe as long as this projection
+        // cannot overtake a condition from the next input row.
+        let requested = scan_rows.min(crate::runner::BATCH_MAX_SIZE);
+        let demand = self
+            .typed
+            .as_ref()
+            .map_or(requested, |plan| plan.child_demand(requested));
+        #[cfg(feature = "testexport")]
+        if let Some(watch) = &self.observer {
+            watch.lock().unwrap().child_demands.push(demand);
+        }
+        let mut child = self.src.next_batch(demand).await;
+        let result = child.is_drained.and_then(|drained| {
+            self.project(&mut child.physical_columns, &child.logical_rows, drained)
+                .map(|cols| (cols, drained))
+        });
+        let (columns, status) = match result {
+            Ok((columns, drained)) => (columns, Ok(drained)),
+            Err(e) => (LazyBatchColumnVec::empty(), Err(e)),
+        };
+        if let Some(typed) = &self.typed {
+            typed.take_warnings(&mut child.warnings);
+        }
+        BatchExecuteResult {
+            logical_rows: (0..columns.rows_len()).collect(),
+            physical_columns: columns,
+            is_drained: status,
+            warnings: child.warnings,
+        }
+    }
+    fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
+        self.src.collect_exec_stats(dest)
+    }
+    fn collect_storage_stats(&mut self, dest: &mut Self::StorageStats) {
+        self.src.collect_storage_stats(dest)
+    }
+    fn peek_scanned_rows_sum(&self) -> usize {
+        self.src.peek_scanned_rows_sum()
+    }
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        self.src.peek_scanned_bytes_sum()
+    }
+    fn take_scanned_range(&mut self) -> IntervalRange {
+        self.src.take_scanned_range()
+    }
+    fn can_be_cached(&self) -> bool {
+        self.src.can_be_cached()
+    }
+}
+
+#[cfg(test)]
+pub(crate) use binary::locate_projection;

@@ -1,0 +1,205 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+use arrow_schema::{DataType, Field};
+use tidb_query_common::Result;
+use tidb_query_datatype::{
+    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp, builder::FieldTypeBuilder,
+};
+use tiforth_functions::aggregate::{CountArgument, CountMode};
+use tiforth_operator::UnsupportedOperator;
+use tipb::{AggFunctionMode, Aggregation, Expr, ExprType, FieldType};
+
+use super::{CountPlan, column_offset};
+use crate::tiforth_resolved::{attempt, operator_error};
+
+fn count_argument(expr: &Expr, key: usize, fields: &[Field]) -> Option<CountArgument> {
+    match expr.get_children() {
+        [] => Some(CountArgument::Rows),
+        [arg] if arg.get_tp() == ExprType::Null && arg.get_children().is_empty() => {
+            Some(CountArgument::Null)
+        }
+        [arg]
+            if matches!(arg.get_tp(), ExprType::Int64 | ExprType::Uint64)
+                && arg.get_val().len() == 8
+                && arg.get_children().is_empty() =>
+        {
+            Some(CountArgument::Rows)
+        }
+        [arg] => {
+            let slot = column_offset(arg)?;
+            if slot == key {
+                Some(CountArgument::Column(0))
+            } else if !fields.get(slot)?.is_nullable() {
+                // The original bound field proves a non-NULL contribution.
+                Some(CountArgument::Rows)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn bind(
+    agg: &Aggregation,
+    native: &[FieldType],
+    id: &str,
+    field_type: impl Fn(&FieldType) -> Option<(DataType, bool)>,
+) -> Result<Option<CountPlan>> {
+    if agg.get_streamed()
+        || agg.has_child()
+        || !agg.get_rpn_group_by().is_empty()
+        || !agg.get_rpn_agg_func().is_empty()
+    {
+        return Ok(None);
+    }
+    // This adapter selects the COUNT-specific native carrier. DECIMAL
+    // partial aggregation keeps the native SUM/AVG output field ordering.
+    if agg.get_agg_func().iter().any(|expr| {
+        matches!(expr.get_tp(), ExprType::Sum | ExprType::Avg)
+            && expr.get_field_type().as_accessor().tp() == FieldTypeTp::NewDecimal
+    }) {
+        return Ok(None);
+    }
+    let Some(groups) = agg
+        .get_group_by()
+        .iter()
+        .map(column_offset)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    let Some(fields) = native
+        .iter()
+        .enumerate()
+        .map(|(slot, f)| {
+            let (ty, nullable) = field_type(f)?;
+            Some(Field::new(format!("col_{slot}"), ty, nullable))
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    attempt(id);
+    #[cfg(feature = "testexport")]
+    if let Some(witness) = crate::tiforth_projection_test::lookup(id) {
+        witness.lock().unwrap().count_bind_attempts += 1;
+    }
+    let reject = |reason| operator_error(id, UnsupportedOperator::new("hash_agg", reason));
+    let [key] = groups.as_slice() else {
+        return Err(reject("this native adapter requires a single group slot"));
+    };
+    let key = *key;
+    let key_field = fields
+        .get(key)
+        .ok_or_else(|| reject("group slot is out of bounds"))?;
+    let key_nullable = key_field.is_nullable();
+    if key_field.data_type() != &DataType::Int64 {
+        return Err(operator_error(
+            id,
+            UnsupportedOperator::new("grouped-count", "a grouping key other than signed Int64"),
+        ));
+    }
+    let aggregates = agg.get_agg_func();
+    let mut slots = Vec::with_capacity(aggregates.len() + 1);
+    let mut schema = Vec::with_capacity(aggregates.len() + 1);
+    let mut count = None;
+    for expr in aggregates {
+        let mode = match expr.get_agg_func_mode() {
+            AggFunctionMode::CompleteMode => CountMode::Complete,
+            AggFunctionMode::Partial1Mode => CountMode::Partial1,
+            _ => return Err(reject("aggregate phase uses another native carrier")),
+        };
+        if expr.get_has_distinct() || !expr.get_order_by().is_empty() {
+            return Err(reject("aggregate modifiers require another native carrier"));
+        }
+        match expr.get_tp() {
+            ExprType::Count => {
+                let argument = count_argument(expr, key, &fields)
+                    .ok_or_else(|| reject("COUNT argument is outside the input carrier"))?;
+                if let Some((prior, prior_mode)) = count {
+                    let same_count = prior == argument
+                        || (!key_nullable
+                            && prior != CountArgument::Null
+                            && argument != CountArgument::Null);
+                    if !same_count || prior_mode != mode {
+                        return Err(reject(
+                            "different COUNT calls require independent result fields",
+                        ));
+                    }
+                } else {
+                    count = Some((argument, mode));
+                }
+                // Equivalent calls share a subtotal while retaining their
+                // independent native output ordinals and declared fields.
+                slots.push(0);
+                let declared = expr.get_field_type();
+                if declared.as_accessor().tp() == FieldTypeTp::LongLong
+                    && !declared.as_accessor().is_unsigned()
+                {
+                    schema.push(declared.clone());
+                } else {
+                    schema.push(
+                        FieldTypeBuilder::new()
+                            .tp(FieldTypeTp::LongLong)
+                            .flag(FieldTypeFlag::UNSIGNED)
+                            .build(),
+                    );
+                }
+            }
+            ExprType::First if matches!(expr.get_children(), [arg] if column_offset(arg) == Some(key)) =>
+            {
+                slots.push(1);
+                schema.push(expr.get_field_type().clone());
+            }
+            _ => {
+                return Err(reject(
+                    "native HashAgg call cannot be represented by the current input carrier",
+                ));
+            }
+        }
+    }
+    let (argument, mode) = count.ok_or_else(|| reject("expected a COUNT"))?;
+    slots.push(1);
+    schema.push(native[key].clone());
+    Ok(Some(CountPlan {
+        key,
+        key_nullable,
+        argument,
+        mode,
+        slots,
+        schema,
+        #[cfg(feature = "testexport")]
+        observer: crate::tiforth_projection_test::lookup(id),
+    }))
+}
+
+#[cfg(feature = "testexport")]
+pub(super) fn observe_handoff(
+    observer: &Option<crate::tiforth_projection_test::Observer>,
+    columns: &tidb_query_datatype::codec::batch::LazyBatchColumnVec,
+    drained: bool,
+) {
+    use tidb_query_datatype::codec::{
+        batch::LazyBatchColumn,
+        data_type::{ChunkRef, VectorValue},
+    };
+    let Some(observer) = observer else {
+        return;
+    };
+    let mut trace = observer.lock().unwrap();
+    let n = columns.rows_len();
+    if n > 0 {
+        let value = |slot: usize, i: usize| match &columns[slot] {
+            LazyBatchColumn::Decoded(VectorValue::Int(values)) => {
+                values.get_option_ref(i).copied()
+            }
+            _ => panic!("unexpected grouped COUNT handoff column"),
+        };
+        trace
+            .count_key_rows
+            .push((0..n).map(|i| [value(0, i), value(1, i)]).collect());
+        trace.pages.push((n, drained));
+    }
+    trace.finishes += usize::from(drained);
+}
