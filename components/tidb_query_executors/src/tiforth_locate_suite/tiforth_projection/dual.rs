@@ -1,0 +1,261 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! The two stored-operand binary LOCATE calls in one native Projection.
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_schema::{ArrowError, DataType, Field, Schema};
+use broken_pipeline::{
+    OpOutput, PipeOperator, TaskContext,
+    traits::arrow::{ArrowTypes, Batch},
+};
+use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp, expr::EvalConfig};
+use tiforth_functions::scalar::{BatchResult, BoundCall, CallArg, CallOptions, ResultType};
+use tiforth_memory::HostMemory;
+use tiforth_types::{
+    BatchView, LogicalField, LogicalSchema, OccurrenceSelection, RecordBatchLayout, SqlType,
+    mysql::FieldPurpose,
+};
+use tikv_util::memory::MemoryQuota;
+use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
+
+use super::{
+    BoundPipe, Plan,
+    binary::{BinaryInput, binary_field},
+};
+use crate::tiforth_bigint::{column_offset, signed_type};
+
+const SIGNATURES: [&str; 2] = ["Locate2Args", "Locate3Args"];
+
+fn operands(call: &Expr, signature: ScalarFuncSig, count: usize) -> Option<&[Expr]> {
+    (call.get_tp() == ExprType::ScalarFunc
+        && call.get_sig() == signature
+        && call.get_val().is_empty()
+        && call.get_children().len() == count)
+        .then(|| call.get_children())
+}
+
+fn nullable(field: &FieldType) -> bool {
+    !field.as_accessor().flag().contains(FieldTypeFlag::NOT_NULL)
+}
+
+fn start_type(field: &FieldType) -> Option<SqlType> {
+    let info = field.as_accessor();
+    // Only a signed MEDIUMINT with a declared width takes this path.
+    // Stricter than the entry, which would accept flen -1; kept on purpose.
+    if info.tp() != FieldTypeTp::Int24 || info.is_unsigned() || info.flen() < 0 {
+        return None;
+    }
+    crate::tiforth_field::sql_type(field, FieldPurpose::InputColumn).ok()
+}
+
+pub(crate) fn bind_dual_locate(
+    desc: &Projection,
+    input: &[FieldType],
+    quota: Arc<MemoryQuota>,
+    config: Arc<EvalConfig>,
+) -> Option<Plan> {
+    if desc.has_child() || !desc.get_rpn_exprs().is_empty() {
+        return None;
+    }
+    let [two, three] = desc.get_exprs() else {
+        return None;
+    };
+    let pair = operands(two, ScalarFuncSig::Locate2Args, 2)?;
+    let args = operands(three, ScalarFuncSig::Locate3Args, 3)?;
+    if pair != &args[..2] {
+        return None;
+    }
+    let slots = [
+        column_offset(&args[0])?,
+        column_offset(&args[1])?,
+        column_offset(&args[2])?,
+    ];
+    let native = [
+        input.get(slots[0])?,
+        input.get(slots[1])?,
+        input.get(slots[2])?,
+    ];
+    let declared = [
+        args[0].get_field_type(),
+        args[1].get_field_type(),
+        args[2].get_field_type(),
+    ];
+    let binary = binary_field(native[0])?;
+    if (0..2).any(|i| {
+        binary_field(native[i]) != Some(binary)
+            || binary_field(declared[i]) != Some(binary)
+            || native[i].get_flen() != declared[i].get_flen()
+    }) || (0..3).any(|i| nullable(native[i]) != nullable(declared[i]))
+        || slots[0] == slots[1]
+    {
+        return None;
+    }
+    let start = start_type(native[2])?;
+    if start_type(declared[2])? != start {
+        return None;
+    }
+    let (bytes, collation) = binary;
+    let types = [bytes, bytes, start];
+    let arguments = std::array::from_fn::<_, 3, _>(|i| ResultType {
+        sql_type: types[i],
+        nullable: nullable(native[i]),
+    });
+    let options = CallOptions::Collation(collation);
+    let calls = [
+        crate::tiforth_resolved::bind(SIGNATURES[0], &arguments[..2], options).ok()?,
+        crate::tiforth_resolved::bind(SIGNATURES[1], &arguments, options).ok()?,
+    ];
+    if calls.iter().any(|call| !call.supports_batch()) {
+        return None;
+    }
+    let outputs = [two.get_field_type(), three.get_field_type()];
+    for (field, call) in outputs.into_iter().zip(&calls) {
+        let (ty, is_nullable) = signed_type(field)?;
+        if call.result_type().sql_type != ty
+            || call.result_type().nullable != is_nullable
+            || field.get_decimal() != 0
+            || !field.as_accessor().flag().contains(FieldTypeFlag::BINARY)
+            || field.get_charset() != "binary"
+            || field.get_collate() != native[0].get_collate()
+        {
+            return None;
+        }
+    }
+    let names = ["needle", "haystack", "start"];
+    let fields: [LogicalField<'_>; 3] = std::array::from_fn(|i| LogicalField {
+        id: slots[i] as u64,
+        name: names[i],
+        sql_type: types[i],
+        nullable: arguments[i].nullable,
+    });
+    let logical = LogicalSchema::new(&fields, [0; 32]).ok()?;
+    let memory = crate::tiforth_memory::host_memory(quota);
+    let output = Arc::new(Schema::new(
+        outputs
+            .into_iter()
+            .zip(["out_0", "out_1"])
+            .map(|(field, name)| Field::new(name, DataType::Int64, nullable(field)))
+            .collect::<Vec<_>>(),
+    ));
+    let pipe = DualProjection {
+        calls,
+        #[cfg(feature = "testexport")]
+        slots,
+        layout: RecordBatchLayout::new(logical),
+        output,
+        memory: memory.clone(),
+        #[cfg(feature = "testexport")]
+        observer: None,
+    };
+    Some(Plan {
+        input: Arc::new(Schema::new(vec![
+            Field::new(names[0], DataType::Binary, arguments[0].nullable),
+            Field::new(names[1], DataType::Binary, arguments[1].nullable),
+            Field::new(names[2], DataType::Int64, arguments[2].nullable),
+        ])),
+        slots: slots.to_vec(),
+        result: outputs.into_iter().cloned().collect(),
+        binary: None,
+        typed: None,
+        dual_binary: Some(Box::new([
+            BinaryInput::new(native[0].clone(), config.clone()),
+            BinaryInput::new(native[1].clone(), config),
+        ])),
+        pipe: BoundPipe::Dual(pipe),
+        memory,
+    })
+}
+
+pub(super) struct DualProjection {
+    calls: [BoundCall; 2],
+    #[cfg(feature = "testexport")]
+    slots: [usize; 3],
+    layout: RecordBatchLayout,
+    output: Arc<Schema>,
+    memory: HostMemory,
+    #[cfg(feature = "testexport")]
+    observer: Option<crate::tiforth_projection_test::Observer>,
+}
+
+impl DualProjection {
+    #[cfg(feature = "testexport")]
+    pub(super) fn observe(&mut self, observer: Option<crate::tiforth_projection_test::Observer>) {
+        if let Some(watch) = &observer {
+            watch.lock().unwrap().locate_binds += self.calls.len();
+        }
+        self.observer = observer;
+    }
+
+    fn evaluate<'a, const N: usize>(
+        &self,
+        index: usize,
+        input: BatchView<'a>,
+        args: [CallArg<'a, 'a>; N],
+    ) -> Result<ArrayRef, ArrowError> {
+        let call = &self.calls[index];
+        #[cfg(feature = "testexport")]
+        let actual_slots = self.observer.as_ref().map(|_| {
+            args.iter()
+                .map(|arg| match arg {
+                    CallArg::Column(slot) => self.slots[*slot],
+                    _ => unreachable!("dual LOCATE binds stored operands"),
+                })
+                .collect()
+        });
+        let (output, stop) = call
+            .invoke_batch(
+                input, args, &self.memory, 0, OccurrenceSelection::all(input.len()), None,
+            )
+            .map_err(|e| ArrowError::ComputeError(format!("{e:?}")))?;
+        if let Some((_, error)) = stop {
+            let error = tiforth_functions::scalar::InvocationError::from(error);
+            return Err(ArrowError::ComputeError(format!("{error:?}")));
+        }
+        let BatchResult::Dense(array) = output else {
+            return Err(ArrowError::ComputeError(
+                "expected dense binary LOCATE output".into(),
+            ));
+        };
+        #[cfg(feature = "testexport")]
+        if let (Some(watch), Some(actual_slots)) = (&self.observer, actual_slots) {
+            watch.lock().unwrap().locate_calls.push((
+                SIGNATURES[index].to_owned(),
+                std::ptr::from_ref(call) as usize,
+                actual_slots,
+                input.len(),
+            ));
+        }
+        Ok(array)
+    }
+}
+
+impl PipeOperator<ArrowTypes> for DualProjection {
+    fn name(&self) -> &str {
+        "projection"
+    }
+
+    fn pipe(
+        &self,
+        _: &TaskContext<ArrowTypes>,
+        _: usize,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        let input =
+            input.ok_or_else(|| ArrowError::ComputeError("missing binary LOCATE input".into()))?;
+        let columns = self
+            .layout
+            .with_view(&input, |view| {
+                let two = self.evaluate(0, view, [CallArg::Column(0), CallArg::Column(1)])?;
+                let three = self.evaluate(
+                    1,
+                    view,
+                    [CallArg::Column(0), CallArg::Column(1), CallArg::Column(2)],
+                )?;
+                Ok::<_, ArrowError>(vec![two, three])
+            })
+            .map_err(|e| ArrowError::SchemaError(e.to_string()))??;
+        let result = RecordBatch::try_new(self.output.clone(), columns)?;
+        Ok(OpOutput::PipeEven(Arc::new(result)))
+    }
+}

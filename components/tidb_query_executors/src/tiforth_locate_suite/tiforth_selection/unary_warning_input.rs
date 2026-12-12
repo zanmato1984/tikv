@@ -1,0 +1,162 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! Preserve the strict path when a fetched scan page cannot be safely batched.
+use codec::prelude::NumberDecoder;
+use tidb_query_datatype::{
+    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
+    codec::{
+        batch::{LazyBatchColumn, LazyBatchColumnVec},
+        data_type::{ChunkRef, VectorValue},
+        datum,
+    },
+    expr::EvalConfig,
+};
+use tipb::FieldType;
+
+use crate::interface::{BatchExecIsDrain, BatchExecuteResult};
+
+#[derive(Default)]
+pub(super) struct ScanPages {
+    single_rows: bool,
+    pending: Option<Box<BatchExecuteResult>>,
+}
+
+impl ScanPages {
+    pub(super) fn demand(&self, rows: usize) -> usize {
+        if self.single_rows { rows.min(1) } else { rows }
+    }
+
+    pub(super) fn admit(
+        &mut self,
+        mut batch: BatchExecuteResult,
+        schema: &[FieldType],
+        config: &EvalConfig,
+    ) -> BatchExecuteResult {
+        if batch.logical_rows.is_empty() || batch.is_drained.is_ok() && page_fits(&batch, schema) {
+            return batch;
+        }
+        // Keep the original fetched data and advance only when the calling
+        // projection asks again. Any earlier per-row decode error will then
+        // be returned before an error reading a later row in this scan page.
+        self.single_rows = true;
+        batch.logical_rows.reverse();
+        self.pending = Some(Box::new(batch));
+        self.next(config).expect("a pending scan page")
+    }
+
+    pub(super) fn next(&mut self, config: &EvalConfig) -> Option<BatchExecuteResult> {
+        let pending = self.pending.as_mut()?;
+        let Some(row) = pending.logical_rows.pop() else {
+            let terminal = self.pending.take().unwrap();
+            return Some(BatchExecuteResult {
+                physical_columns: LazyBatchColumnVec::empty(),
+                ..*terminal
+            });
+        };
+        let columns = pending
+            .physical_columns
+            .as_slice()
+            .iter()
+            .map(|column| match column {
+                LazyBatchColumn::Raw(data) => {
+                    let mut single = LazyBatchColumn::raw_with_capacity(1);
+                    single.mut_raw().push(&data[row]);
+                    single
+                }
+                // TableScan only creates decoded columns for integer handles and
+                // integer system columns. All other fields still carry raw datums.
+                LazyBatchColumn::Decoded(VectorValue::Int(data)) => {
+                    VectorValue::Int(vec![data.get_option_ref(row).copied()].into()).into()
+                }
+                _ => unreachable!("unexpected decoded table scan column"),
+            })
+            .collect::<Vec<_>>();
+        let (is_drained, warnings) =
+            if pending.logical_rows.is_empty() && pending.is_drained.is_ok() {
+                let last = self.pending.take().unwrap();
+                (last.is_drained, last.warnings)
+            } else {
+                (Ok(BatchExecIsDrain::Remain), config.new_eval_warnings())
+            };
+        Some(BatchExecuteResult {
+            physical_columns: columns.into(),
+            logical_rows: vec![0],
+            warnings,
+            is_drained,
+        })
+    }
+}
+
+fn page_fits(batch: &BatchExecuteResult, schema: &[FieldType]) -> bool {
+    batch
+        .physical_columns
+        .as_slice()
+        .iter()
+        .zip(schema)
+        .all(|(column, field)| {
+            let allow_null = !field.as_accessor().flag().contains(FieldTypeFlag::NOT_NULL);
+            let kind = field.as_accessor().tp();
+            match column {
+                LazyBatchColumn::Decoded(VectorValue::Int(values))
+                    if kind == FieldTypeTp::LongLong =>
+                {
+                    allow_null
+                        || batch
+                            .logical_rows
+                            .iter()
+                            .all(|&row| values.get_option_ref(row).is_some())
+                }
+                LazyBatchColumn::Raw(raw) => {
+                    let mut payload = 0usize;
+                    batch
+                        .logical_rows
+                        .iter()
+                        .all(|&row| match raw[row].first().copied() {
+                            Some(datum::NIL_FLAG) => allow_null && raw[row].len() == 1,
+                            Some(
+                                datum::INT_FLAG
+                                | datum::UINT_FLAG
+                                | datum::VAR_INT_FLAG
+                                | datum::VAR_UINT_FLAG,
+                            ) => kind == FieldTypeTp::LongLong && int_datum_fits(&raw[row]),
+                            Some(datum::COMPACT_BYTES_FLAG)
+                                if matches!(
+                                    kind,
+                                    FieldTypeTp::VarChar
+                                        | FieldTypeTp::VarString
+                                        | FieldTypeTp::String
+                                ) =>
+                            {
+                                let mut bytes = &raw[row][1..];
+                                let Ok(len) = bytes.read_var_i64() else {
+                                    return false;
+                                };
+                                if usize::try_from(len).ok() != Some(bytes.len()) {
+                                    return false;
+                                }
+                                let len = bytes.len();
+                                let Ok(width) = usize::try_from(field.get_flen()) else {
+                                    return false;
+                                };
+                                payload = payload.saturating_add(len);
+                                len <= width.saturating_mul(4) && payload <= i32::MAX as usize
+                            }
+                            _ => false,
+                        })
+                }
+                _ => false,
+            }
+        })
+}
+
+// TableScan copies a ColumnInfo default as an encoded datum without decoding
+// it. Check the payload as well as its tag before relying on typed input.
+fn int_datum_fits(raw: &[u8]) -> bool {
+    let mut body = &raw[1..];
+    match raw[0] {
+        datum::INT_FLAG | datum::UINT_FLAG => body.len() == size_of::<i64>(),
+        datum::VAR_INT_FLAG => body.read_var_i64().is_ok() && body.is_empty(),
+        datum::VAR_UINT_FLAG => body.read_var_u64().is_ok() && body.is_empty(),
+        _ => false,
+    }
+}
