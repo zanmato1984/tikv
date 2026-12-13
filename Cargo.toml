@@ -28,7 +28,10 @@ failpoints = [
   "engine_rocks/failpoints",
   "raft_log_engine/failpoints",
 ]
+# The TiForth LOCATE host suite (tiforth/README.md).
+tiforth-locate = ["tidb_query_executors/tiforth-locate"]
 testexport = [
+  "tidb_query_executors/testexport",
   "raftstore/testexport",
   "api_version/testexport",
   "causal_ts/testexport",
@@ -473,3 +476,8 @@ incremental = false
 debug-assertions = false
 overflow-checks = false
 rpath = false
+
+# tipb with the SQL condition bytes field (tiforth/tipb-protocol.patch); the
+# entry script tiforth/prepare.sh creates it next to this checkout.
+[patch."https://github.com/pingcap/tipb.git"]
+tipb = { path = "../tiforth-tipb" }
