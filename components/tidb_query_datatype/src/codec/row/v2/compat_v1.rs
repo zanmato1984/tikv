@@ -38,6 +38,53 @@ fn decode_v2_i64(v: &[u8]) -> Result<i64> {
 }
 
 pub trait V1CompatibleEncoder: DatumFlagAndPayloadEncoder {
+    /// Read a legacy bytes/float cell through the V2 BIGINT representation
+    /// produced by TiDB's old-row encoder. Unknown widths keep their original
+    /// tagged form so the native consumer retains its existing error order.
+    fn write_legacy_bigint_datum(&mut self, raw: &[u8], ft: &dyn FieldTypeAccessor) -> Result<()> {
+        use codec::prelude::NumberDecoder;
+
+        let Some((tag, mut src)) = raw.split_first() else {
+            return Ok(());
+        };
+        if ft.tp() != FieldTypeTp::LongLong {
+            return Ok(self.write_bytes(raw)?);
+        }
+        let owned;
+        let float;
+        let payload = match *tag {
+            datum::COMPACT_BYTES_FLAG => match src.read_var_i64() {
+                Ok(length) if usize::try_from(length).ok() == Some(src.len()) => src,
+                _ => return Ok(self.write_bytes(raw)?),
+            },
+            datum::BYTES_FLAG => match crate::codec::datum_codec::decode_bytes_datum(raw) {
+                Ok(Some(decoded)) => {
+                    owned = decoded;
+                    owned.as_slice()
+                }
+                _ => return Ok(self.write_bytes(raw)?),
+            },
+            datum::FLOAT_FLAG if src.len() == 8 => {
+                // Go rowcodec encodes the decoded float with codec.EncodeFloat;
+                // its sign comparison also determines the encoding of -0 and NaN.
+                let number = NumberCodec::decode_f64(src);
+                let bits = if number >= 0.0 {
+                    number.to_bits() | (1 << 63)
+                } else {
+                    !number.to_bits()
+                };
+                float = bits.to_be_bytes();
+                &float
+            }
+            _ => return Ok(self.write_bytes(raw)?),
+        };
+        if matches!(payload.len(), 1 | 2 | 4) || payload.len() >= 8 {
+            self.write_v2_as_datum(payload, ft)
+        } else {
+            Ok(self.write_bytes(raw)?)
+        }
+    }
+
     fn write_v2_as_datum_i64(&mut self, src: &[u8]) -> Result<()> {
         self.write_datum_i64(decode_v2_i64(src)?)
     }
@@ -52,6 +99,15 @@ pub trait V1CompatibleEncoder: DatumFlagAndPayloadEncoder {
     }
 
     fn write_v2_as_datum(&mut self, src: &[u8], ft: &dyn FieldTypeAccessor) -> Result<()> {
+        // Go rowcodec.decodeInt/decodeUint read the first eight little-endian
+        // bytes of a full-width BIGINT. Old-row conversion may leave trailing
+        // payload bytes in the field. Keep the strict short-width checks and
+        // the decoding contracts of every other field type.
+        let src = if ft.tp() == FieldTypeTp::LongLong {
+            src.get(..8).unwrap_or(src)
+        } else {
+            src
+        };
         // See `fieldType2Flag.go` in TiDB.
         match ft.tp() {
             FieldTypeTp::Tiny
