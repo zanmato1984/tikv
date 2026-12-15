@@ -243,7 +243,21 @@ impl TableScanExecutorImpl {
             if let Some(index) = some_index {
                 let index = *index;
                 if !self.is_column_filled[index] {
-                    columns[index].mut_raw().push(val);
+                    let target = columns[index].mut_raw();
+                    let field = &self.schema[index];
+                    if field.as_accessor().tp() == tidb_query_datatype::FieldTypeTp::LongLong
+                        && matches!(
+                            val[0],
+                            datum::COMPACT_BYTES_FLAG | datum::BYTES_FLAG | datum::FLOAT_FLAG
+                        )
+                    {
+                        use row::v2::V1CompatibleEncoder;
+                        target
+                            .begin_concat_extend()
+                            .write_legacy_bigint_datum(val, field)?;
+                    } else {
+                        target.push(val);
+                    }
                     *decoded_columns += 1;
                     self.is_column_filled[index] = true;
                 } else {
