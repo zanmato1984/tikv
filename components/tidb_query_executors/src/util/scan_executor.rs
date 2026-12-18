@@ -122,6 +122,11 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
         })
     }
 
+    /// The table or index specific implementation.
+    pub fn imp_mut(&mut self) -> &mut I {
+        &mut self.imp
+    }
+
     pub fn sample_rows(&mut self, keep_rate: f64) {
         self.row_sampler = Some(RowSampler {
             keep_rate,
