@@ -1,0 +1,67 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! A TiKV column declaration (tipb `FieldType`) in the form TiForth's shared
+//! host binding (`tiforth_host_binding`) reads, and the declarations TiKV's
+//! data path carries. The SQL type of a declaration comes from the shared
+//! wire field rules; each adapter decides which declarations it routes.
+use tidb_query_datatype::FieldTypeTp;
+use tiforth_host_binding::{CarrierSupport, DecimalCarrier, Decline, WireField};
+use tiforth_types::{
+    SqlType,
+    mysql::{FieldPurpose, WireFieldType},
+};
+use tipb::FieldType;
+
+/// The codes TiKV's typed inputs, literal decoders and output writers carry.
+/// ENUM and SET integer views are not carried. DECIMAL crosses as TiKV's
+/// working value (`DecimalIntermediate` words), see `BoundInputs::new`.
+pub(crate) const TIKV_CARRIERS: CarrierSupport = CarrierSupport::new(
+    &[
+        FieldTypeTp::Tiny as i32,
+        FieldTypeTp::Short as i32,
+        FieldTypeTp::Int24 as i32,
+        FieldTypeTp::Long as i32,
+        FieldTypeTp::LongLong as i32,
+        FieldTypeTp::Float as i32,
+        FieldTypeTp::Double as i32,
+        FieldTypeTp::NewDecimal as i32,
+        FieldTypeTp::Json as i32,
+        FieldTypeTp::Date as i32,
+        FieldTypeTp::DateTime as i32,
+        FieldTypeTp::Timestamp as i32,
+        FieldTypeTp::Duration as i32,
+        FieldTypeTp::TiDbVectorFloat32 as i32,
+        FieldTypeTp::VarChar as i32,
+        FieldTypeTp::VarString as i32,
+        FieldTypeTp::String as i32,
+        FieldTypeTp::TinyBlob as i32,
+        FieldTypeTp::Blob as i32,
+        FieldTypeTp::MediumBlob as i32,
+        FieldTypeTp::LongBlob as i32,
+    ],
+    false,
+    DecimalCarrier::Working,
+);
+
+/// TiDB's declaration as the plan states it: the collation keeps its
+/// framework sign and the charset name is passed as is.
+pub(crate) fn wire(f: &FieldType) -> WireField<'_> {
+    WireField {
+        ty: WireFieldType {
+            code: f.get_tp(),
+            flags: f.get_flag(),
+            flen: f.get_flen(),
+            decimal: f.get_decimal(),
+            elems: f.get_elems().len(),
+            array: f.get_array(),
+        },
+        collate: f.get_collate(),
+        charset: f.get_charset(),
+    }
+}
+
+/// The SQL type of a declaration. `purpose` matters only for FLOAT, DOUBLE
+/// and DECIMAL, whose produced values Go rewrites (see `FieldPurpose`).
+pub(crate) fn sql_type(f: &FieldType, purpose: FieldPurpose) -> Result<SqlType, Decline> {
+    wire(f).sql_type(purpose)
+}
