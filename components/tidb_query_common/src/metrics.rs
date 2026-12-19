@@ -11,6 +11,8 @@ make_auto_flush_static_metric! {
         batch_selection,
         batch_simple_aggr,
         batch_fast_hash_aggr,
+        batch_tiforth_count,
+        batch_tiforth_hash_agg,
         batch_slow_hash_aggr,
         batch_stream_aggr,
         batch_limit,

@@ -90,6 +90,10 @@ pub struct Endpoint<E: Engine> {
     background_limited_semaphore: Option<Arc<Semaphore>>,
     /// The memory quota for coprocessor requests.
     memory_quota: Arc<MemoryQuota>,
+    enable_tiforth_count: bool,
+    enable_tiforth_projection: bool,
+    enable_tiforth_selection: bool,
+    tiforth_task_count: std::num::NonZeroUsize,
 
     concurrency_manager: ConcurrencyManager,
 
@@ -152,6 +156,11 @@ fn semaphore_group_for_req_tp(tp: i64) -> SemaphoreGroup {
 impl<E: Engine> tikv_util::AssertSend for Endpoint<E> {}
 
 impl<E: Engine> Endpoint<E> {
+    #[cfg(feature = "testexport")]
+    pub fn memory_quota_for_test(&self) -> &Arc<MemoryQuota> {
+        &self.memory_quota
+    }
+
     fn build_request_semaphores(
         read_pool: &ReadPoolHandle,
         max_concurrency: usize,
@@ -201,6 +210,12 @@ impl<E: Engine> Endpoint<E> {
             shared_semaphore,
             background_limited_semaphore,
             memory_quota,
+            enable_tiforth_count: cfg.end_point_enable_tiforth_count,
+            enable_tiforth_projection: cfg.end_point_enable_tiforth_projection,
+            enable_tiforth_selection: cfg.end_point_enable_tiforth_selection,
+            // Config validation keeps the count within 1..=MAX_TIFORTH_TASKS.
+            tiforth_task_count: std::num::NonZeroUsize::new(cfg.end_point_tiforth_task_count)
+                .unwrap_or(std::num::NonZeroUsize::MIN),
             concurrency_manager,
             perf_level: cfg.end_point_perf_level,
             resource_tag_factory,
@@ -319,6 +334,16 @@ impl<E: Engine> Endpoint<E> {
                 self.check_memory_locks(&req_ctx)?;
 
                 let batch_row_limit = self.get_batch_row_limit(is_streaming);
+                let tiforth = tidb_query_executors::runner::TiforthOptions {
+                    count: self.enable_tiforth_count.then(|| self.memory_quota.clone()),
+                    selection: self
+                        .enable_tiforth_selection
+                        .then(|| self.memory_quota.clone()),
+                    projection: self
+                        .enable_tiforth_projection
+                        .then(|| self.memory_quota.clone()),
+                    task_count: self.tiforth_task_count,
+                };
                 let quota_limiter = self.quota_limiter.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
                 handler_builder = Box::new(move |snap, req_ctx| {
@@ -366,6 +391,7 @@ impl<E: Engine> Endpoint<E> {
                         max_keys_read,
                         paging_size_bytes,
                         quota_limiter,
+                        tiforth,
                     )
                     .data_version(data_version)
                     .build()
@@ -1460,6 +1486,10 @@ macro_rules! make_error_response_common {
                 $tag = "default_not_found";
                 $resp.set_other_error($e.to_string());
             }
+            Error::SelectResponse { data, .. } => {
+                $tag = "select_response";
+                $resp.set_data(data);
+            }
             Error::Other(_) => {
                 $tag = "other";
                 warn!("unexpected other error encountered processing coprocessor task";
@@ -1678,6 +1708,34 @@ mod tests {
         read_pool::{ReadPool, build_yatp_read_pool},
         storage::{FlowStatsReporter, Store, TestEngineBuilder, kv::RocksEngine},
     };
+
+    /// The TiForth task count the host-parity harness replays with
+    /// (`TIFORTH_TIKV_TASK_COUNT`, default 1).
+    #[cfg(feature = "testexport")]
+    fn tiforth_test_task_count() -> usize {
+        std::env::var("TIFORTH_TIKV_TASK_COUNT").map_or(1, |count| {
+            count
+                .parse()
+                .unwrap_or_else(|_| panic!("invalid TIFORTH_TIKV_TASK_COUNT {count:?}"))
+        })
+    }
+
+    #[cfg(feature = "testexport")]
+    include!("endpoint_tiforth_test.rs");
+    #[cfg(feature = "testexport")]
+    include!("endpoint_tiforth_mvcc_test.rs");
+    #[cfg(feature = "testexport")]
+    include!("endpoint_tiforth_pushed_test.rs");
+    #[cfg(feature = "testexport")]
+    include!("endpoint_tiforth_values_test.rs");
+    #[cfg(feature = "testexport")]
+    include!("endpoint_tiforth_is_null_test.rs");
+    #[cfg(feature = "testexport")]
+    include!("endpoint_tiforth_output_test.rs");
+    #[cfg(feature = "testexport")]
+    include!("endpoint_tiforth_json_unquote_test.rs");
+    #[cfg(feature = "testexport")]
+    include!("endpoint_tiforth_selection_batch_test.rs");
 
     /// A unary `RequestHandler` that always produces a fixture.
     struct UnaryFixture {
