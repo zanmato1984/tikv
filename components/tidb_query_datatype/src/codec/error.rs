@@ -38,6 +38,8 @@ pub enum Error {
     UnknownSignature(ScalarFuncSig),
     #[error("evaluation failed: {0}")]
     Eval(String, i32),
+    #[error("evaluation failed: {display}")]
+    EvalBytes { display: String, mysql_message: Vec<u8>, code: i32 },
     #[error("corrupted data: {0}")]
     CorruptedData(String),
     #[error("{0}")]
@@ -53,6 +55,18 @@ impl Error {
     pub fn truncated_wrong_val(data_type: impl Display, val: impl Display) -> Error {
         let msg = format!("Truncated incorrect {} value: '{}'", data_type, val);
         Error::Eval(msg, ERR_TRUNCATE_WRONG_VALUE)
+    }
+
+    pub fn tiforth_sql_condition(code: i32, mysql_message: Vec<u8>) -> Error {
+        let display = String::from_utf8_lossy(&mysql_message).into_owned();
+        Error::EvalBytes { display, mysql_message, code }
+    }
+
+    pub fn evaluation_message(&self) -> Option<(&str, i32)> {
+        match self {
+            Error::Eval(text, code) | Error::EvalBytes { display: text, code, .. } => Some((text, *code)),
+            _ => None,
+        }
     }
 
     pub fn truncated() -> Error {
@@ -108,7 +122,7 @@ impl Error {
 
     pub fn code(&self) -> i32 {
         match *self {
-            Error::Eval(_, code) => code,
+            Error::Eval(_, code) | Error::EvalBytes { code, .. } => code,
             _ => ERR_UNKNOWN,
         }
     }
@@ -162,6 +176,12 @@ impl From<Error> for tipb::Error {
         let mut err = tipb::Error::default();
         err.set_code(error.code());
         err.set_msg(error.to_string());
+        if let Error::EvalBytes { mysql_message, .. } = error {
+            match String::from_utf8(mysql_message) {
+                Ok(message) => err.set_msg(message),
+                Err(error) => err.set_mysql_message(error.into_bytes()),
+            }
+        }
         err
     }
 }
@@ -222,6 +242,10 @@ impl From<Error> for EvaluateError {
     fn from(err: Error) -> Self {
         match err {
             Error::Eval(msg, code) => EvaluateError::Custom { code, msg },
+            Error::EvalBytes { code, display, mysql_message } => match String::from_utf8(mysql_message) {
+                Ok(msg) => EvaluateError::Custom { code, msg },
+                Err(error) => EvaluateError::CustomBytes { code, msg: display, mysql_message: error.into_bytes() },
+            },
             e => EvaluateError::Other(e.to_string()),
         }
     }
@@ -237,7 +261,7 @@ impl ErrorCodeExt for Error {
             Error::ColumnOffset(_) => error_code::coprocessor::COLUMN_OFFSET,
             Error::UnknownSignature(_) => error_code::coprocessor::UNKNOWN_SIGNATURE,
             Error::CorruptedData(_) => error_code::coprocessor::CORRUPTED_DATA,
-            Error::Eval(..) => error_code::coprocessor::EVAL,
+            Error::Eval(..) | Error::EvalBytes { .. } => error_code::coprocessor::EVAL,
             Error::Other(_) => error_code::UNKNOWN,
         }
     }
