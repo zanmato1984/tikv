@@ -440,14 +440,6 @@ fn fragment_error(error: ArrowError) -> Error {
     }
 }
 
-fn scan_demand(config: &EvalConfig, rows: usize) -> usize {
-    if config.paging_size.is_some_and(|n| n > 0) {
-        rows
-    } else {
-        rows.min(SELECTION_BATCH_ROWS)
-    }
-}
-
 /// A paged DAG checks its row budget and advances the resume key after a
 /// whole native batch. Keep one scan, summary iteration and output chunk
 /// per batch, but only present bounded pages to the TiForth predicate.
@@ -643,14 +635,18 @@ impl<Src: BatchExecutor> SelectionExec<Src> {
             return self.select(child, eof);
         };
         if child.logical_rows.len() > SELECTION_BATCH_ROWS {
-            // Paged requests run one task and keep native scan columns.
-            // ensure_decoded would discard rows beyond the first page.
-            self.bound.first.operands.decode(
+            // Decode the whole batch once: a per-page ensure_decoded would
+            // discard rows beyond the first page. Columns the scan handed
+            // over as a direct page keep an empty native entry; skip them.
+            let page = self.direct.take(child.physical_columns.rows_len())?;
+            let decoded = self.bound.first.operands.decode(
                 &mut contexts[0],
                 &mut child.physical_columns,
                 &child.logical_rows,
-                None,
-            )?;
+                page.as_ref(),
+            );
+            self.direct.put(page);
+            decoded?;
         }
         select_pages(child, |child, eof| self.select(child, eof))
     }
@@ -673,11 +669,14 @@ impl<Src: BatchExecutor> BatchExecutor for SelectionExec<Src> {
         self.src.consume_and_fill_intermediate_results(results)
     }
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
-        let demand = match &self.input {
-            HostInput::Single(contexts) => scan_demand(&contexts[0].cfg, scan_rows),
-            HostInput::Ordered(_) => scan_rows,
-        };
-        let mut child = self.src.next_batch(demand).await;
+        // Ask the child for the runner's batch, as native Selection does:
+        // 32 rows growing to 1024 with or without paging. select_batch
+        // presents the batch to the predicate in bounded pages.
+        #[cfg(feature = "testexport")]
+        if let Some(watch) = &self.observer {
+            watch.lock().unwrap().child_demands.push(scan_rows);
+        }
+        let mut child = self.src.next_batch(scan_rows).await;
         if let Err(e) = self.select_batch(&mut child) {
             child.is_drained = child.is_drained.and(Err(e));
             child.logical_rows.clear();

@@ -177,6 +177,17 @@ fn dag(executors: Vec<Executor>, output: Vec<u32>) -> DagRequest {
 
 /// The decoded result rows and, through TiForth, the allocation observation.
 fn run(request: DagRequest, width: usize, tiforth: bool) -> (Vec<Vec<Datum>>, Option<Observation>) {
+    run_with(request, width, tiforth, None)
+}
+
+/// As `run`, with the request's paging size. A paging size above `ROWS`
+/// returns every row in the first page.
+fn run_with(
+    request: DagRequest,
+    width: usize,
+    tiforth: bool,
+    paging: Option<u64>,
+) -> (Vec<Vec<Datum>>, Option<Observation>) {
     let quota = Arc::new(MemoryQuota::new(usize::MAX / 2));
     let watch = tiforth.then(|| observe_first_page(&quota));
     let options = if tiforth {
@@ -198,7 +209,7 @@ fn run(request: DagRequest, width: usize, tiforth: bool) -> (Vec<Vec<Datum>>, Op
         Deadline::from_now(Duration::from_secs(300)),
         1024,
         false,
-        None,
+        paging,
         None,
         None,
         Arc::new(QuotaLimiter::default()),
@@ -206,7 +217,9 @@ fn run(request: DagRequest, width: usize, tiforth: bool) -> (Vec<Vec<Datum>>, Op
     )
     .unwrap();
     let (response, remaining) = block_on(runner.handle_request()).unwrap();
-    assert!(remaining.is_none());
+    if paging.is_none() {
+        assert!(remaining.is_none());
+    }
     assert!(!response.has_error(), "{:?}", response.get_error());
     drop(runner);
     // The observation keeps a COUNT result page; release it before checking
@@ -281,6 +294,101 @@ fn selection_and_projection_share_decoded_columns() {
     assert!(watch.grants(DIRECT) > 0);
     assert!(watch.grants(GATHER) > 0);
     assert_eq!(watch.grants(DATUM_VALUES), 0);
+}
+
+/// `a < b` over a BIGINT and an INT column: the catalog Selection compares
+/// operands of one type, so the resolved (typed) Selection binds it. Unlike
+/// an arithmetic operand it cannot warn, so under a Projection it is not read
+/// one row at a time to keep warnings in native order.
+fn mixed_width_filter(fields: &[FieldType]) -> Expr {
+    call(ScalarFuncSig::LtInt, column(5, fields), column(9, fields))
+}
+
+fn route(trace: &crate::tiforth_projection_test::Trace) -> String {
+    format!(
+        "opens {:?} native {} bind_attempts {} catalog_decline {:?} source_pages {:?} child_demands {:?}",
+        trace.opens,
+        trace.native,
+        trace.bind_attempts,
+        trace.catalog_decline,
+        trace.source_pages.iter().map(|p| p.0).collect::<Vec<_>>(),
+        trace.child_demands,
+    )
+}
+
+fn plus_one(operand: Expr, flags: u32) -> Expr {
+    let mut plus = call(ScalarFuncSig::PlusInt, operand, literal(1));
+    plus.set_field_type(field(
+        FieldTypeTp::LongLong,
+        20,
+        FieldTypeFlag::BINARY.bits() | flags,
+    ));
+    plus
+}
+
+/// `SELECT id + 1 FROM t WHERE <filter>` with the Selection observed as `id`.
+fn computed_parent(fields: &[FieldType], id: &str, filter: Expr) -> DagRequest {
+    let mut filter = selection(vec![filter]);
+    filter.set_executor_id(id.into());
+    let id_plus_one = plus_one(column(0, fields), FieldTypeFlag::NOT_NULL.bits());
+    dag(vec![scan(fields), filter, project(vec![id_plus_one])], vec![0])
+}
+
+/// The runner's batches for `ROWS` rows: 32 growing by doubling (native
+/// BatchExecutorsRunner), as native Selection passes them to the scan.
+const RUNNER_BATCHES: [usize; 4] = [32, 64, 128, 256];
+
+/// Without paging the runner grows its batch from 32 to 1024 rows and the
+/// resolved Selection asks the scan for it. Under a TiForth Projection the
+/// scan hands the integer columns over as a direct page, which the Selection
+/// reads for batches above 64 rows, over the mixed v1 and v2 rows of this
+/// module.
+#[test]
+fn resolved_selection_under_projection_reads_the_runner_batches() {
+    let fields = fields();
+    let id = "resolved Selection under a Projection";
+    let watch = crate::tiforth_projection_test::observe(id);
+    let (rows, observation) = both(computed_parent(&fields, id, mixed_width_filter(&fields)), 1, false);
+    assert!(!rows.is_empty() && rows.len() < ROWS as usize, "{id}: {}", rows.len());
+    assert!(observation.grants(DIRECT) > 0, "{id}: direct page");
+    let trace = watch.trace.lock().unwrap();
+    assert_eq!(trace.child_demands, RUNNER_BATCHES, "{id}: {}", route(&trace));
+}
+
+/// A paged request keeps a TiForth Projection native (runner `unpaged`), so
+/// the scan claims nothing. A root resolved Selection reads the same runner
+/// batches from the native scan columns; under a Projection both stay
+/// native.
+#[test]
+fn paged_resolved_selection_reads_the_runner_batches_without_direct_pages() {
+    let fields = fields();
+    let width = fields.len();
+    let paging = Some(1024);
+    let id = "paged resolved Selection";
+    let mut root = selection(vec![mixed_width_filter(&fields)]);
+    root.set_executor_id(id.into());
+    let request = dag(vec![scan(&fields), root], (0..width as u32).collect());
+    let watch = crate::tiforth_projection_test::observe(id);
+    let (native, _) = run_with(request.clone(), width, false, paging);
+    let (rows, observation) = run_with(request, width, true, paging);
+    assert_eq!(rows, native, "{id}");
+    assert!(!rows.is_empty() && rows.len() < ROWS as usize, "{id}: {}", rows.len());
+    assert_eq!(observation.unwrap().grants(DIRECT), 0, "{id}: nothing claimed");
+    {
+        let trace = watch.trace.lock().unwrap();
+        assert_eq!(trace.child_demands, RUNNER_BATCHES, "{id}: {}", route(&trace));
+    }
+    drop(watch);
+    let parent = format!("{id} under a Projection");
+    let request = computed_parent(&fields, &parent, mixed_width_filter(&fields));
+    let watch = crate::tiforth_projection_test::observe(&parent);
+    let (native, _) = run_with(request.clone(), 1, false, paging);
+    let (rows, observation) = run_with(request, 1, true, paging);
+    assert_eq!(rows, native, "{parent}");
+    assert!(!rows.is_empty(), "{parent}");
+    assert_eq!(observation.unwrap().grants(DIRECT), 0, "{parent}: nothing claimed");
+    let trace = watch.trace.lock().unwrap();
+    assert!(trace.child_demands.is_empty() && trace.source_pages.is_empty(), "{parent}: {}", route(&trace));
 }
 
 /// A grouped COUNT reads its key as a 64-bit word straight from the row:
@@ -407,6 +515,15 @@ fn outcome(
     entries: Vec<(Vec<u8>, Vec<u8>)>,
     tiforth: bool,
 ) -> std::result::Result<Vec<Datum>, String> {
+    outcome_with(request, entries, tiforth, None)
+}
+
+fn outcome_with(
+    request: &DagRequest,
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    tiforth: bool,
+    paging: Option<u64>,
+) -> std::result::Result<Vec<Datum>, String> {
     let quota = Arc::new(MemoryQuota::new(usize::MAX / 2));
     let options = TiforthOptions {
         projection: tiforth.then(|| quota.clone()),
@@ -424,7 +541,7 @@ fn outcome(
         Deadline::from_now(Duration::from_secs(300)),
         1024,
         false,
-        None,
+        paging,
         None,
         None,
         Arc::new(QuotaLimiter::default()),
@@ -477,4 +594,65 @@ fn corrupt_v1_datum_on_filtered_row_fails_direct_decode() {
     assert_eq!(outcome(&request, entries.clone(), false), Ok(vec![Datum::U64(7)]));
     let error = outcome(&request, entries, true).unwrap_err();
     assert!(error.contains("Unsupported datum flag 2 for Int vector"), "{error}");
+}
+
+/// The catalog Selection under the host replay's
+/// selection/where_computed_parent: `SELECT id + 1 FROM t
+/// WHERE a < b` over two nullable BIGINT columns and the handle, every row
+/// in the v2 format. Without paging the runner's batches grow past 64 rows
+/// and the scan hands `a`, `b` and `id` over as a direct page with empty
+/// native entries; the Selection must not decode those entries for a batch
+/// above 64 rows (it once failed the batch and returned no rows). With paging
+/// the Projection stays native, nothing is claimed, and only a root Selection
+/// runs on TiForth.
+#[test]
+fn bigint_comparison_under_a_projection_reads_batches_above_64_rows() {
+    let pk = 2 | FieldTypeFlag::NOT_NULL.bits();
+    let fields = vec![
+        field(FieldTypeTp::LongLong, 20, pk),
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, 0),
+    ];
+    let mut ctx = EvalContext::default();
+    let entries: Vec<_> = (0..300i64)
+        .map(|i| {
+            let a = (i % 7 != 3).then_some((i * 7) % 11 - 5);
+            let b = (i % 5 != 2).then_some((i * 3) % 13 - 6);
+            let mut value = vec![];
+            value
+                .write_row(&mut ctx, vec![
+                    Column::new(2, ScalarValue::Int(a)),
+                    Column::new(3, ScalarValue::Int(b)),
+                ])
+                .unwrap();
+            (table::encode_row_key(TABLE, i + 1), value)
+        })
+        .collect();
+    for (paging, parent) in [(None, true), (None, false), (Some(1024), true), (Some(1024), false)] {
+        let id = format!("bigint a < b: paging {paging:?}, projection parent {parent}");
+        let mut filter = selection(vec![call(
+            ScalarFuncSig::LtInt,
+            column(1, &fields),
+            column(2, &fields),
+        )]);
+        filter.set_executor_id(id.clone());
+        let request = if parent {
+            let id_plus_one = plus_one(column(0, &fields), FieldTypeFlag::NOT_NULL.bits());
+            dag(vec![scan(&fields), filter, project(vec![id_plus_one])], vec![0])
+        } else {
+            dag(vec![scan(&fields), filter], vec![0, 1, 2])
+        };
+        let watch = crate::tiforth_projection_test::observe(&id);
+        let native = outcome_with(&request, entries.clone(), false, paging);
+        let rows = native.as_ref().map_or(0, Vec::len);
+        assert!(rows > 64, "{id}: {native:?}");
+        assert_eq!(outcome_with(&request, entries.clone(), true, paging), native, "{id}");
+        // The catalog Selection asks the scan for the runner's batches. A paged
+        // request keeps a Selection under a Projection native.
+        let trace = watch.trace.lock().unwrap();
+        let tiforth = paging.is_none() || !parent;
+        assert_eq!(!trace.source_pages.is_empty(), tiforth, "{id}: {}", route(&trace));
+        let demands: &[usize] = if tiforth { &RUNNER_BATCHES } else { &[] };
+        assert_eq!(trace.child_demands, demands, "{id}: {}", route(&trace));
+    }
 }

@@ -293,13 +293,12 @@ impl<Src: BatchExecutor> BatchExecutor for SelectionExec<Src> {
         self.src.consume_and_fill_intermediate_results(results)
     }
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
-        // Only a paged runner needs native scan boundaries. Keep streaming
-        // reads bounded even across long runs without survivors.
+        // Read the runner's batch as native Selection does (32 rows growing
+        // to 1024, paged or not); select_batch evaluates it in bounded pages.
         let (mut child, page) = if let Some(pending) = self.scan_pages.next(&self.context.cfg) {
             pending
         } else {
-            let requested = super::scan_demand(&self.context.cfg, scan_rows);
-            let demand = self.typed.child_demand(requested);
+            let demand = self.typed.child_demand(scan_rows);
             let demand = self.scan_pages.demand(demand);
             #[cfg(feature = "testexport")]
             if let Some(watch) = &self.observer {
