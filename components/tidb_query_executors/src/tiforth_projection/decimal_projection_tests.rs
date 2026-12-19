@@ -1,0 +1,1048 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::sync::Arc;
+
+use codec::prelude::NumberEncoder;
+use futures::executor::block_on;
+use tidb_query_datatype::{
+    FieldTypeTp,
+    codec::{
+        batch::{LazyBatchColumn, LazyBatchColumnVec},
+        convert::ToStringValue,
+        data_type::{ChunkRef, Decimal, VectorValue},
+    },
+    expr::{EvalConfig, Flag},
+};
+use tikv_util::memory::MemoryQuota;
+use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
+
+use crate::{
+    interface::{BatchExecIsDrain, BatchExecuteResult, BatchExecutor},
+    projection_executor::BatchProjectionExecutor,
+    tiforth_projection::Plan,
+    tiforth_projection_test::observe,
+    util::mock_executor::MockExecutor,
+};
+
+fn field(kind: FieldTypeTp, width: i32, scale: i32) -> FieldType {
+    let mut field = FieldType::from(kind);
+    field.set_flen(width);
+    field.set_decimal(scale);
+    field
+}
+
+fn decimal(width: i32, scale: i32) -> FieldType {
+    field(FieldTypeTp::NewDecimal, width, scale)
+}
+
+fn slot(index: i64, field: &FieldType) -> Expr {
+    let mut bytes = Vec::new();
+    bytes.write_i64(index).unwrap();
+    let mut expr = Expr::default();
+    expr.set_tp(ExprType::ColumnRef);
+    expr.set_val(bytes);
+    expr.set_field_type(field.clone());
+    expr
+}
+
+fn call(signature: ScalarFuncSig, result: &FieldType, children: Vec<Expr>) -> Expr {
+    let mut expr = Expr::default();
+    expr.set_tp(ExprType::ScalarFunc);
+    expr.set_sig(signature);
+    expr.set_field_type(result.clone());
+    expr.set_children(children.into());
+    expr
+}
+
+fn vector(values: &[Option<&str>]) -> VectorValue {
+    VectorValue::Decimal(
+        values
+            .iter()
+            .map(|text| text.map(|text| text.parse::<Decimal>().unwrap()))
+            .collect::<Vec<_>>()
+            .into(),
+    )
+}
+
+fn input(
+    fields: Vec<FieldType>,
+    columns: Vec<VectorValue>,
+    rows: usize,
+    config: &EvalConfig,
+) -> MockExecutor {
+    MockExecutor::new(
+        fields,
+        vec![BatchExecuteResult {
+            physical_columns: LazyBatchColumnVec::from(columns),
+            logical_rows: (0..rows).collect(),
+            warnings: config.new_eval_warnings(),
+            is_drained: Ok(BatchExecIsDrain::Drain),
+        }],
+    )
+}
+
+fn decimals(batch: &BatchExecuteResult, column: usize) -> Vec<Option<Decimal>> {
+    assert!(batch.is_drained.is_ok(), "{:?}", batch.is_drained);
+    let LazyBatchColumn::Decoded(VectorValue::Decimal(values)) = &batch.physical_columns[column]
+    else {
+        panic!("expected decoded native decimal output");
+    };
+    batch
+        .logical_rows
+        .iter()
+        .map(|&row| values.get_option_ref(row).copied())
+        .collect()
+}
+
+fn integers(batch: &BatchExecuteResult, column: usize) -> Vec<Option<i64>> {
+    assert!(batch.is_drained.is_ok(), "{:?}", batch.is_drained);
+    let LazyBatchColumn::Decoded(VectorValue::Int(values)) = &batch.physical_columns[column] else {
+        panic!("expected decoded native integer output");
+    };
+    batch
+        .logical_rows
+        .iter()
+        .map(|&row| values.get_option_ref(row).copied())
+        .collect()
+}
+
+fn bridge<Source: BatchExecutor>(
+    source: Source,
+    fields: &[FieldType],
+    config: Arc<EvalConfig>,
+    id: &str,
+    quota: Arc<MemoryQuota>,
+) -> impl BatchExecutor<StorageStats = Source::StorageStats> {
+    let mut projection = Projection::default();
+    let mut outputs: Vec<_> = fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| slot(index as i64, field))
+        .collect();
+    outputs.push(call(
+        ScalarFuncSig::UnaryNotDecimal,
+        &field(FieldTypeTp::LongLong, 1, 0),
+        vec![slot(0, &fields[0])],
+    ));
+    projection.set_exprs(outputs.into());
+    Plan::bind_resolved(&projection, fields, quota, config, id)
+        .unwrap()
+        .build(source, id, std::num::NonZeroUsize::MIN).expect("valid pipeline")
+}
+
+const WORKING_MULTIPLY_DECLINE: &str = "DECIMAL multiplication with a Working result stays native";
+
+fn assert_working_product_declined(
+    desc: &Projection,
+    fields: &[FieldType],
+    config: &Arc<EvalConfig>,
+    tag: &str,
+) {
+    let quota = Arc::new(MemoryQuota::new(1 << 16));
+    let observer = observe(tag);
+    assert!(Plan::try_bind_resolved(desc, fields, quota.clone(), config.clone(), tag)
+        .unwrap().is_none());
+    let trace = observer.trace.lock().unwrap();
+    assert!(trace.opens.is_empty());
+    assert_eq!(trace.catalog_decline.as_deref(), Some(WORKING_MULTIPLY_DECLINE));
+    assert_eq!(quota.in_use(), 0);
+}
+
+#[test]
+fn native_projections_read_the_same_decimal_working_words_across_arrow() {
+    let mut config = EvalConfig::new();
+    config.set_div_precision_incr(4).set_max_warning_cnt(8);
+    let config = Arc::new(config);
+    let wide = decimal(65, 0);
+    let small = decimal(5, 4);
+    let scale30 = decimal(65, 30);
+    let boolean = field(FieldTypeTp::LongLong, 1, 0);
+    let worst = "9".repeat(64);
+    let rhs = "9".repeat(17);
+    let negative = format!("-{worst}");
+    let frac16 = format!("0.{}1", "0".repeat(15));
+    let frac20 = format!("0.{}1", "0".repeat(19));
+    let one = [Some("1"), Some("0"), None];
+    let six = [Some("6"); 3];
+    let cases = [
+        (
+            "81-digits",
+            ScalarFuncSig::MultiplyDecimal,
+            [decimal(64, 0), decimal(17, 0)],
+            wide.clone(),
+            vector(&[Some(&worst), None, Some(&negative)]),
+            vector(&[Some(rhs.as_str()); 3]),
+            vec![Some(0), None, Some(0)],
+        ),
+        (
+            "division",
+            ScalarFuncSig::DivideDecimal,
+            [decimal(1, 0), decimal(1, 0)],
+            small.clone(),
+            vector(&one),
+            vector(&six),
+            vec![Some(0), Some(1), None],
+        ),
+        (
+            "hidden",
+            ScalarFuncSig::MultiplyDecimal,
+            [decimal(17, 16), decimal(17, 16)],
+            scale30.clone(),
+            vector(&[Some(&frac16), Some("0.0000000000000000"), None]),
+            vector(&[Some(frac16.as_str()); 3]),
+            vec![Some(0), Some(1), None],
+        ),
+        (
+            "tail",
+            ScalarFuncSig::MultiplyDecimal,
+            [decimal(21, 20), decimal(21, 20)],
+            scale30,
+            vector(&[Some(&frac20), Some("0.00000000000000000000"), None]),
+            vector(&[Some(frac20.as_str()); 3]),
+            vec![Some(1), Some(1), None],
+        ),
+    ];
+    for (name, signature, inputs, output, lhs, rhs, expected_truth) in cases {
+        let arithmetic = || {
+            BatchProjectionExecutor::new(
+                config.clone(),
+                input(inputs.to_vec(), vec![lhs.clone(), rhs.clone()], 3, &config),
+                vec![call(
+                    signature,
+                    &output,
+                    vec![slot(0, &inputs[0]), slot(1, &inputs[1])],
+                )],
+            )
+            .unwrap()
+        };
+        let original = block_on(arithmetic().next_batch(3));
+        let image = decimals(&original, 0);
+        if name == "81-digits" {
+            assert_eq!(image[0].unwrap().prec_and_frac().0, 81);
+            assert!(!image[0].unwrap().is_negative());
+            assert!(image[2].unwrap().is_negative());
+        } else if name == "division" {
+            assert_eq!(image[0].unwrap().to_string_value(), "0.166666666");
+            assert_eq!(image[0].unwrap().frac_cnt(), 9);
+            assert_eq!(image[1].unwrap().frac_cnt(), 4);
+        } else {
+            let words = image[0].unwrap().tiforth_words();
+            assert_eq!(words.2, 31);
+            let hidden_index = if name == "hidden" { 4 } else { 5 };
+            assert_ne!(words.4[hidden_index], 0, "{words:?}");
+        }
+        let quota = Arc::new(MemoryQuota::new(4096));
+        let id = format!("work-decimal-{name}");
+        let observer = observe(&id);
+        let mut mid = bridge(
+            arithmetic(),
+            std::slice::from_ref(&output),
+            config.clone(),
+            &id,
+            quota.clone(),
+        );
+        let bridged = block_on(mid.next_batch(3));
+        assert_eq!(
+            decimals(&bridged, 0)
+                .iter()
+                .map(|v| v.map(|d| d.tiforth_words()))
+                .collect::<Vec<_>>(),
+            image
+                .iter()
+                .map(|v| v.map(|d| d.tiforth_words()))
+                .collect::<Vec<_>>()
+        );
+        // The enabled SQL kernel follows Go's all-words zero test.
+        let expected_enabled = if name == "tail" {
+            vec![Some(0), Some(1), None]
+        } else {
+            expected_truth.clone()
+        };
+        assert_eq!(integers(&bridged, 1), expected_enabled, "{name}");
+        assert_eq!(mid.schema()[0], output);
+        let mut above = BatchProjectionExecutor::new(
+            config.clone(),
+            bridge(
+                arithmetic(),
+                std::slice::from_ref(&output),
+                config.clone(),
+                &id,
+                quota.clone(),
+            ),
+            vec![call(
+                ScalarFuncSig::UnaryNotDecimal,
+                &boolean,
+                vec![slot(0, &output)],
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            integers(&block_on(above.next_batch(3)), 0),
+            expected_truth,
+            "{name}"
+        );
+        drop(above);
+        drop(mid);
+        assert_eq!(quota.in_use(), 0);
+        let watch = observer.trace.lock().unwrap();
+        assert_eq!(watch.opens, ["projection", "projection"]);
+        assert_eq!(watch.pages, [(3, true), (3, true)]);
+    }
+}
+
+#[test]
+fn downstream_native_decimal_cast_and_width_diagnostics_survive_arrow() {
+    let arithmetic_output = decimal(5, 4);
+    let after_cast = decimal(65, 0);
+    let rhs_field = decimal(17, 0);
+    let string = field(FieldTypeTp::VarString, 65, 0);
+    let id = "working-decimal-downstream";
+    let observer = observe(id);
+    let quota = Arc::new(MemoryQuota::new(4096));
+    for padded in [false, true] {
+        let config = Arc::new(EvalConfig::new());
+        let text = format!("{}1{}", if padded { "0" } else { "" }, "0".repeat(63));
+        let power = format!("1{}", "0".repeat(16));
+        let native = || {
+            BatchProjectionExecutor::new(
+                config.clone(),
+                input(
+                    vec![string.clone(), rhs_field.clone()],
+                    vec![
+                        VectorValue::Bytes(vec![Some(text.as_bytes().to_vec())].into()),
+                        vector(&[Some(&power)]),
+                    ],
+                    1,
+                    &config,
+                ),
+                vec![
+                    call(
+                        ScalarFuncSig::CastStringAsDecimal,
+                        &after_cast,
+                        vec![slot(0, &string)],
+                    ),
+                    slot(1, &rhs_field),
+                ],
+            )
+            .unwrap()
+        };
+        let source = block_on(native().next_batch(1));
+        assert_eq!(
+            decimals(&source, 0)[0].unwrap().tiforth_words().1,
+            if padded { 65 } else { 64 }
+        );
+        let mut final_projection = BatchProjectionExecutor::new(
+            config.clone(),
+            bridge(
+                native(),
+                &[after_cast.clone(), rhs_field.clone()],
+                config.clone(),
+                id,
+                quota.clone(),
+            ),
+            vec![call(
+                ScalarFuncSig::MultiplyDecimal,
+                &after_cast,
+                vec![slot(0, &after_cast), slot(1, &rhs_field)],
+            )],
+        )
+        .unwrap();
+        let result = block_on(final_projection.next_batch(1));
+        if padded {
+            assert!(format!("{:?}", result.is_drained).contains("1690"));
+        } else {
+            assert_eq!(decimals(&result, 0)[0].unwrap().prec_and_frac().0, 80);
+        }
+        let mut desc = Projection::default();
+        desc.set_exprs(vec![call(
+            ScalarFuncSig::MultiplyDecimal,
+            &after_cast,
+            vec![slot(0, &after_cast), slot(1, &rhs_field)],
+        )].into());
+        assert_working_product_declined(
+            &desc,
+            &[after_cast.clone(), rhs_field.clone()],
+            &config,
+            "working-product-after-native-cast",
+        );
+        assert_eq!(quota.in_use(), 0);
+
+    }
+    for (scale, warn) in [(9, false), (4, false), (4, true)] {
+        let input_field = decimal(1, 0);
+        let mut config = EvalConfig::new();
+        config.set_div_precision_incr(4).set_max_warning_cnt(8);
+        if warn {
+            config.set_flag(Flag::TRUNCATE_AS_WARNING);
+        }
+        let config = Arc::new(config);
+        let arithmetic = BatchProjectionExecutor::new(
+            config.clone(),
+            input(
+                vec![input_field.clone(), input_field.clone()],
+                vec![vector(&[Some("1")]), vector(&[Some("6")])],
+                1,
+                &config,
+            ),
+            vec![call(
+                ScalarFuncSig::DivideDecimal,
+                &arithmetic_output,
+                vec![slot(0, &input_field), slot(1, &input_field)],
+            )],
+        )
+        .unwrap();
+        let mut final_projection = BatchProjectionExecutor::new(
+            config.clone(),
+            bridge(
+                arithmetic,
+                std::slice::from_ref(&arithmetic_output),
+                config,
+                id,
+                quota.clone(),
+            ),
+            vec![call(
+                ScalarFuncSig::CastDecimalAsDecimal,
+                &decimal(scale + 1, scale),
+                vec![slot(0, &arithmetic_output)],
+            )],
+        )
+        .unwrap();
+        let result = block_on(final_projection.next_batch(1));
+        match (scale, warn) {
+            (9, false) => assert_eq!(
+                decimals(&result, 0)[0].unwrap().to_string_value(),
+                "0.166666666"
+            ),
+            (4, false) => assert!(format!("{:?}", result.is_drained).contains("1265")),
+            (4, true) => {
+                assert_eq!(decimals(&result, 0)[0].unwrap().to_string_value(), "0.1667");
+                assert_eq!(result.warnings.warning_cnt, 1);
+                assert_eq!(result.warnings.warnings[0].get_code(), 1265);
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(observer.trace.lock().unwrap().opens.len(), 5);
+    assert_eq!(quota.in_use(), 0);
+}
+
+#[test]
+fn wire_literals_match_native_working_words_and_binary_json() {
+    use tidb_query_datatype::codec::{data_type::Json, mysql::json::JsonEncoder};
+
+    fn literal(kind: ExprType, field: &FieldType, bytes: &[u8]) -> Expr {
+        let mut expr = Expr::default();
+        expr.set_tp(kind);
+        expr.set_field_type(field.clone());
+        expr.set_val(bytes.to_vec());
+        expr
+    }
+
+    let declared = decimal(5, 4);
+    let boolean = field(FieldTypeTp::LongLong, 1, 0);
+    let json = field(FieldTypeTp::Json, -1, -1);
+    let wire = [
+        (&[9, 9, 0x89, 0xef, 0x21, 0xaa][..], false, 9, 166_666_666),
+        (&[1, 1, 0x81][..], false, 1, 100_000_000),
+        (&[1, 1, 0x7e][..], true, 1, 100_000_000),
+    ];
+    let mut exprs: Vec<_> = wire
+        .iter()
+        .map(|(bytes, ..)| literal(ExprType::MysqlDecimal, &declared, bytes))
+        .collect();
+    let doc = Json::from_array(vec![
+        Json::none().unwrap(),
+        Json::from_u64(u64::MAX).unwrap(),
+    ])
+    .unwrap();
+    let mut json_bytes = Vec::new();
+    json_bytes.write_json(doc.as_ref()).unwrap();
+    exprs.push(literal(ExprType::MysqlJson, &json, &json_bytes));
+    let json_null = literal(ExprType::MysqlJson, &json, &[0x04, 0x00]);
+    exprs.push(json_null);
+    exprs.push(literal(ExprType::Null, &json, &[]));
+    exprs.push(call(
+        ScalarFuncSig::UnaryNotDecimal,
+        &boolean,
+        vec![exprs[0].clone()],
+    ));
+
+    let config = Arc::new(EvalConfig::new());
+    let source = || input(vec![], vec![], 2, &config);
+    let mut native = BatchProjectionExecutor::new(config.clone(), source(), exprs.clone()).unwrap();
+    let mut desc = Projection::default();
+    desc.set_exprs(exprs.into());
+    let id = "native-wire-literal-images";
+    let observer = observe(id);
+    let quota = Arc::new(MemoryQuota::new(4096));
+    let mut enabled = Plan::bind_resolved(&desc, &[], quota.clone(), config.clone(), id)
+        .unwrap()
+        .build(source(), id, std::num::NonZeroUsize::MIN).expect("valid pipeline");
+    assert_eq!(native.schema(), enabled.schema());
+    let original = block_on(native.next_batch(2));
+    let delegated = block_on(enabled.next_batch(2));
+    assert_eq!(original.logical_rows, delegated.logical_rows);
+    assert_eq!(original.warnings.warning_cnt, 0);
+    assert_eq!(delegated.warnings.warning_cnt, 0);
+    for (index, (encoded, negative, scale, fraction)) in wire.into_iter().enumerate() {
+        let image = (
+            negative,
+            0,
+            scale,
+            scale,
+            [fraction, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        for batch in [&original, &delegated] {
+            assert_eq!(
+                decimals(batch, index)
+                    .iter()
+                    .map(|n| n.unwrap().tiforth_words())
+                    .collect::<Vec<_>>(),
+                [image; 2]
+            );
+        }
+        println!("DECIMAL literal {encoded:02x?} declaration=(5,4) raw={image:?}");
+    }
+    for (index, expected) in [
+        (3, Some(json_bytes.as_slice())),
+        (4, Some(&[0x04, 0x00][..])),
+        (5, None),
+    ] {
+        for batch in [&original, &delegated] {
+            let LazyBatchColumn::Decoded(VectorValue::Json(values)) =
+                &batch.physical_columns[index]
+            else {
+                panic!("expected decoded native BinaryJSON output");
+            };
+            for &row in &batch.logical_rows {
+                let actual = values.get(row).map(|value| {
+                    let mut bytes = Vec::new();
+                    bytes.write_json(value).unwrap();
+                    bytes
+                });
+                assert_eq!(actual.as_deref(), expected);
+            }
+        }
+    }
+    assert_eq!(integers(&original, 6), [Some(0); 2]);
+    assert_eq!(integers(&delegated, 6), [Some(0); 2]);
+    let watch = observer.trace.lock().unwrap();
+    assert_eq!(watch.opens, ["projection"]);
+    assert_eq!(watch.native, 0);
+    assert!(
+        watch.arrow_types[..3]
+            .iter()
+            .all(|ty| *ty == arrow_schema::DataType::FixedSizeBinary(40))
+    );
+    assert_eq!(quota.in_use(), 0);
+}
+
+#[test]
+fn product_decimal_multiply_preserves_native_fractional_words() {
+    let config = Arc::new(EvalConfig::new());
+    let input_field = decimal(65, 30);
+    let fields = vec![input_field.clone(); 2];
+    let hidden = format!("0.{}1", "0".repeat(15));
+    let tiny = format!("0.{}1", "0".repeat(19));
+    let crowded = format!("{}.123456789", "9".repeat(70));
+    let left = [
+        Some("1.25"),
+        Some("-10.001"),
+        Some("0.00"),
+        Some(hidden.as_str()),
+        Some(tiny.as_str()),
+        Some(crowded.as_str()),
+        None,
+    ];
+    let right = [
+        Some("2.1"),
+        Some("2.0"),
+        Some("-1.2"),
+        Some(hidden.as_str()),
+        Some(tiny.as_str()),
+        Some("0.987654321"),
+        Some("2.0"),
+    ];
+    let source = || input(fields.clone(), vec![vector(&left), vector(&right)], left.len(), &config);
+    let multiply = call(
+        ScalarFuncSig::MultiplyDecimal,
+        &input_field,
+        vec![slot(0, &input_field), slot(1, &input_field)],
+    );
+    let mut native =
+        BatchProjectionExecutor::new(config.clone(), source(), vec![multiply.clone()]).unwrap();
+    let expected = block_on(native.next_batch(left.len()));
+    assert_eq!(expected.warnings.warning_cnt, 0);
+    let mut desc = Projection::default();
+    desc.set_exprs(vec![multiply].into());
+    assert_working_product_declined(
+        &desc,
+        &fields,
+        &config,
+        "working-fractional-product",
+    );
+    let native = decimals(&expected, 0);
+    assert_eq!(native[0], Some("2.625".parse().unwrap()));
+    assert_eq!(native[1], Some("-20.002".parse().unwrap()));
+    assert_eq!(native[2], Some("0".parse().unwrap()));
+    assert_eq!(native[3].unwrap().frac_cnt(), 31);
+    assert_eq!(native[4], Some("0".parse().unwrap()));
+    assert_eq!(native[6], None);
+}
+
+#[test]
+fn working_product_declines_the_whole_case_projection() {
+    let config = Arc::new(EvalConfig::new());
+    let lhs = decimal(64, 0);
+    let rhs = decimal(18, 0);
+    let amount = decimal(65, 0);
+    let condition = field(FieldTypeTp::LongLong, 1, 0);
+    let fields = vec![lhs.clone(), rhs.clone(), condition.clone()];
+    let too_wide_left = "9".repeat(64);
+    let too_wide_right = "9".repeat(18);
+    let source = |take_product: bool| {
+        input(
+            fields.clone(),
+            vec![
+                vector(&[Some(&too_wide_left)]),
+                vector(&[Some(&too_wide_right)]),
+                VectorValue::Int(vec![Some(i64::from(take_product))].into()),
+            ],
+            1,
+            &config,
+        )
+    };
+    let multiply = call(
+        ScalarFuncSig::MultiplyDecimal,
+        &amount,
+        vec![slot(0, &lhs), slot(1, &rhs)],
+    );
+    let mut fallback = Expr::default();
+    fallback.set_tp(ExprType::MysqlDecimal);
+    fallback.set_field_type(amount.clone());
+    fallback.set_val(vec![1, 0, 0x87]);
+    let choose = call(
+        ScalarFuncSig::CaseWhenDecimal,
+        &amount,
+        vec![slot(2, &condition), multiply.clone(), fallback.clone()],
+    );
+    let mut desc = Projection::default();
+    desc.set_exprs(vec![choose.clone()].into());
+    assert_working_product_declined(
+        &desc,
+        &fields,
+        &config,
+        "working-product-in-case",
+    );
+    let separate_product = call(
+        ScalarFuncSig::MultiplyDecimal,
+        &amount,
+        vec![slot(1, &rhs), fallback],
+    );
+    desc.set_exprs(vec![separate_product, choose.clone()].into());
+    assert_working_product_declined(
+        &desc,
+        &fields,
+        &config,
+        "working-product-after-case",
+    );
+
+    // Native TiKV evaluates the unselected THEN arm eagerly.
+    for chosen in [false, true] {
+        let mut case = BatchProjectionExecutor::new(
+            config.clone(), source(chosen), vec![choose.clone()],
+        ).unwrap();
+        let error = block_on(case.next_batch(1)).is_drained.unwrap_err();
+        assert!(format!("{error:?}").contains("1690"), "{error:?}");
+    }
+}
+
+#[test]
+fn working_product_declines_multi_condition_selection() {
+    let config = Arc::new(EvalConfig::new());
+    let lhs = decimal(64, 0);
+    let rhs = decimal(18, 0);
+    let amount = decimal(65, 0);
+    let boolean = field(FieldTypeTp::LongLong, 1, 0);
+    let fields = vec![lhs.clone(), rhs.clone(), boolean.clone()];
+    let product = call(
+        ScalarFuncSig::MultiplyDecimal,
+        &amount,
+        vec![slot(0, &lhs), slot(1, &rhs)],
+    );
+    let predicate = call(ScalarFuncSig::DecimalIsNull, &boolean, vec![product]);
+    let left = "9".repeat(64);
+    let right = "9".repeat(18);
+    let source = || {
+        input(
+            fields.clone(),
+            vec![
+                vector(&[Some(&left), None]),
+                vector(&[Some(&right), Some(&right)]),
+                VectorValue::Int(vec![Some(0), Some(1)].into()),
+            ],
+            2,
+            &config,
+        )
+    };
+    let tag = "working-multiply-multiple-conditions";
+    let observer = observe(tag);
+    let quota = Arc::new(MemoryQuota::new(1 << 16));
+    let mut selection = tipb::Selection::default();
+    selection.set_conditions(vec![predicate.clone()].into());
+    let plan = |selection: &tipb::Selection| {
+        crate::tiforth_selection::typed::Plan::try_bind_resolved(
+            selection, &fields, quota.clone(), config.clone(), tag,
+        ).unwrap()
+    };
+    assert!(plan(&selection).is_none());
+    assert_eq!(observer.trace.lock().unwrap().catalog_decline.as_deref(), Some(WORKING_MULTIPLY_DECLINE));
+
+    let conditions = vec![slot(2, &boolean), predicate];
+    selection.set_conditions(conditions.clone().into());
+    assert!(plan(&selection).is_none());
+    assert_eq!(observer.trace.lock().unwrap().catalog_decline.as_deref(), Some(WORKING_MULTIPLY_DECLINE));
+
+    let mut native = crate::selection_executor::BatchSelectionExecutor::new(
+        config.clone(), source(), conditions,
+    ).unwrap();
+    let native = block_on(native.next_batch(2));
+    assert!(native.is_drained.is_ok());
+    assert_eq!(native.logical_rows, [1]);
+    assert_eq!(native.warnings.warning_cnt, 0);
+    assert_eq!(quota.in_use(), 0);
+}
+
+#[test]
+fn product_integer_multiply_retains_native_decimal_display_scale() {
+    use tidb_query_datatype::codec::mysql::Res;
+
+    let config = Arc::new(EvalConfig::new());
+    let amount = decimal(65, 0);
+    let fields = [amount.clone(), amount.clone()];
+    let fractional: Decimal = format!("1{}.1", "0".repeat(63)).parse().unwrap();
+    let integer: Decimal = "100000000".parse().unwrap();
+    let Res::Truncated(native) = &fractional * &integer else {
+        panic!("expected native fractional capacity to be exhausted");
+    };
+    let zero = Decimal::from_tiforth_words(false, 1, 0, 4, [0; 9]).unwrap();
+    let integer: Decimal = "1".parse().unwrap();
+    let mut desc = Projection::default();
+    let mul = call(
+        ScalarFuncSig::MultiplyDecimal,
+        &amount,
+        vec![slot(0, &amount), slot(1, &amount)],
+    );
+    desc.set_exprs(vec![mul.clone()].into());
+    for (left, expected_scale) in [(native, 1), (zero, 4)] {
+        let (_, _, actual, display, _) = left.tiforth_words();
+        assert_eq!((actual, display), (0, expected_scale));
+        let source = || {
+            input(
+                fields.to_vec(),
+                vec![
+                    VectorValue::Decimal(vec![Some(left)].into()),
+                    VectorValue::Decimal(vec![Some(integer)].into()),
+                ],
+                1,
+                &config,
+            )
+        };
+        let mut native_executor =
+            BatchProjectionExecutor::new(config.clone(), source(), vec![mul.clone()]).unwrap();
+        let expected = decimals(&block_on(native_executor.next_batch(1)), 0)[0].unwrap();
+        assert_working_product_declined(
+            &desc,
+            &fields,
+            &config,
+            "working-product-integer-display-scale",
+        );
+        assert_eq!(expected.tiforth_words().3, expected_scale);
+    }
+}
+
+/// A Working product stays native inside IFNULL, with its native scale.
+#[test]
+fn product_decimal_ifnull_keeps_working_product_words() {
+    let config = Arc::new(EvalConfig::new());
+    let input_field = decimal(65, 30);
+    let fields = vec![input_field.clone(); 3];
+    let hidden = format!("0.{}1", "0".repeat(15));
+    let left = [Some(hidden.as_str()), Some("1.25"), None, Some("-0.5"), None];
+    let right = [Some(hidden.as_str()), Some("2.1"), Some("3"), None, None];
+    let other = [Some("8"), None, Some("7"), Some("-0.000001"), None];
+    let source = || {
+        input(
+            fields.clone(),
+            vec![vector(&left), vector(&right), vector(&other)],
+            left.len(),
+            &config,
+        )
+    };
+    let multiply = call(
+        ScalarFuncSig::MultiplyDecimal,
+        &input_field,
+        vec![slot(0, &input_field), slot(1, &input_field)],
+    );
+    let ifnull = call(
+        ScalarFuncSig::IfNullDecimal,
+        &input_field,
+        vec![multiply, slot(2, &input_field)],
+    );
+    let mut native =
+        BatchProjectionExecutor::new(config.clone(), source(), vec![ifnull.clone()]).unwrap();
+    let expected = block_on(native.next_batch(left.len()));
+    assert_eq!(expected.warnings.warning_cnt, 0);
+    // The first row's product keeps 31 working fraction digits over the
+    // declared 30.
+    let first = decimals(&expected, 0)[0].unwrap();
+    eprintln!(
+        "ifnull working arm: actual frac {} declared frac {}",
+        first.frac_cnt(),
+        input_field.get_decimal()
+    );
+    assert!(i32::from(first.frac_cnt()) > input_field.get_decimal());
+    let mut desc = Projection::default();
+    desc.set_exprs(vec![ifnull].into());
+    assert_working_product_declined(
+        &desc,
+        &fields,
+        &config,
+        "working-product-in-ifnull",
+    );
+    assert_eq!(decimals(&expected, 0)[2], Some("7".parse().unwrap()));
+    assert_eq!(decimals(&expected, 0)[4], None);
+}
+
+/// IFNULL whose fallback is a DECIMAL literal with its own narrower
+/// declaration: TiForth binds a branch form only when every value arm has
+/// exactly the result type, so the call is declined and stays native on all
+/// three hosts (a coverage gap for the control family port, #refine:#69).
+#[test]
+fn product_decimal_ifnull_with_narrower_literal_declines() {
+    let config = Arc::new(EvalConfig::new());
+    let input_field = decimal(65, 30);
+    let fields = vec![input_field.clone(); 2];
+    let multiply = call(
+        ScalarFuncSig::MultiplyDecimal,
+        &input_field,
+        vec![slot(0, &input_field), slot(1, &input_field)],
+    );
+    let mut fallback = Expr::default();
+    fallback.set_tp(ExprType::MysqlDecimal);
+    fallback.set_field_type(decimal(1, 0));
+    fallback.set_val(vec![1, 0, 0x87]);
+    let ifnull = call(ScalarFuncSig::IfNullDecimal, &input_field, vec![multiply, fallback]);
+    let mut desc = Projection::default();
+    desc.set_exprs(vec![ifnull].into());
+    let quota = Arc::new(MemoryQuota::new(1 << 16));
+    let tag = "working-decimal-ifnull-literal";
+    let observer = observe(tag);
+    let bound = Plan::try_bind_resolved(&desc, &fields, quota, config, tag).unwrap();
+    assert!(bound.is_none());
+    assert_eq!(
+        observer.trace.lock().unwrap().catalog_decline.as_deref(),
+        Some("TiForth does not support the resolved call ifnulldecimal with these types or call options")
+    );
+}
+
+#[test]
+fn working_decimal_comparison_declines_for_columns_but_not_fitted_literals() {
+    use crate::tiforth_projection::resolved::BoundInputs;
+
+    let amount = decimal(18, 4);
+    let boolean = field(FieldTypeTp::LongLong, 1, 0);
+    let config = Arc::new(EvalConfig::new());
+    let tag = "working-decimal-comparison";
+    let observer = observe(tag);
+    let columns = [amount.clone(), amount.clone()];
+    let mut constant = Expr::default();
+    constant.set_tp(ExprType::MysqlDecimal);
+    constant.set_field_type(amount.clone());
+    // The native wire image preserves all four declared fractional digits.
+    constant.set_val(vec![5, 4, 0x89, 0x26, 0xac]);
+    let literal = BoundInputs::new(
+        &[constant.clone()], &columns, config.clone(), "fitted-comparison-literal", false,
+    ).unwrap().unwrap();
+    assert_eq!(literal.bound[0].physical_layout(), tiforth_types::PhysicalLayout::Default);
+    // Go PbConverter keeps the literal's actual scale even when its field
+    // declaration has been aligned with the comparison column.
+    let mut shorter_wire = constant.clone();
+    shorter_wire.set_val(vec![3, 2, 0x89, 0x63]);
+    let working = BoundInputs::new(
+        &[shorter_wire.clone()], &columns, config.clone(), "working-comparison-literal", false,
+    ).unwrap().unwrap();
+    assert_eq!(
+        working.bound[0].physical_layout(),
+        tiforth_types::PhysicalLayout::DecimalIntermediate(tiforth_types::DecimalIntermediateLayout::Words),
+    );
+    for sig in [
+        ScalarFuncSig::EqDecimal,
+        ScalarFuncSig::NeDecimal,
+        ScalarFuncSig::LtDecimal,
+        ScalarFuncSig::LeDecimal,
+        ScalarFuncSig::GtDecimal,
+        ScalarFuncSig::GeDecimal,
+        ScalarFuncSig::NullEqDecimal,
+    ] {
+        for right in [slot(1, &amount), constant.clone(), shorter_wire.clone()] {
+            let comparison = call(sig, &boolean, vec![slot(0, &amount), right]);
+            for selection in [false, true] {
+                assert!(BoundInputs::new(
+                    &[comparison.clone()], &columns, config.clone(), tag, selection,
+                ).unwrap().is_none(), "{sig:?}");
+            }
+        }
+        let fitted = call(sig, &boolean, vec![constant.clone(), constant.clone()]);
+        assert!(
+            BoundInputs::new(&[fitted], &columns, config.clone(), tag, false)
+                .unwrap().is_some(),
+            "{sig:?}",
+        );
+    }
+    assert_eq!(
+        observer.trace.lock().unwrap().catalog_decline.as_deref(),
+        Some("DECIMAL working-word comparison or branch stays native"),
+    );
+}
+
+#[test]
+fn working_decimal_fallback_preserves_skipped_diagnostics() {
+    use crate::tiforth_projection::resolved::BoundInputs;
+
+    let amount = decimal(18, 4);
+    let boolean = field(FieldTypeTp::LongLong, 1, 0);
+    let mut text = field(FieldTypeTp::VarString, 20, 0);
+    text.set_charset("binary".into());
+    text.set_collate(-63);
+    let fields = [amount.clone(), amount.clone(), boolean.clone(), text.clone()];
+    let mut settings = EvalConfig::new();
+    settings.set_flag(Flag::TRUNCATE_AS_WARNING);
+    let config = Arc::new(settings);
+    let native_source = || input(
+        fields.to_vec(),
+        vec![
+            vector(&[Some("2.0000")]),
+            vector(&[Some("3.0000")]),
+            VectorValue::Int(vec![Some(1)].into()),
+            VectorValue::Bytes(vec![Some(b"bad".to_vec())].into()),
+        ],
+        1,
+        &config,
+    );
+    let cast = call(ScalarFuncSig::CastStringAsInt, &boolean, vec![slot(3, &text)]);
+    let cast_arm = call(
+        ScalarFuncSig::IfDecimal,
+        &amount,
+        vec![cast.clone(), slot(0, &amount), slot(1, &amount)],
+    );
+    let safe = |sig, value| match sig {
+        ScalarFuncSig::IfDecimal | ScalarFuncSig::CaseWhenDecimal => {
+            call(sig, &amount, vec![slot(2, &boolean), slot(0, &amount), value])
+        }
+        _ => call(sig, &amount, vec![slot(0, &amount), value]),
+    };
+    for sig in [
+        ScalarFuncSig::IfDecimal,
+        ScalarFuncSig::CaseWhenDecimal,
+        ScalarFuncSig::IfNullDecimal,
+        ScalarFuncSig::CoalesceDecimal,
+    ] {
+        let plain = safe(sig, slot(1, &amount));
+        assert!(BoundInputs::new(
+            &[plain.clone()], &fields, config.clone(), "safe-working-branch", false,
+        ).unwrap().is_none(), "{sig:?}");
+        let mut native = BatchProjectionExecutor::new(
+            config.clone(), native_source(), vec![plain],
+        ).unwrap();
+        let batch = block_on(native.next_batch(1));
+        assert_eq!(decimals(&batch, 0)[0].unwrap().to_string(), "2.0000");
+        assert_eq!(batch.warnings.warning_cnt, 0);
+
+        let guarded = safe(sig, cast_arm.clone());
+        let tag = format!("guarded-working-branch-{sig:?}");
+        let mut desc = Projection::default();
+        desc.set_exprs(vec![guarded.clone()].into());
+        let quota = Arc::new(MemoryQuota::new(1 << 20));
+        let plan = Plan::try_bind_resolved(&desc, &fields, quota, config.clone(), &tag)
+            .unwrap().expect("skipped diagnostic keeps the projection in TiForth");
+        let mut enabled = plan.build(native_source(), &tag, std::num::NonZeroUsize::MIN).unwrap();
+        let batch = block_on(enabled.next_batch(1));
+        assert_eq!(decimals(&batch, 0)[0].unwrap().to_string(), "2.0000", "{sig:?}");
+        assert_eq!(batch.warnings.warning_cnt, 0, "{sig:?}");
+        let mut native = BatchProjectionExecutor::new(
+            config.clone(), native_source(), vec![guarded],
+        ).unwrap();
+        assert_eq!(block_on(native.next_batch(1)).warnings.warning_cnt, 1, "{sig:?}");
+    }
+
+    let comparison = call(
+        ScalarFuncSig::EqDecimal, &boolean, vec![slot(0, &amount), slot(1, &amount)],
+    );
+    let lazy = call(
+        ScalarFuncSig::IfInt, &boolean, vec![slot(2, &boolean), slot(2, &boolean), cast.clone()],
+    );
+    assert!(BoundInputs::new(
+        &[comparison.clone(), lazy], &fields, config.clone(), "guarded-output-list", false,
+    ).unwrap().is_some());
+    assert!(BoundInputs::new(
+        &[comparison.clone(), cast.clone()], &fields, config.clone(), "guarded-predicate-list", true,
+    ).unwrap().is_some());
+    assert!(BoundInputs::new(
+        &[cast, comparison], &fields, config, "eager-first-predicate", true,
+    ).unwrap().is_none());
+}
+
+#[test]
+fn working_decimal_case_keeps_implicit_byte_truth_in_a_later_condition() {
+    let amount = decimal(18, 4);
+    let boolean = field(FieldTypeTp::LongLong, 1, 0);
+    let mut text = field(FieldTypeTp::VarString, 20, 0);
+    text.set_charset("binary".into());
+    text.set_collate(-63);
+    let fields = [amount.clone(), amount.clone(), boolean.clone(), text.clone()];
+    let config = Arc::new(EvalConfig::from_flag(Flag::TRUNCATE_AS_WARNING));
+    let source = |first: i64| {
+        input(
+            fields.to_vec(),
+            vec![
+                vector(&[Some("2.0000")]),
+                vector(&[Some("3.0000")]),
+                VectorValue::Int(vec![Some(first)].into()),
+                VectorValue::Bytes(vec![Some(b"bad".to_vec())].into()),
+            ],
+            1,
+            &config,
+        )
+    };
+    let choose = call(
+        ScalarFuncSig::CaseWhenDecimal,
+        &amount,
+        vec![
+            slot(2, &boolean),
+            slot(0, &amount),
+            slot(3, &text),
+            slot(0, &amount),
+            slot(1, &amount),
+        ],
+    );
+    let mut desc = Projection::default();
+    desc.set_exprs(vec![choose.clone()].into());
+    for (first, result, warnings) in [(1, "2.0000", 0), (0, "3.0000", 1)] {
+        let tag = format!("working-decimal-case-byte-condition-{first}");
+        let quota = Arc::new(MemoryQuota::new(1 << 20));
+        let plan = Plan::try_bind_resolved(&desc, &fields, quota, config.clone(), &tag)
+            .unwrap()
+            .expect("a later WHEN can report during implicit byte truth conversion");
+        let mut projection = plan.build(source(first), &tag, std::num::NonZeroUsize::MIN).unwrap();
+        let output = block_on(projection.next_batch(1));
+        assert_eq!(decimals(&output, 0)[0].unwrap().to_string(), result);
+        assert_eq!(output.warnings.warning_cnt, warnings);
+        if warnings != 0 {
+            assert_eq!(output.warnings.warnings[0].get_code(), 1292);
+        }
+    }
+    // This synthetic wire plan exercises the adapter's implicit conversion.
+    // The native CASE compiler accepts only integer-typed conditions.
+    assert!(BatchProjectionExecutor::new(config.clone(), source(1), vec![choose]).is_err());
+}

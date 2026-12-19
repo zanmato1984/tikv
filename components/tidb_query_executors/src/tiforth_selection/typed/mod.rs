@@ -1,0 +1,352 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! Bind general typed predicates through the catalog and return survivor
+//! positions in the original TiKV physical columns. One or two integer
+//! comparisons bind on the integer route (`super::Plan`) first.
+mod unary_warning_input;
+
+use std::{num::NonZeroUsize, sync::Arc};
+
+use arrow_array::{Int64Array, RecordBatch};
+use arrow_buffer::Buffer;
+use arrow_schema::Schema;
+use async_trait::async_trait;
+use broken_pipeline::{SharedPipeOp, traits::arrow::ArrowTypes};
+use tidb_query_common::{
+    Result,
+    error::Error,
+    metrics::{ExecutorName, record_executor_work},
+    storage::IntervalRange,
+};
+use tidb_query_datatype::expr::{EvalConfig, EvalContext};
+use tiforth_memory::HostMemory;
+use tikv_util::memory::MemoryQuota;
+use tipb::{FieldType, Selection};
+
+use tiforth_operator::{
+    expression_program::ExpressionConfig,
+    selection::{SelectionPipe, SelectionPlan},
+};
+use crate::{interface::*, tiforth_stream::Fragment};
+use super::SELECTION_BATCH_ROWS;
+
+pub(crate) struct Plan {
+    pub(crate) typed: crate::tiforth_projection::resolved::TypedInputs,
+    input: Arc<Schema>,
+    memory: HostMemory,
+    /// Compiled once; each build opens a pipe with the request's tasks.
+    plan: Arc<SelectionPlan>,
+    expression: ExpressionConfig,
+}
+
+impl Plan {
+    #[cfg(test)]
+    pub(crate) fn bind_resolved(
+        desc: &Selection,
+        native: &[FieldType],
+        quota: Arc<MemoryQuota>,
+        config: Arc<EvalConfig>,
+        id: &str,
+    ) -> Result<Self> {
+        Self::try_bind_resolved(desc, native, quota, config, id)?
+            .ok_or_else(|| diagnostic("catalog declined the selection"))
+    }
+
+    pub(crate) fn try_bind_resolved(
+        desc: &Selection,
+        native: &[FieldType],
+        quota: Arc<MemoryQuota>,
+        config: Arc<EvalConfig>,
+        id: &str,
+    ) -> Result<Option<Self>> {
+        use crate::tiforth_projection::resolved::BoundInputs;
+        let Some(inputs) = BoundInputs::new(desc.get_conditions(), native, config, id, true)? else {
+            return Ok(None);
+        };
+        let fields = BoundInputs::fields(&inputs.logical);
+        let logical = inputs.logical_schema(&fields)?;
+        crate::tiforth_resolved::attempt(id);
+        let memory = crate::tiforth_memory::host_memory(quota);
+        // A page can relax a NOT NULL field that stores a NULL. Selection then
+        // binds that page's physical validity.
+        // A local program uses no invocation services, so it runs on any
+        // number of tasks.
+        let plan = SelectionPlan::compile_local(&inputs.bound, logical).map_err(diagnostic)?;
+        let expression =
+            ExpressionConfig::default().context(inputs.statement()).diagnostics(inputs.reporter());
+        Ok(Some(Self {
+            input: inputs.arrow,
+            typed: inputs.typed,
+            memory,
+            plan,
+            expression,
+        }))
+    }
+
+    pub(crate) fn build<Src: BatchExecutor>(
+        self,
+        src: Src,
+        config: Arc<EvalConfig>,
+        _id: &str,
+        tasks: NonZeroUsize,
+    ) -> Result<SelectionExec<Src>> {
+        // Native BatchSelectionExecutor evaluates each condition over the
+        // page's surviving rows before the next one. Without this, a
+        // predicate that may report runs row by row (row-ordered handoff).
+        let pipe = SelectionPipe::from_bound(self.plan, self.memory.clone(), tasks.get())
+            .with_predicate_major_batch()
+            .with_config(self.expression)
+            .map_err(diagnostic)?;
+        let pipe: SharedPipeOp<ArrowTypes> = Arc::new(pipe);
+        #[cfg(feature = "testexport")]
+        let observer = crate::tiforth_projection_test::lookup(_id);
+        #[cfg(feature = "testexport")]
+        let pipe = crate::tiforth_projection_test::trace_selection(pipe, observer.clone());
+        #[cfg(feature = "testexport")]
+        let operator_name = pipe.name().to_owned();
+        let fragment = Fragment::new(pipe, tasks).map_err(diagnostic)?;
+        #[cfg(feature = "testexport")]
+        if let Some(watch) = &observer {
+            watch.lock().unwrap().opens.push(operator_name);
+        }
+        Ok(SelectionExec {
+            src,
+            typed: self.typed,
+            input: self.input,
+            memory: self.memory,
+            fragment,
+            context: EvalContext::new(config),
+            scan_pages: unary_warning_input::ScanPages::default(),
+            direct: Default::default(),
+            #[cfg(feature = "testexport")]
+            observer,
+        })
+    }
+}
+
+pub(crate) struct SelectionExec<Src> {
+    src: Src,
+    typed: crate::tiforth_projection::resolved::TypedInputs,
+    input: Arc<Schema>,
+    memory: HostMemory,
+    fragment: Fragment,
+    context: EvalContext,
+    scan_pages: unary_warning_input::ScanPages,
+    /// The integer columns the scan decodes for this chain.
+    direct: crate::tiforth_direct::DirectIntegers,
+    #[cfg(feature = "testexport")]
+    observer: Option<crate::tiforth_projection_test::Observer>,
+}
+
+impl<Src> SelectionExec<Src> {
+    /// What each input slot needs from the scan (see `tiforth_direct`).
+    pub(crate) fn direct_needs(&self) -> Vec<(usize, Option<tiforth_types::IntegerStorage>)> {
+        self.typed.direct_needs(&self.input)
+    }
+
+    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectIntegers) -> Self {
+        self.direct = direct;
+        self
+    }
+}
+
+fn diagnostic(e: impl std::fmt::Display) -> Error {
+    other_err!("TiForth Selection: {}", e)
+}
+
+fn operand_values(page: &RecordBatch, slot: usize) -> Result<&Buffer> {
+    page.column(slot)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .map(|col| col.values().inner())
+        .ok_or_else(|| diagnostic("invalid signed operand in selection output"))
+}
+
+impl<Src: BatchExecutor> SelectionExec<Src> {
+    fn input_page(
+        &mut self,
+        child: &mut BatchExecuteResult,
+        direct: Option<&crate::tiforth_direct::DirectPage>,
+    ) -> Result<RecordBatch> {
+        let rows = &child.logical_rows;
+        let mut arrays = self.typed.arrays(
+            &mut child.physical_columns,
+            rows,
+            &self.input,
+            &self.memory,
+            direct,
+        )?;
+        // An admitted dense anchor lets BP slices map back to the native
+        // survivor positions independently of operand sign or byte layout.
+        let anchor = tiforth_memory::ScalarLayout::<i64>::try_new(rows.len(), 0)
+            .and_then(|l| l.try_allocate(&self.memory, tiforth_memory::SiteId::host(0x4b04)))
+            .map_err(diagnostic)?;
+        arrays.push(Arc::new(Int64Array::new(anchor.freeze(), None)));
+        let schema = crate::tiforth_bigint::observed_schema(&self.input, &arrays);
+        RecordBatch::try_new(schema, arrays).map_err(diagnostic)
+    }
+
+    fn select_batch(
+        &mut self,
+        child: &mut BatchExecuteResult,
+        direct: Option<&crate::tiforth_direct::DirectPage>,
+    ) -> Result<()> {
+        if child.logical_rows.len() > SELECTION_BATCH_ROWS {
+            self.typed.decode_selection_batch(
+                &mut child.physical_columns,
+                &child.logical_rows,
+                &self.input,
+            )?;
+        }
+        super::select_pages(child, |child, eof| self.select(child, direct, eof))
+    }
+
+    fn select(
+        &mut self,
+        child: &mut BatchExecuteResult,
+        direct: Option<&crate::tiforth_direct::DirectPage>,
+        eof: bool,
+    ) -> Result<()> {
+        let n = child.logical_rows.len();
+        let input = if n == 0 {
+            None
+        } else {
+            // Native work units for this exact shape: three RPN nodes and two column
+            // references.
+            record_executor_work(ExecutorName::batch_selection, (n as u64).saturating_mul(5));
+            Some(Arc::new(self.input_page(child, direct)?))
+        };
+        let anchor_slot = self.input.fields().len() - 1;
+        let anchor = input
+            .as_ref()
+            .map(|page| operand_values(page, anchor_slot).cloned())
+            .transpose()?;
+        let pushed = self.fragment.push(input, eof);
+        self.typed.take_warnings(&mut child.warnings);
+        if let Some(error) = self.typed.take_error() {
+            return Err(error);
+        }
+        let output = pushed.map_err(diagnostic)?;
+        #[cfg(feature = "testexport")]
+        if let Some(watch) = &self.observer {
+            let mut trace = watch.lock().unwrap();
+            trace
+                .source_pages
+                .push((n, eof, output.pages.iter().map(|b| b.num_rows()).collect()));
+            trace.finishes += usize::from(output.finished);
+            trace.resumes += usize::from(output.resumed);
+        }
+        // SelectionPipe emits zero-copy contiguous slices of this input.
+        // Map these ranges onto TiKV's existing row indices, preserving
+        // non-identity order and duplicate physical indices from the child.
+        let mut written = 0;
+        let mut previous_end = 0;
+        for run in output.pages {
+            let original = anchor
+                .as_ref()
+                .ok_or_else(|| diagnostic("survivor without an input"))?;
+            // The surviving rows must honour every NOT NULL declaration of
+            // the columns handed to TiForth. A NULL in a filtered row is
+            // allowed (docs/requirements.md#declared-not-null-at-host-receipt).
+            tiforth_types::check_declared_at(&self.input, &run, 0..run.num_rows())
+                .map_err(|code| diagnostic(format!("{code:?}")))?;
+            let slice = operand_values(&run, anchor_slot)?;
+            let offset = slice
+                .ptr_offset()
+                .checked_sub(original.ptr_offset())
+                .ok_or_else(|| diagnostic("survivor outside input"))?;
+            if slice.data_ptr() != original.data_ptr() || !offset.is_multiple_of(size_of::<i64>()) {
+                return Err(diagnostic("survivor is not an input slice"));
+            }
+            let start = offset / size_of::<i64>();
+            let end = start
+                .checked_add(run.num_rows())
+                .ok_or_else(|| diagnostic("survivor overflow"))?;
+            if start < previous_end || end > n {
+                return Err(diagnostic("survivor range outside logical rows"));
+            }
+            child.logical_rows.copy_within(start..end, written);
+            written += run.num_rows();
+            previous_end = end;
+        }
+        child.logical_rows.truncate(written);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl<Src: BatchExecutor> BatchExecutor for SelectionExec<Src> {
+    type StorageStats = Src::StorageStats;
+
+    fn schema(&self) -> &[FieldType] {
+        self.src.schema()
+    }
+    fn intermediate_schema(&self, index: usize) -> Result<&[FieldType]> {
+        self.src.intermediate_schema(index)
+    }
+    fn consume_and_fill_intermediate_results(
+        &mut self,
+        results: &mut [Vec<BatchExecuteResult>],
+    ) -> Result<()> {
+        self.src.consume_and_fill_intermediate_results(results)
+    }
+    async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
+        // Only a paged runner needs native scan boundaries. Keep streaming
+        // reads bounded even across long runs without survivors.
+        let (mut child, page) = if let Some(pending) = self.scan_pages.next(&self.context.cfg) {
+            pending
+        } else {
+            let requested = super::scan_demand(&self.context.cfg, scan_rows);
+            let demand = self.typed.child_demand(requested);
+            let demand = self.scan_pages.demand(demand);
+            #[cfg(feature = "testexport")]
+            if let Some(watch) = &self.observer {
+                watch.lock().unwrap().child_demands.push(demand);
+            }
+            let batch = self.src.next_batch(demand).await;
+            let page = self.direct.take(batch.physical_columns.rows_len());
+            match page {
+                Ok(page) if demand > 1 && self.typed.batches_warnings() => self
+                    .scan_pages
+                    .admit(batch, page, self.src.schema(), &self.context.cfg),
+                Ok(page) => (batch, page),
+                Err(e) => {
+                    let mut batch = batch;
+                    batch.is_drained = batch.is_drained.and(Err(e));
+                    batch.logical_rows.clear();
+                    return batch;
+                }
+            }
+        };
+        let selected = self.select_batch(&mut child, page.as_ref());
+        self.direct.put(page);
+        if let Err(e) = selected {
+            child.is_drained = child.is_drained.and(Err(e));
+            child.logical_rows.clear();
+        } else {
+            child.warnings.merge(&mut self.context.warnings);
+        }
+        child
+    }
+    fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
+        self.src.collect_exec_stats(dest)
+    }
+    fn collect_storage_stats(&mut self, dest: &mut Self::StorageStats) {
+        self.src.collect_storage_stats(dest)
+    }
+    fn peek_scanned_rows_sum(&self) -> usize {
+        self.src.peek_scanned_rows_sum()
+    }
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        self.src.peek_scanned_bytes_sum()
+    }
+    fn take_scanned_range(&mut self) -> IntervalRange {
+        self.src.take_scanned_range()
+    }
+    fn can_be_cached(&self) -> bool {
+        self.src.can_be_cached()
+    }
+}
+
+#[cfg(test)]
+mod tests;
