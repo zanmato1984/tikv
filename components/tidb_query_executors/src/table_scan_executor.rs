@@ -27,9 +27,53 @@ use txn_types::TimeStamp;
 use super::util::scan_executor::*;
 use crate::interface::*;
 
-pub struct BatchTableScanExecutor<S: Storage, F: KvFormat>(
-    ScanExecutor<S, TableScanExecutorImpl, F>,
+pub struct BatchTableScanExecutor<S: Storage, F: KvFormat, D: IntegerSink = NoSink>(
+    ScanExecutor<S, TableScanExecutorImpl<D>, F>,
 );
+
+/// Receives the integer columns that a TiForth pipeline reads straight from
+/// the row format, instead of the native column vector.
+///
+/// A claimed column is decoded into the sink as a 64-bit word per row: a row
+/// v2 integer payload, a v1 integer datum, a missing column's default datum,
+/// the integer handle or an integer system column. The native column vector
+/// keeps an empty raw entry for a claimed raw column (so any native read of it
+/// fails), and keeps its decoded value for a decoded one.
+pub trait IntegerSink: Send + 'static {
+    /// Whether column `index` of the schema is decoded into this sink.
+    fn claims(&self, index: usize) -> bool;
+
+    /// A page of at most `capacity` rows starts.
+    fn prepare(&self, capacity: usize);
+
+    /// Appends the next row of claimed column `index`.
+    fn push_word(&mut self, index: usize, word: Option<i64>) -> Result<()>;
+
+    /// The page ended with `rows` regular rows (fewer than were pushed when
+    /// the scan truncated its columns after an error).
+    fn publish(&mut self, rows: usize);
+}
+
+/// The native scan: no column is claimed.
+pub struct NoSink;
+
+impl IntegerSink for NoSink {
+    #[inline(always)]
+    fn claims(&self, _: usize) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn prepare(&self, _: usize) {}
+
+    #[inline(always)]
+    fn push_word(&mut self, _: usize, _: Option<i64>) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn publish(&mut self, _: usize) {}
+}
 
 type HandleIndicesVec = SmallVec<[usize; 2]>;
 
@@ -44,13 +88,6 @@ impl BatchTableScanExecutor<Box<dyn Storage<Statistics = ()>>, ApiV1> {
 }
 
 impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
-    /// Keeps each visible row with probability `keep_rate`, after MVCC
-    /// visibility is resolved and before column vectors are filled. The
-    /// scanner still counts every visible row.
-    pub fn sample_rows(&mut self, keep_rate: f64) {
-        self.0.sample_rows(keep_rate)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         storage: S,
@@ -61,6 +98,41 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         is_backward: bool,
         is_scanned_range_aware: bool,
         primary_prefix_column_ids: Vec<i64>,
+    ) -> Result<Self> {
+        Self::new_with_sink(
+            storage,
+            config,
+            columns_info,
+            key_ranges,
+            primary_column_ids,
+            is_backward,
+            is_scanned_range_aware,
+            primary_prefix_column_ids,
+            NoSink,
+        )
+    }
+}
+
+impl<S: Storage, F: KvFormat, D: IntegerSink> BatchTableScanExecutor<S, F, D> {
+    /// Keeps each visible row with probability `keep_rate`, after MVCC
+    /// visibility is resolved and before column vectors are filled. The
+    /// scanner still counts every visible row.
+    pub fn sample_rows(&mut self, keep_rate: f64) {
+        self.0.sample_rows(keep_rate)
+    }
+
+    /// A table scan whose claimed integer columns are decoded into `sink`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_sink(
+        storage: S,
+        config: Arc<EvalConfig>,
+        columns_info: Vec<ColumnInfo>,
+        key_ranges: Vec<KeyRange>,
+        primary_column_ids: Vec<i64>,
+        is_backward: bool,
+        is_scanned_range_aware: bool,
+        primary_prefix_column_ids: Vec<i64>,
+        sink: D,
     ) -> Result<Self> {
         let is_column_filled = vec![false; columns_info.len()];
         let mut is_key_only = true;
@@ -109,6 +181,8 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
             handle_indices,
             primary_column_ids,
             is_column_filled,
+            sink,
+            legacy_scratch: Vec::new(),
         };
         let wrapper = ScanExecutor::new(ScanExecutorOptions {
             executor_name: ExecutorName::batch_table_scan,
@@ -126,7 +200,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
 }
 
 #[async_trait]
-impl<S: Storage, F: KvFormat> BatchExecutor for BatchTableScanExecutor<S, F> {
+impl<S: Storage, F: KvFormat, D: IntegerSink> BatchExecutor for BatchTableScanExecutor<S, F, D> {
     type StorageStats = S::Statistics;
 
     #[inline]
@@ -149,7 +223,12 @@ impl<S: Storage, F: KvFormat> BatchExecutor for BatchTableScanExecutor<S, F> {
 
     #[inline]
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
-        self.0.next_batch(scan_rows).await
+        let result = self.0.next_batch(scan_rows).await;
+        self.0
+            .imp_mut()
+            .sink
+            .publish(result.physical_columns.rows_len());
+        result
     }
 
     #[inline]
@@ -183,7 +262,7 @@ impl<S: Storage, F: KvFormat> BatchExecutor for BatchTableScanExecutor<S, F> {
     }
 }
 
-struct TableScanExecutorImpl {
+struct TableScanExecutorImpl<D: IntegerSink = NoSink> {
     /// Note: Although called `EvalContext`, it is some kind of execution
     /// context instead.
     // TODO: Rename EvalContext to ExecContext.
@@ -211,9 +290,30 @@ struct TableScanExecutorImpl {
     /// `next_batch`. It is a struct level field in order to prevent repeated
     /// memory allocations since its length is fixed for each `next_batch` call.
     is_column_filled: Vec<bool>,
+
+    /// The integer columns decoded for a TiForth pipeline.
+    sink: D,
+
+    /// A legacy BIGINT datum rewritten before a claimed column decodes it.
+    legacy_scratch: Vec<u8>,
 }
 
-impl TableScanExecutorImpl {
+impl<D: IntegerSink> TableScanExecutorImpl<D> {
+    /// Appends a datum (v1 value, default value or common-handle slice) of
+    /// a claimed column to the sink and an empty raw entry to the column.
+    #[inline]
+    fn push_claimed_datum(
+        &mut self,
+        index: usize,
+        datum: &[u8],
+        columns: &mut LazyBatchColumnVec,
+    ) -> Result<()> {
+        use tidb_query_datatype::codec::datum_codec::decode_int_datum;
+        self.sink.push_word(index, decode_int_datum(datum)?)?;
+        columns[index].mut_raw().push([]);
+        Ok(())
+    }
+
     fn process_v1(
         &mut self,
         key: &[u8],
@@ -243,7 +343,37 @@ impl TableScanExecutorImpl {
             if let Some(index) = some_index {
                 let index = *index;
                 if !self.is_column_filled[index] {
-                    columns[index].mut_raw().push(val);
+                    let field = &self.schema[index];
+                    let legacy = field.as_accessor().tp()
+                        == tidb_query_datatype::FieldTypeTp::LongLong
+                        && matches!(
+                            val[0],
+                            datum::COMPACT_BYTES_FLAG | datum::BYTES_FLAG | datum::FLOAT_FLAG
+                        );
+                    if self.sink.claims(index) {
+                        if legacy {
+                            use row::v2::V1CompatibleEncoder;
+                            let mut scratch = std::mem::take(&mut self.legacy_scratch);
+                            scratch.clear();
+                            let written = scratch.write_legacy_bigint_datum(val, field);
+                            let pushed = match written {
+                                Ok(()) => self.push_claimed_datum(index, &scratch, columns),
+                                Err(e) => Err(e.into()),
+                            };
+                            self.legacy_scratch = scratch;
+                            pushed?;
+                        } else {
+                            self.push_claimed_datum(index, val, columns)?;
+                        }
+                    } else if legacy {
+                        use row::v2::V1CompatibleEncoder;
+                        columns[index]
+                            .mut_raw()
+                            .begin_concat_extend()
+                            .write_legacy_bigint_datum(val, field)?;
+                    } else {
+                        columns[index].mut_raw().push(val);
+                    }
                     *decoded_columns += 1;
                     self.is_column_filled[index] = true;
                 } else {
@@ -280,13 +410,25 @@ impl TableScanExecutorImpl {
                 continue;
             }
             if let Some((start, offset)) = row.search_in_non_null_ids(*col_id)? {
-                let mut buffer_to_write = columns[*idx].mut_raw().begin_concat_extend();
-                buffer_to_write
-                    .write_v2_as_datum(&row.values()[start..offset], &self.schema[*idx])?;
+                let payload = &row.values()[start..offset];
+                if self.sink.claims(*idx) {
+                    let word = row::v2::decode_v2_int_word(payload, &self.schema[*idx])
+                        .ok_or_else(|| other_err!("claimed column {} is not an integer", idx))??;
+                    self.sink.push_word(*idx, Some(word))?;
+                    columns[*idx].mut_raw().push([]);
+                } else {
+                    let mut buffer_to_write = columns[*idx].mut_raw().begin_concat_extend();
+                    buffer_to_write.write_v2_as_datum(payload, &self.schema[*idx])?;
+                }
                 *decoded_columns += 1;
                 self.is_column_filled[*idx] = true;
             } else if row.search_in_null_ids(*col_id) {
-                columns[*idx].mut_raw().push(datum::DATUM_DATA_NULL);
+                if self.sink.claims(*idx) {
+                    self.sink.push_word(*idx, None)?;
+                    columns[*idx].mut_raw().push([]);
+                } else {
+                    columns[*idx].mut_raw().push(datum::DATUM_DATA_NULL);
+                }
                 *decoded_columns += 1;
                 self.is_column_filled[*idx] = true;
             } else {
@@ -298,7 +440,7 @@ impl TableScanExecutorImpl {
     }
 }
 
-impl ScanExecutorImpl for TableScanExecutorImpl {
+impl<D: IntegerSink> ScanExecutorImpl for TableScanExecutorImpl<D> {
     #[inline]
     fn schema(&self) -> &[FieldType] {
         &self.schema
@@ -312,6 +454,7 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
     /// Constructs empty columns, with PK in decoded format and the rest in raw
     /// format.
     fn build_column_vec(&self, scan_rows: usize) -> LazyBatchColumnVec {
+        self.sink.prepare(scan_rows);
         let columns_len = self.schema.len();
         let mut columns = Vec::with_capacity(columns_len);
 
@@ -409,6 +552,9 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
                 // specialize a `&mut Vec` first. However it is hard to program
                 // due to lifetime restriction.
                 if !self.is_column_filled[*handle_index] {
+                    if self.sink.claims(*handle_index) {
+                        self.sink.push_word(*handle_index, Some(handle))?;
+                    }
                     columns[*handle_index].mut_decoded().push_int(Some(handle));
                     decoded_columns += 1;
                     self.is_column_filled[*handle_index] = true;
@@ -427,7 +573,13 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
                 // ignore this slice of the datum.
                 if let Some(&index) = index {
                     if !self.is_column_filled[index] {
-                        columns[index].mut_raw().push(datum);
+                        if self.sink.claims(index) {
+                            use tidb_query_datatype::codec::datum_codec::decode_int_datum;
+                            self.sink.push_word(index, decode_int_datum(datum)?)?;
+                            columns[index].mut_raw().push([]);
+                        } else {
+                            columns[index].mut_raw().push(datum);
+                        }
                         decoded_columns += 1;
                         self.is_column_filled[index] = true;
                     }
@@ -442,11 +594,17 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
             .get(&table::EXTRA_PHYSICAL_TABLE_ID_COL_ID)
         {
             let table_id = table::decode_table_id(key)?;
+            if self.sink.claims(*idx) {
+                self.sink.push_word(*idx, Some(table_id))?;
+            }
             columns[*idx].mut_decoded().push_int(Some(table_id));
             self.is_column_filled[*idx] = true;
         }
         if let Some(idx) = self.column_id_index.get(&table::EXTRA_COMMIT_TS_COL_ID) {
             if let Some(ts) = commit_ts {
+                if self.sink.claims(*idx) {
+                    self.sink.push_word(*idx, Some(ts.into_inner() as i64))?;
+                }
                 columns[*idx]
                     .mut_decoded()
                     .push_int(Some(ts.into_inner() as i64));
@@ -482,7 +640,13 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
                     ));
                 };
 
-                columns[i].mut_raw().push(default_value);
+                if self.sink.claims(i) {
+                    use tidb_query_datatype::codec::datum_codec::decode_int_datum;
+                    self.sink.push_word(i, decode_int_datum(default_value)?)?;
+                    columns[i].mut_raw().push([]);
+                } else {
+                    columns[i].mut_raw().push(default_value);
+                }
             } else {
                 // Reset to not-filled, prepare for next function call.
                 self.is_column_filled[i] = false;
