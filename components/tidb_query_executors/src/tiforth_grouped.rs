@@ -67,6 +67,28 @@ fn field(expr: &Expr, native: &[FieldType]) -> Result<FieldType> {
     Ok(expr.get_field_type().clone())
 }
 
+// Go 455ad14a builtin_arithmetic.go:319 and builtin_arithmetic_vec.go:496,
+// like TiKV RealPlus::calc, add finite doubles without storage rounding.
+// A protobuf field with only tp set reads as (0,0). Even when (M,D) is
+// present, the group key or aggregate argument consumes the working sum.
+// Only change the private binding copy. The response uses the request's
+// original field, and conversions and UNSIGNED results keep their checks.
+fn working_real_addition(expr: &mut Expr) {
+    let field = expr.get_field_type();
+    if expr.get_tp() == ExprType::ScalarFunc
+        && expr.get_sig() == tipb::ScalarFuncSig::PlusReal
+        && field.get_tp() == FieldTypeTp::Double as i32
+        && !field.as_accessor().is_unsigned()
+        && field.get_flen() >= 0
+        && field.get_decimal() >= 0
+    {
+        expr.mut_field_type().set_decimal(-1);
+    }
+    for child in expr.mut_children().iter_mut() {
+        working_real_addition(child);
+    }
+}
+
 fn descriptor(
     request: &Aggregation,
     native: &[FieldType],
@@ -181,6 +203,9 @@ fn descriptor(
             column: HashAggColumn::Group(index),
         });
         fields.push(field(key, native)?);
+    }
+    for expr in &mut inputs.exprs {
+        working_real_addition(expr);
     }
     Ok((
         inputs.exprs,
@@ -732,5 +757,45 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
 
     fn can_be_cached(&self) -> bool {
         self.src.can_be_cached()
+    }
+}
+
+#[test]
+fn only_signed_double_sums_bind_without_storage_rounding() {
+    use tipb::ScalarFuncSig;
+
+    let mut sum = Expr::default();
+    sum.set_tp(ExprType::ScalarFunc);
+    sum.set_sig(ScalarFuncSig::PlusReal);
+    sum.mut_field_type().set_tp(FieldTypeTp::Double as i32);
+    let mut binding = sum.clone();
+    working_real_addition(&mut binding);
+    assert_eq!(binding.get_field_type().get_decimal(), -1);
+    assert!(!binding.get_field_type().has_flen());
+
+    sum.mut_field_type().set_flen(22);
+    sum.mut_field_type().set_decimal(3);
+    let mut cast = sum.clone();
+    cast.set_sig(ScalarFuncSig::CastRealAsReal);
+    cast.mut_children().push(sum.clone());
+    working_real_addition(&mut cast);
+    assert_eq!(cast.get_field_type(), sum.get_field_type());
+    let child = cast.get_children()[0].get_field_type();
+    assert_eq!((child.get_flen(), child.get_decimal()), (22, -1));
+
+    let mut unsigned = sum.clone();
+    unsigned
+        .mut_field_type()
+        .set_flag(FieldTypeFlag::UNSIGNED.bits());
+    let mut float = sum.clone();
+    float.mut_field_type().set_tp(FieldTypeTp::Float as i32);
+    let mut invalid = sum.clone();
+    invalid.mut_field_type().set_flen(-2);
+    let mut literal = sum;
+    literal.set_tp(ExprType::Float64);
+    for original in [unsigned, float, invalid, literal] {
+        let mut copy = original.clone();
+        working_real_addition(&mut copy);
+        assert_eq!(copy, original);
     }
 }
