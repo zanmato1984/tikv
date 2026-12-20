@@ -1,0 +1,1170 @@
+{
+ "format": "go-tidb-concat-packet-v1",
+ "go_tidb": "455ad14a07c916a0bff17a1eaa880d9fc6a71427",
+ "runtime": {
+  "os": "darwin",
+  "arch": "arm64",
+  "go": "go1.25.12"
+ },
+ "eval_context": {
+  "constructor": "exprstatic.NewEvalContext",
+  "max_allowed_packet": 1024,
+  "type_flags": {
+   "strict": 0,
+   "truncate_as_warning": 2,
+   "ignore_truncate_err": 1
+  },
+  "charset": "utf8mb4",
+  "collation": "utf8mb4_bin",
+  "operands": "VARCHAR(2048) utf8mb4_bin columns of one chunk row"
+ },
+ "probe_sha256": "da05d41ba02bd70ae65feb51ca94e50028b8d3773e7b62078b9257376e25d84f",
+ "cases": [
+  {
+   "id": "exact_limit_two_args",
+   "flags": "strict",
+   "type_flags": 0,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 512
+    },
+    {
+     "unit": "b",
+     "repeat": 512
+    }
+   ],
+   "hex": "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262",
+   "int": null,
+   "length": 1024,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "limit_plus_one_second_arg",
+   "flags": "strict",
+   "type_flags": 0,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 512
+    },
+    {
+     "unit": "b",
+     "repeat": 513
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": {
+    "level": "Error",
+    "code": 1301,
+    "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+   },
+   "warnings": []
+  },
+  {
+   "id": "exact_limit_three_args",
+   "flags": "strict",
+   "type_flags": 0,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 400
+    },
+    {
+     "unit": "b",
+     "repeat": 400
+    },
+    {
+     "unit": "c",
+     "repeat": 224
+    }
+   ],
+   "hex": "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363",
+   "int": null,
+   "length": 1024,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "limit_plus_one_third_arg",
+   "flags": "strict",
+   "type_flags": 0,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 400
+    },
+    {
+     "unit": "b",
+     "repeat": 400
+    },
+    {
+     "unit": "c",
+     "repeat": 225
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": {
+    "level": "Error",
+    "code": 1301,
+    "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+   },
+   "warnings": []
+  },
+  {
+   "id": "under_limit_two_args",
+   "flags": "strict",
+   "type_flags": 0,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "x",
+     "repeat": 3
+    },
+    {
+     "unit": "y",
+     "repeat": 4
+    }
+   ],
+   "hex": "78787879797979",
+   "int": null,
+   "length": 7,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "under_limit_three_args",
+   "flags": "strict",
+   "type_flags": 0,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "x",
+     "repeat": 3
+    },
+    {
+     "unit": "\u00e9",
+     "repeat": 2
+    },
+    {
+     "unit": "y",
+     "repeat": 1
+    }
+   ],
+   "hex": "787878c3a9c3a979",
+   "int": null,
+   "length": 8,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "limit_plus_one_first_arg",
+   "flags": "strict",
+   "type_flags": 0,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 1025
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": {
+    "level": "Error",
+    "code": 1301,
+    "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+   },
+   "warnings": []
+  },
+  {
+   "id": "exact_limit_multibyte",
+   "flags": "strict",
+   "type_flags": 0,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "\u00e9",
+     "repeat": 256
+    },
+    {
+     "unit": "\u00e9",
+     "repeat": 256
+    }
+   ],
+   "hex": "c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9",
+   "int": null,
+   "length": 1024,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "over_limit_multibyte",
+   "flags": "strict",
+   "type_flags": 0,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "\u00e9",
+     "repeat": 256
+    },
+    {
+     "unit": "\u00e9",
+     "repeat": 256
+    },
+    {
+     "unit": "x",
+     "repeat": 1
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": {
+    "level": "Error",
+    "code": 1301,
+    "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+   },
+   "warnings": []
+  },
+  {
+   "id": "null_before_overflow",
+   "flags": "strict",
+   "type_flags": 0,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 600
+    },
+    {
+     "repeat": 0,
+     "null": true
+    },
+    {
+     "unit": "b",
+     "repeat": 600
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "null_first_then_oversized",
+   "flags": "strict",
+   "type_flags": 0,
+   "outer": "",
+   "operands": [
+    {
+     "repeat": 0,
+     "null": true
+    },
+    {
+     "unit": "a",
+     "repeat": 1025
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "overflow_before_null",
+   "flags": "strict",
+   "type_flags": 0,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 600
+    },
+    {
+     "unit": "b",
+     "repeat": 600
+    },
+    {
+     "repeat": 0,
+     "null": true
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": {
+    "level": "Error",
+    "code": 1301,
+    "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+   },
+   "warnings": []
+  },
+  {
+   "id": "is_null_exact_limit",
+   "flags": "strict",
+   "type_flags": 0,
+   "outer": "isnull",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 512
+    },
+    {
+     "unit": "b",
+     "repeat": 512
+    }
+   ],
+   "hex": null,
+   "int": 0,
+   "length": 0,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "is_null_limit_plus_one",
+   "flags": "strict",
+   "type_flags": 0,
+   "outer": "isnull",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 512
+    },
+    {
+     "unit": "b",
+     "repeat": 513
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": {
+    "level": "Error",
+    "code": 1301,
+    "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+   },
+   "warnings": []
+  },
+  {
+   "id": "is_null_null_operand",
+   "flags": "strict",
+   "type_flags": 0,
+   "outer": "isnull",
+   "operands": [
+    {
+     "repeat": 0,
+     "null": true
+    },
+    {
+     "unit": "b",
+     "repeat": 3
+    }
+   ],
+   "hex": null,
+   "int": 1,
+   "length": 0,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "exact_limit_two_args",
+   "flags": "truncate_as_warning",
+   "type_flags": 2,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 512
+    },
+    {
+     "unit": "b",
+     "repeat": 512
+    }
+   ],
+   "hex": "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262",
+   "int": null,
+   "length": 1024,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "limit_plus_one_second_arg",
+   "flags": "truncate_as_warning",
+   "type_flags": 2,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 512
+    },
+    {
+     "unit": "b",
+     "repeat": 513
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": null,
+   "warnings": [
+    {
+     "level": "Warning",
+     "code": 1301,
+     "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+    }
+   ]
+  },
+  {
+   "id": "exact_limit_three_args",
+   "flags": "truncate_as_warning",
+   "type_flags": 2,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 400
+    },
+    {
+     "unit": "b",
+     "repeat": 400
+    },
+    {
+     "unit": "c",
+     "repeat": 224
+    }
+   ],
+   "hex": "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363",
+   "int": null,
+   "length": 1024,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "limit_plus_one_third_arg",
+   "flags": "truncate_as_warning",
+   "type_flags": 2,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 400
+    },
+    {
+     "unit": "b",
+     "repeat": 400
+    },
+    {
+     "unit": "c",
+     "repeat": 225
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": null,
+   "warnings": [
+    {
+     "level": "Warning",
+     "code": 1301,
+     "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+    }
+   ]
+  },
+  {
+   "id": "under_limit_two_args",
+   "flags": "truncate_as_warning",
+   "type_flags": 2,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "x",
+     "repeat": 3
+    },
+    {
+     "unit": "y",
+     "repeat": 4
+    }
+   ],
+   "hex": "78787879797979",
+   "int": null,
+   "length": 7,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "under_limit_three_args",
+   "flags": "truncate_as_warning",
+   "type_flags": 2,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "x",
+     "repeat": 3
+    },
+    {
+     "unit": "\u00e9",
+     "repeat": 2
+    },
+    {
+     "unit": "y",
+     "repeat": 1
+    }
+   ],
+   "hex": "787878c3a9c3a979",
+   "int": null,
+   "length": 8,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "limit_plus_one_first_arg",
+   "flags": "truncate_as_warning",
+   "type_flags": 2,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 1025
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": null,
+   "warnings": [
+    {
+     "level": "Warning",
+     "code": 1301,
+     "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+    }
+   ]
+  },
+  {
+   "id": "exact_limit_multibyte",
+   "flags": "truncate_as_warning",
+   "type_flags": 2,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "\u00e9",
+     "repeat": 256
+    },
+    {
+     "unit": "\u00e9",
+     "repeat": 256
+    }
+   ],
+   "hex": "c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9",
+   "int": null,
+   "length": 1024,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "over_limit_multibyte",
+   "flags": "truncate_as_warning",
+   "type_flags": 2,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "\u00e9",
+     "repeat": 256
+    },
+    {
+     "unit": "\u00e9",
+     "repeat": 256
+    },
+    {
+     "unit": "x",
+     "repeat": 1
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": null,
+   "warnings": [
+    {
+     "level": "Warning",
+     "code": 1301,
+     "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+    }
+   ]
+  },
+  {
+   "id": "null_before_overflow",
+   "flags": "truncate_as_warning",
+   "type_flags": 2,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 600
+    },
+    {
+     "repeat": 0,
+     "null": true
+    },
+    {
+     "unit": "b",
+     "repeat": 600
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "null_first_then_oversized",
+   "flags": "truncate_as_warning",
+   "type_flags": 2,
+   "outer": "",
+   "operands": [
+    {
+     "repeat": 0,
+     "null": true
+    },
+    {
+     "unit": "a",
+     "repeat": 1025
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "overflow_before_null",
+   "flags": "truncate_as_warning",
+   "type_flags": 2,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 600
+    },
+    {
+     "unit": "b",
+     "repeat": 600
+    },
+    {
+     "repeat": 0,
+     "null": true
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": null,
+   "warnings": [
+    {
+     "level": "Warning",
+     "code": 1301,
+     "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+    }
+   ]
+  },
+  {
+   "id": "is_null_exact_limit",
+   "flags": "truncate_as_warning",
+   "type_flags": 2,
+   "outer": "isnull",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 512
+    },
+    {
+     "unit": "b",
+     "repeat": 512
+    }
+   ],
+   "hex": null,
+   "int": 0,
+   "length": 0,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "is_null_limit_plus_one",
+   "flags": "truncate_as_warning",
+   "type_flags": 2,
+   "outer": "isnull",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 512
+    },
+    {
+     "unit": "b",
+     "repeat": 513
+    }
+   ],
+   "hex": null,
+   "int": 1,
+   "length": 0,
+   "is_null": false,
+   "error": null,
+   "warnings": [
+    {
+     "level": "Warning",
+     "code": 1301,
+     "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+    }
+   ]
+  },
+  {
+   "id": "is_null_null_operand",
+   "flags": "truncate_as_warning",
+   "type_flags": 2,
+   "outer": "isnull",
+   "operands": [
+    {
+     "repeat": 0,
+     "null": true
+    },
+    {
+     "unit": "b",
+     "repeat": 3
+    }
+   ],
+   "hex": null,
+   "int": 1,
+   "length": 0,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "exact_limit_two_args",
+   "flags": "ignore_truncate_err",
+   "type_flags": 1,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 512
+    },
+    {
+     "unit": "b",
+     "repeat": 512
+    }
+   ],
+   "hex": "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262",
+   "int": null,
+   "length": 1024,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "limit_plus_one_second_arg",
+   "flags": "ignore_truncate_err",
+   "type_flags": 1,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 512
+    },
+    {
+     "unit": "b",
+     "repeat": 513
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": null,
+   "warnings": [
+    {
+     "level": "Warning",
+     "code": 1301,
+     "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+    }
+   ]
+  },
+  {
+   "id": "exact_limit_three_args",
+   "flags": "ignore_truncate_err",
+   "type_flags": 1,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 400
+    },
+    {
+     "unit": "b",
+     "repeat": 400
+    },
+    {
+     "unit": "c",
+     "repeat": 224
+    }
+   ],
+   "hex": "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363",
+   "int": null,
+   "length": 1024,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "limit_plus_one_third_arg",
+   "flags": "ignore_truncate_err",
+   "type_flags": 1,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 400
+    },
+    {
+     "unit": "b",
+     "repeat": 400
+    },
+    {
+     "unit": "c",
+     "repeat": 225
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": null,
+   "warnings": [
+    {
+     "level": "Warning",
+     "code": 1301,
+     "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+    }
+   ]
+  },
+  {
+   "id": "under_limit_two_args",
+   "flags": "ignore_truncate_err",
+   "type_flags": 1,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "x",
+     "repeat": 3
+    },
+    {
+     "unit": "y",
+     "repeat": 4
+    }
+   ],
+   "hex": "78787879797979",
+   "int": null,
+   "length": 7,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "under_limit_three_args",
+   "flags": "ignore_truncate_err",
+   "type_flags": 1,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "x",
+     "repeat": 3
+    },
+    {
+     "unit": "\u00e9",
+     "repeat": 2
+    },
+    {
+     "unit": "y",
+     "repeat": 1
+    }
+   ],
+   "hex": "787878c3a9c3a979",
+   "int": null,
+   "length": 8,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "limit_plus_one_first_arg",
+   "flags": "ignore_truncate_err",
+   "type_flags": 1,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 1025
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": null,
+   "warnings": [
+    {
+     "level": "Warning",
+     "code": 1301,
+     "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+    }
+   ]
+  },
+  {
+   "id": "exact_limit_multibyte",
+   "flags": "ignore_truncate_err",
+   "type_flags": 1,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "\u00e9",
+     "repeat": 256
+    },
+    {
+     "unit": "\u00e9",
+     "repeat": 256
+    }
+   ],
+   "hex": "c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9",
+   "int": null,
+   "length": 1024,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "over_limit_multibyte",
+   "flags": "ignore_truncate_err",
+   "type_flags": 1,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "\u00e9",
+     "repeat": 256
+    },
+    {
+     "unit": "\u00e9",
+     "repeat": 256
+    },
+    {
+     "unit": "x",
+     "repeat": 1
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": null,
+   "warnings": [
+    {
+     "level": "Warning",
+     "code": 1301,
+     "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+    }
+   ]
+  },
+  {
+   "id": "null_before_overflow",
+   "flags": "ignore_truncate_err",
+   "type_flags": 1,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 600
+    },
+    {
+     "repeat": 0,
+     "null": true
+    },
+    {
+     "unit": "b",
+     "repeat": 600
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "null_first_then_oversized",
+   "flags": "ignore_truncate_err",
+   "type_flags": 1,
+   "outer": "",
+   "operands": [
+    {
+     "repeat": 0,
+     "null": true
+    },
+    {
+     "unit": "a",
+     "repeat": 1025
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "overflow_before_null",
+   "flags": "ignore_truncate_err",
+   "type_flags": 1,
+   "outer": "",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 600
+    },
+    {
+     "unit": "b",
+     "repeat": 600
+    },
+    {
+     "repeat": 0,
+     "null": true
+    }
+   ],
+   "hex": null,
+   "int": null,
+   "length": 0,
+   "is_null": true,
+   "error": null,
+   "warnings": [
+    {
+     "level": "Warning",
+     "code": 1301,
+     "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+    }
+   ]
+  },
+  {
+   "id": "is_null_exact_limit",
+   "flags": "ignore_truncate_err",
+   "type_flags": 1,
+   "outer": "isnull",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 512
+    },
+    {
+     "unit": "b",
+     "repeat": 512
+    }
+   ],
+   "hex": null,
+   "int": 0,
+   "length": 0,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  },
+  {
+   "id": "is_null_limit_plus_one",
+   "flags": "ignore_truncate_err",
+   "type_flags": 1,
+   "outer": "isnull",
+   "operands": [
+    {
+     "unit": "a",
+     "repeat": 512
+    },
+    {
+     "unit": "b",
+     "repeat": 513
+    }
+   ],
+   "hex": null,
+   "int": 1,
+   "length": 0,
+   "is_null": false,
+   "error": null,
+   "warnings": [
+    {
+     "level": "Warning",
+     "code": 1301,
+     "message": "Result of concat() was larger than max_allowed_packet (1024) - truncated"
+    }
+   ]
+  },
+  {
+   "id": "is_null_null_operand",
+   "flags": "ignore_truncate_err",
+   "type_flags": 1,
+   "outer": "isnull",
+   "operands": [
+    {
+     "repeat": 0,
+     "null": true
+    },
+    {
+     "unit": "b",
+     "repeat": 3
+    }
+   ],
+   "hex": null,
+   "int": 1,
+   "length": 0,
+   "is_null": false,
+   "error": null,
+   "warnings": []
+  }
+ ]
+}

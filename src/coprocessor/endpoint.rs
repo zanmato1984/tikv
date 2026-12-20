@@ -1747,6 +1747,8 @@ mod tests {
     #[cfg(feature = "testexport")]
     include!("endpoint_tiforth_is_null_test.rs");
     #[cfg(feature = "testexport")]
+    include!("endpoint_tiforth_concat_test.rs");
+    #[cfg(feature = "testexport")]
     include!("endpoint_tiforth_output_test.rs");
     #[cfg(feature = "testexport")]
     include!("endpoint_tiforth_json_unquote_test.rs");
