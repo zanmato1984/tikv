@@ -727,6 +727,23 @@ fn render(report: ReportedCondition<'_>) -> Option<CodecError> {
     if report == tiforth_functions::scalar::decimal_overflow() {
         return Some(CodecError::overflow("", ""));
     }
+    // CastIntAsString reports character lengths, including a leading
+    // minus sign. Both signed and unsigned decimal text fit in 20 bytes.
+    if report.template.mysql_code == 1406 {
+        let [field, len] = report.template.signed_args;
+        if report.template.template_id != 1406
+            || report.template.sqlstate != *b"22001"
+            || !report.byte_args.is_empty()
+            || !(0..len).contains(&field)
+            || len > 20
+        {
+            return None;
+        }
+        return Some(CodecError::tiforth_sql_condition(
+            1406,
+            format!("Data Too Long, field len {field}, data len {len}").into_bytes(),
+        ));
+    }
     // CONCAT over max_allowed_packet: 1301 with Go's text, a warning or the
     // statement's error (#refine:#76).
     if let Some(overflow) = tiforth_functions::scalar::AllowedPacketOverflow::from_report(report) {
@@ -1543,7 +1560,8 @@ impl Plan {
         settings: &StatementSettings,
         id: &str,
     ) -> Result<Binding<Self>> {
-        let inputs = match BoundInputs::bind(desc.get_exprs(), native, config, settings, id, false)? {
+        let inputs = match BoundInputs::bind(desc.get_exprs(), native, config, settings, id, false)?
+        {
             Binding::Bound(inputs) => inputs,
             Binding::Native(reason) => return Ok(Binding::Native(reason)),
         };
@@ -1646,6 +1664,33 @@ mod render_codes {
                 .evaluation_message()
                 .map(|(message, code)| (code, message.to_owned()))
         })
+    }
+
+    #[test]
+    fn integer_string_width_renders_only_well_formed_reports() {
+        let mut report = literal(1406, b"22001", 1406, 1, &[]);
+        for (field, len) in [(1, 2), (0, 1), (19, 20)] {
+            report.template.signed_args = [field, len];
+            assert_eq!(
+                rendered(report),
+                Some((
+                    1406,
+                    format!("Data Too Long, field len {field}, data len {len}")
+                ))
+            );
+        }
+        for args in [[0, 0], [-1, 2], [2, 2], [5, 2], [20, 21]] {
+            report.template.signed_args = args;
+            assert!(render(report).is_none());
+        }
+        for mut other in [
+            literal(1406, b"HY000", 1406, 1, &[]),
+            literal(1406, b"22001", 1292, 1, &[]),
+            literal(1406, b"22001", 1406, 1, &[b"stale"]),
+        ] {
+            other.template.signed_args[1] = 2;
+            assert!(render(other).is_none());
+        }
     }
 
     #[test]
