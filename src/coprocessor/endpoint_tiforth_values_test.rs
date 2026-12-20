@@ -220,8 +220,12 @@ fn tiforth_decimal_json_through_endpoint() {
     aggregate.mut_executors().pop();
     let mut stage = Executor::default();
     stage.set_tp(ExecType::TypeAggregation);
+    // Keep the old wire ID even though the enabled arm now runs HashAgg.
     stage.set_executor_id("decimal-sum-avg-native".into());
-    stage.mut_aggregation().mut_group_by().push(slot(0, &fields[0]));
+    stage
+        .mut_aggregation()
+        .mut_group_by()
+        .push(slot(0, &fields[0]));
     for kind in [ExprType::Sum, ExprType::Avg] {
         let mut call = Expr::default();
         call.set_tp(kind);
@@ -238,10 +242,11 @@ fn tiforth_decimal_json_through_endpoint() {
         let output = response(&copr, request(71, &aggregate));
         let raw = row_bytes(&output);
         let values = tidb_query_datatype::codec::datum::decode(&mut raw.as_slice()).unwrap();
+        assert_eq!(values.len(), rows.len() * 4);
         let mut groups = std::collections::BTreeMap::new();
         for output in values.chunks_exact(4) {
             let Datum::I64(key) = output[3] else {
-                panic!("expected native grouping key");
+                panic!("expected integer grouping key");
             };
             groups.insert(key, &output[..3]);
         }
@@ -252,9 +257,23 @@ fn tiforth_decimal_json_through_endpoint() {
             assert_eq!(groups[&(index as i64 + 1)], &[sum.clone(), count, sum.clone()]);
         }
         let trace = observer.trace.lock().unwrap();
-        assert!(trace.opens.is_empty());
-        assert_eq!(trace.count_native, 1);
+        if enabled {
+            assert_eq!(trace.opens, ["hash_agg"]);
+            assert_eq!(trace.finishes, 1);
+        } else {
+            assert!(trace.opens.is_empty());
+        }
+        assert_eq!(trace.native, usize::from(!enabled));
+        assert_eq!(trace.count_native, usize::from(!enabled));
         assert_eq!(trace.count_bind_attempts, 0);
+        println!(
+            "decimal-sum-avg enabled={enabled} opens={:?} native={} finishes={} groups={} wire={}",
+            trace.opens,
+            trace.native,
+            trace.finishes,
+            groups.len(),
+            hex::encode(&raw)
+        );
         assert_eq!(copr.settled_memory_quota_in_use_for_test(), 0);
     }
 
