@@ -79,6 +79,14 @@ pub struct EvalConfig {
     pub max_keys_read: Option<u64>,
     pub div_precision_increment: u8,
     pub is_test: bool,
+
+    /// `DagRequest.flags` and `sql_mode` as sent. `flag` and `sql_mode` keep
+    /// only the bits TiKV evaluates; TiForth's shared statement conversion
+    /// reads every declared bit.
+    pub request_flags: u64,
+    pub request_sql_mode: u64,
+    /// `DagRequest.max_allowed_packet`, if sent.
+    pub max_allowed_packet: Option<u64>,
 }
 
 impl Default for EvalConfig {
@@ -104,6 +112,11 @@ impl EvalConfig {
         }
         if req.has_sql_mode() {
             eval_cfg.set_sql_mode(SqlMode::from_bits_truncate(req.get_sql_mode()));
+            eval_cfg.request_sql_mode = req.get_sql_mode();
+        }
+        eval_cfg.request_flags = req.get_flags();
+        if req.has_max_allowed_packet() {
+            eval_cfg.max_allowed_packet = Some(req.get_max_allowed_packet());
         }
         if req.has_div_precision_increment() {
             eval_cfg.set_div_precision_incr(req.get_div_precision_increment() as u8);
@@ -121,6 +134,9 @@ impl EvalConfig {
             max_keys_read: None,
             div_precision_increment: DEFAULT_DIV_FRAC_INCR,
             is_test: false,
+            request_flags: 0,
+            request_sql_mode: 0,
+            max_allowed_packet: None,
         }
     }
 
@@ -137,6 +153,7 @@ impl EvalConfig {
 
     pub fn set_sql_mode(&mut self, new_value: SqlMode) -> &mut Self {
         self.sql_mode = new_value;
+        self.request_sql_mode = new_value.bits();
         self
     }
 
@@ -167,6 +184,7 @@ impl EvalConfig {
 
     pub fn set_flag(&mut self, new_value: Flag) -> &mut Self {
         self.flag = new_value;
+        self.request_flags = new_value.bits();
         self
     }
 
