@@ -955,20 +955,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                 } else {
                     None
                 };
-                let grouped = match aggregate_quota.zip(statement.as_ref()) {
-                    Some((quota, settings)) if count.is_none() && prepared.is_none() => {
-                        crate::tiforth_count::BlockingPlan::bind_aggregate(
-                            aggregation,
-                            executor.schema(),
-                            config.clone(),
-                            settings,
-                            Arc::clone(quota),
-                            tasks,
-                            ed.get_executor_id(),
-                        )?
-                    }
-                    _ => None,
-                };
                 if let Some((quota, plan)) = count {
                     engine = Engine::Tiforth;
                     EXECUTOR_COUNT_METRICS.batch_tiforth_count.inc();
@@ -1006,71 +992,77 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                         )
                         .collect_summary(summary_slot_index),
                     )
-                } else if let Some(plan) = grouped {
-                    engine = Engine::Tiforth;
-                    EXECUTOR_COUNT_METRICS.batch_tiforth_hash_agg.inc();
-                    #[cfg(feature = "testexport")]
-                    if let Some(watch) =
-                        crate::tiforth_projection_test::lookup(ed.get_executor_id())
-                    {
-                        watch.lock().unwrap().opens.push("hash_agg".into());
-                    }
-                    Box::new(
-                        plan.build(executor, ed.get_executor_id())
-                            .collect_summary(summary_slot_index),
-                    )
-                } else if BatchFastHashAggregationExecutor::check_supported(ed.get_aggregation())
-                    .is_ok()
-                {
-                    engine = Engine::native(if paged {
-                        "K01"
-                    } else if !linear {
-                        "K03"
-                    } else if count_shape {
-                        "K19"
-                    } else {
-                        "K22"
-                    });
-                    EXECUTOR_COUNT_METRICS.batch_fast_hash_aggr.inc();
-                    #[cfg(feature = "testexport")]
-                    if let Some(watch) =
-                        crate::tiforth_projection_test::lookup(ed.get_executor_id())
-                    {
-                        let mut trace = watch.lock().unwrap();
-                        trace.native += 1;
-                        trace.count_native += 1;
-                    }
-
-                    Box::new(
-                        BatchFastHashAggregationExecutor::new(
-                            config.clone(),
-                            executor,
-                            ed.mut_aggregation().take_group_by().into(),
-                            ed.mut_aggregation().take_agg_func().into(),
-                        )?
-                        .collect_summary(summary_slot_index),
-                    )
                 } else {
-                    engine = Engine::native(if paged {
-                        "K01"
-                    } else if !linear {
-                        "K03"
-                    } else if count_shape {
-                        "K19"
-                    } else {
-                        "K22"
-                    });
-                    EXECUTOR_COUNT_METRICS.batch_slow_hash_aggr.inc();
+                    let grouped = match aggregate_quota.zip(statement.as_ref()) {
+                        Some((quota, settings)) => {
+                            crate::tiforth_count::BlockingPlan::bind_aggregate(
+                                aggregation,
+                                executor.schema(),
+                                config.clone(),
+                                settings,
+                                Arc::clone(quota),
+                                tasks,
+                                ed.get_executor_id(),
+                            )?
+                        }
+                        None => Binding::Native("switch_off".into()),
+                    };
+                    match grouped {
+                        Binding::Bound(plan) => {
+                            engine = Engine::Tiforth;
+                            EXECUTOR_COUNT_METRICS.batch_tiforth_hash_agg.inc();
+                            #[cfg(feature = "testexport")]
+                            if let Some(watch) =
+                                crate::tiforth_projection_test::lookup(ed.get_executor_id())
+                            {
+                                watch.lock().unwrap().opens.push("hash_agg".into());
+                            }
+                            Box::new(
+                                plan.build(executor, ed.get_executor_id())
+                                    .collect_summary(summary_slot_index),
+                            )
+                        }
+                        Binding::Native(reason) => {
+                            engine = Engine::Native(reason);
+                            if BatchFastHashAggregationExecutor::check_supported(
+                                ed.get_aggregation(),
+                            )
+                            .is_ok()
+                            {
+                                EXECUTOR_COUNT_METRICS.batch_fast_hash_aggr.inc();
+                                #[cfg(feature = "testexport")]
+                                if let Some(watch) =
+                                    crate::tiforth_projection_test::lookup(ed.get_executor_id())
+                                {
+                                    let mut trace = watch.lock().unwrap();
+                                    trace.native += 1;
+                                    trace.count_native += 1;
+                                }
 
-                    Box::new(
-                        BatchSlowHashAggregationExecutor::new(
-                            config.clone(),
-                            executor,
-                            ed.mut_aggregation().take_group_by().into(),
-                            ed.mut_aggregation().take_agg_func().into(),
-                        )?
-                        .collect_summary(summary_slot_index),
-                    )
+                                Box::new(
+                                    BatchFastHashAggregationExecutor::new(
+                                        config.clone(),
+                                        executor,
+                                        ed.mut_aggregation().take_group_by().into(),
+                                        ed.mut_aggregation().take_agg_func().into(),
+                                    )?
+                                    .collect_summary(summary_slot_index),
+                                )
+                            } else {
+                                EXECUTOR_COUNT_METRICS.batch_slow_hash_aggr.inc();
+
+                                Box::new(
+                                    BatchSlowHashAggregationExecutor::new(
+                                        config.clone(),
+                                        executor,
+                                        ed.mut_aggregation().take_group_by().into(),
+                                        ed.mut_aggregation().take_agg_func().into(),
+                                    )?
+                                    .collect_summary(summary_slot_index),
+                                )
+                            }
+                        }
+                    }
                 }
             }
             ExecType::TypeStreamAgg => {

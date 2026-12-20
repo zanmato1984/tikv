@@ -354,7 +354,7 @@ impl BlockingPlan {
         quota: Arc<MemoryQuota>,
         tasks: NonZeroUsize,
         id: &str,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Binding<Self>> {
         if request.get_group_by().is_empty()
             || request.get_streamed()
             || !request.get_rpn_group_by().is_empty()
@@ -377,12 +377,12 @@ impl BlockingPlan {
                 )
             })
         {
-            return Ok(None);
+            return Ok(Binding::Native("K22".into()));
         }
         let (exprs, plan, output) = descriptor(request, native, settings)?;
         let inputs = match BoundInputs::bind(&exprs, native, config.clone(), settings, id, false)? {
             Binding::Bound(inputs) => inputs,
-            Binding::Native(_) => return Ok(None),
+            Binding::Native(reason) => return Ok(Binding::Native(reason)),
         };
         let memory = crate::tiforth_memory::host_memory(quota.clone());
         let (projection, schema) = Self::projection(&inputs, &memory)?;
@@ -430,7 +430,7 @@ impl BlockingPlan {
         let pull = tiforth_pipeline::pull::BatchPull::new::<HashAggTypes, _>(move |output| {
             product::run_breaker_to(sink, reader, output)
         });
-        Ok(Some(Self {
+        Ok(Binding::Bound(Self {
             output,
             projection,
             typed: inputs.typed,

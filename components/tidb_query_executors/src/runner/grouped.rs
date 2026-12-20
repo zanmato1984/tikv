@@ -38,7 +38,38 @@ struct Reply {
     routes: Vec<Value>,
 }
 
+fn forwards(exec: &Executor, page: Option<u64>) -> bool {
+    exec.get_tp() == ExecType::TypeTopN
+        && page.is_some_and(|size| size < exec.get_top_n().get_limit())
+}
+
 fn execute(
+    request: &DagRequest,
+    store: &FixtureStorage,
+    range: &KeyRange,
+    page: Option<u64>,
+    keys: Option<u64>,
+    enabled: bool,
+) -> Reply {
+    let reply = run_page(request, store, range, page, keys, enabled);
+    let routes = &reply.routes;
+    let last = routes.last().unwrap();
+    let bypass = forwards(request.get_executors().last().unwrap(), page);
+    assert_eq!(
+        last["engine"],
+        if bypass {
+            "host"
+        } else if !enabled {
+            "native"
+        } else {
+            "tiforth"
+        },
+        "{routes:?}"
+    );
+    reply
+}
+
+fn run_page(
     request: &DagRequest,
     store: &FixtureStorage,
     range: &KeyRange,
@@ -78,18 +109,7 @@ fn execute(
     let last_exec = request.get_executors().last().unwrap();
     assert_eq!(last["operator"], format!("{:?}", last_exec.get_tp()));
     let top = last_exec.get_tp() == ExecType::TypeTopN;
-    let bypass = top && page.is_some_and(|size| size < last_exec.get_top_n().get_limit());
-    assert_eq!(
-        last["engine"],
-        if bypass {
-            "host"
-        } else if !enabled {
-            "native"
-        } else {
-            "tiforth"
-        },
-        "{routes:?}"
-    );
+    let bypass = forwards(last_exec, page);
     let mut rows = decode(&response, request.get_output_offsets().len());
     if bypass {
         assert_eq!(last["plan_id"], "dag/1/page-forward");
@@ -495,5 +515,38 @@ fn top_n_computed_key_is_not_payload() {
             on.rows,
             vec![json!([4, null]), json!([3, -1]), json!([1, 4])]
         );
+    }
+}
+
+#[test]
+fn grouped_preserves_the_input_binding_refusal() {
+    let fields = [field(FieldTypeTp::LongLong, 20, 0)];
+    let mut ty = field(FieldTypeTp::VarChar, 16, 0);
+    ty.set_charset("utf8mb4".into());
+    ty.set_collate(-46);
+    let mut hex = Expr::default();
+    hex.set_tp(ExprType::ScalarFunc);
+    hex.set_sig(ScalarFuncSig::HexIntArg);
+    hex.set_field_type(ty);
+    hex.mut_children().push(column(0, &fields));
+
+    let mut key = grouped(&fields, &[0], vec![count(literal(1))]);
+    key.mut_executors()[1].mut_aggregation().mut_group_by()[0] = hex.clone();
+    let argument = grouped(&fields, &[0], vec![count(hex)]);
+    let input = [vec![Datum::I64(10)], vec![Datum::I64(10)]];
+    for request in [&key, &argument] {
+        let (store, range) = fixture_storage(request, &input);
+        for page in [None, Some(128)] {
+            let off = run_page(request, &store, &range, page, None, false);
+            let on = run_page(request, &store, &range, page, None, true);
+            assert_eq!(on.rows, off.rows);
+            assert_eq!(on.rows.len(), 1);
+            assert_eq!(on.rows[0][0], 2);
+            for (reply, why) in [(&off, "switch_off"), (&on, "unregistered:hexintarg")] {
+                let node = reply.routes.last().unwrap();
+                assert_eq!(node["engine"], "native", "{node}");
+                assert_eq!(node["reason"], why, "{node}");
+            }
+        }
     }
 }
