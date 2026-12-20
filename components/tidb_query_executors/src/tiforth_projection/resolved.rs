@@ -660,6 +660,20 @@ struct Conditions {
 }
 
 fn render(report: ReportedCondition<'_>) -> Option<CodecError> {
+    use tiforth_functions::cast::{DoubleOperator, double_arithmetic_operands};
+
+    // RealPlus and RealMultiply print the evaluated operands. The type
+    // names differ even though both operations use the same SQL template.
+    if let Some((operator, [lhs, rhs])) = double_arithmetic_operands(report) {
+        let (kind, symbol) = match operator {
+            DoubleOperator::Plus => ("DOUBLE", "+"),
+            DoubleOperator::Multiply => ("REAL", "*"),
+        };
+        return Some(CodecError::overflow(
+            kind,
+            format!("({lhs} {symbol} {rhs})"),
+        ));
+    }
     if report == tiforth_functions::scalar::decimal_overflow() {
         return Some(CodecError::overflow("", ""));
     }

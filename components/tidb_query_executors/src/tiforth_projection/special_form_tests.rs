@@ -209,10 +209,92 @@ fn real_multiply_returns_native_double_columns() {
     assert_eq!(observer.trace.lock().unwrap().opens, ["projection"]);
 }
 
+fn check_real_overflow(
+    tag: &str,
+    expression: Expr,
+    values: &[f64],
+    expected: String,
+    operator: &[u8],
+) -> Vec<u8> {
+    use tidb_query_common::error::ErrorInner;
+
+    let fields = vec![field(FieldTypeTp::Double, false); values.len()];
+    let columns = || {
+        values
+            .iter()
+            .map(|&value| VectorValue::Real(vec![Some(Real::new(value).unwrap())].into()))
+            .collect()
+    };
+    let (native, routed, observer) = both(vec![expression], &fields, columns, tag);
+    for (side, result) in [("native", native), ("TiForth", routed)] {
+        assert!(result.logical_rows.is_empty());
+        assert_eq!(result.warnings.warning_cnt, 0);
+        let error = result.is_drained.unwrap_err();
+        let ErrorInner::Evaluate(error) = error.0.as_ref() else {
+            panic!("expected a SQL error: {error:?}");
+        };
+        assert_eq!(error.code(), 1690);
+        assert_eq!(error.to_string(), expected, "{side}");
+    }
+    let trace = observer.trace.lock().unwrap();
+    assert_eq!(trace.opens, ["projection"]);
+    let [(_, level, code, state, message, args)] = trace.sql_conditions.as_slice() else {
+        panic!("expected one SQL condition: {:?}", trace.sql_conditions);
+    };
+    assert_eq!(
+        (level.as_str(), *code, state.as_str()),
+        ("Error", 1690, "22003")
+    );
+    assert_eq!(message, &expected);
+    assert_eq!(args[2], operator);
+    args[1].clone()
+}
+
 #[test]
-fn nested_real_multiply_reports_the_go_storage_expression() {
+fn real_addition_reports_native_values_even_for_a_nested_product() {
     let double = field(FieldTypeTp::Double, false);
-    let fields = [double.clone(), double.clone()];
+    let product = call(
+        ScalarFuncSig::MultiplyReal,
+        &double,
+        vec![slot(0, &double), slot(1, &double)],
+    );
+    let sum = call(
+        ScalarFuncSig::PlusReal,
+        &double,
+        vec![product, slot(2, &double)],
+    );
+    let lhs = 1.4e308_f64;
+    let rhs = 1.6e308_f64;
+    check_real_overflow(
+        "plus-real-nested",
+        sum,
+        &[lhs / 2.0, 2.0, rhs],
+        format!("DOUBLE value is out of range in '({lhs} + {rhs})'"),
+        b"+",
+    );
+}
+
+#[test]
+fn real_multiply_reports_native_values() {
+    let double = field(FieldTypeTp::Double, false);
+    let product = call(
+        ScalarFuncSig::MultiplyReal,
+        &double,
+        vec![slot(0, &double), slot(1, &double)],
+    );
+    let lhs = -1.4e308_f64;
+    check_real_overflow(
+        "multiply-real",
+        product,
+        &[lhs, 2.0],
+        format!("REAL value is out of range in '({lhs} * 2)'"),
+        b"*",
+    );
+}
+
+#[test]
+fn nested_real_multiply_reports_native_values_and_preserves_the_go_expression() {
+    let double = field(FieldTypeTp::Double, false);
     let product = call(
         ScalarFuncSig::MultiplyReal,
         &double,
@@ -225,26 +307,17 @@ fn nested_real_multiply_reports_the_go_storage_expression() {
     literal.set_val(value);
     literal.set_field_type(double.clone());
     let nested = call(ScalarFuncSig::MultiplyReal, &double, vec![product, literal]);
-    let columns = || {
-        [1.0, 1e308]
-            .map(|value| VectorValue::Real(vec![Some(Real::new(value).unwrap())].into()))
-            .into()
-    };
-    let (native, routed, observer) = both(vec![nested], &fields, columns, "multiply-real-nested");
-    assert!(native.is_drained.is_err());
-    assert!(routed.is_drained.is_err());
-    let trace = observer.trace.lock().unwrap();
-    assert_eq!(trace.opens, ["projection"]);
-    let [(_, level, code, state, message, _)] = trace.sql_conditions.as_slice() else {
-        panic!("expected one SQL condition: {:?}", trace.sql_conditions);
-    };
-    assert_eq!(
-        (level.as_str(), *code, state.as_str()),
-        ("Error", 1690, "22003")
+    let operand = 1e308_f64;
+    let expression = check_real_overflow(
+        "multiply-real-nested",
+        nested,
+        &[1.0, operand],
+        format!("REAL value is out of range in '({operand} * {operand})'"),
+        b"*",
     );
     assert_eq!(
-        message,
-        "DOUBLE value is out of range in '(sig_*expression.builtinarithmeticmultiplyrealsig(Column#0, Column#0) * 1e+308)'"
+        expression,
+        b"(sig_*expression.builtinarithmeticmultiplyrealsig(Column#0, Column#0) * 1e+308)"
     );
 }
 
