@@ -527,7 +527,6 @@ fn lower(
         TreeError::Declined(Decline::Catalog(RegistryError::Unregistered(name))) => {
             LowerError::CatalogDeclined(format!("unregistered:{name}").into())
         }
-        TreeError::Declined(Decline::Policy) => LowerError::CatalogDeclined("S18".into()),
         TreeError::Declined(_) => LowerError::CatalogDeclined("K15".into()),
         TreeError::Host(error) => LowerError::Invalid(error),
         // The bound call did not take its operands, or the predicate has no
