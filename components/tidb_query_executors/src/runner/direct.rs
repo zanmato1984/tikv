@@ -243,12 +243,12 @@ fn routes_use_summary_slots_and_count_only_successful_opens() {
             assert_eq!(row["plan_id"], format!("left/{index}"));
             assert_eq!(row["operator"], *operator);
             assert_eq!(row["switch"], if enabled { "on" } else { "off" });
-            if index == 0 || (enabled && index < 3) {
+            if index == 0 || enabled {
                 assert_eq!(row["engine"], if index == 0 { "host" } else { "tiforth" });
                 assert!(row.get("reason").is_none());
             } else {
                 assert_eq!(row["engine"], "native");
-                assert_eq!(row["reason"], if enabled { "K24" } else { "switch_off" });
+                assert_eq!(row["reason"], "switch_off");
             }
         }
         let mut invalid = request.clone();

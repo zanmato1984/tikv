@@ -46,6 +46,7 @@ mod tiforth_direct;
 pub mod tiforth_count_test;
 // Every column declaration maps through this one module.
 mod tiforth_field;
+mod tiforth_limit;
 mod tiforth_memory;
 mod tiforth_projection;
 #[cfg(feature = "testexport")]

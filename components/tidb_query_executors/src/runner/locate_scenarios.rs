@@ -487,7 +487,7 @@ fn captured_case(id: &str, spec: &Value) -> Value {
                 for stage in observed["stages"].as_array().unwrap() {
                     if matches!(
                         stage["type"].as_str(),
-                        Some("TypeProjection" | "TypeSelection" | "TypeAggregation")
+                        Some("TypeProjection" | "TypeSelection" | "TypeAggregation" | "TypeLimit")
                     ) {
                         let declined = stage["catalog_decline"].is_string();
                         assert_eq!(stage["native"], usize::from(declined), "{id}: route at {}", stage["id"]);

@@ -531,7 +531,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     // Limit executor use this flag to check if its src is table/index scan.
     // Performance enhancement for plan like: limit 1 -> table/index scan.
     let mut is_src_scan_executor = true;
-    let mut bounded_tiforth_child = false;
     let mut upstream_reports = false;
     let mut selection_warnings = None;
 
@@ -660,7 +659,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             Some((quota, plan))
         };
 
-        let mut bounded_tiforth_output = false;
         // Whether this stage was offered to the direct integer chain.
         let mut direct_stage = false;
         let stage_tp = ed.get_tp();
@@ -730,7 +728,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                 };
                 if let Some(plan) = integer {
                     engine = Engine::Tiforth;
-                    bounded_tiforth_output = is_src_scan_executor || bounded_tiforth_child;
                     let exec = plan.build(executor, config.clone(), observer_id, tasks)?;
                     direct_stage = true;
                     let exec = match chain.as_mut().and_then(|c| c.pass(exec.direct_needs())) {
@@ -744,7 +741,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                         selection_warnings = plan.typed.warning_batch_source();
                     }
                     engine = Engine::Tiforth;
-                    bounded_tiforth_output = is_src_scan_executor || bounded_tiforth_child;
                     let exec = plan.build(executor, config.clone(), observer_id, tasks)?;
                     direct_stage = true;
                     let exec = match chain
@@ -859,7 +855,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                         }
                     }
                     engine = Engine::Tiforth;
-                    bounded_tiforth_output = is_src_scan_executor || bounded_tiforth_child;
                     let exec = plan.build(executor, observer_id, tasks)?;
                     direct_stage = true;
                     let exec = match chain
@@ -982,7 +977,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                 };
                 if let Some((quota, plan)) = count {
                     engine = Engine::Tiforth;
-                    bounded_tiforth_output = true;
                     EXECUTOR_COUNT_METRICS.batch_tiforth_count.inc();
                     #[cfg(feature = "testexport")]
                     if let Some(watch) =
@@ -1112,12 +1106,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeLimit => {
                 EXECUTOR_COUNT_METRICS.batch_limit.inc();
-                #[cfg(feature = "testexport")]
-                if let Some(observer) = crate::tiforth_projection_test::lookup(ed.get_executor_id())
-                {
-                    observer.lock().unwrap().native += 1;
-                }
-
                 let mut d = ed.take_limit();
 
                 // If there is partition_by field in Limit, we treat it as a
@@ -1129,45 +1117,63 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     .map(|mut item| item.take_expr())
                     .collect_vec();
 
-                if partition_by.is_empty() {
-                    if !d.get_truncate_key_expr().is_empty() {
-                        engine = Engine::native("K25");
-                        Box::new(
-                            BatchLimitExecutor::new_rank_limit(
-                                executor,
-                                d.get_limit() as usize,
-                                is_src_scan_executor,
-                                config.clone(),
-                                d.get_truncate_key_expr().into(),
-                            )?
-                            .collect_summary(summary_slot_index),
-                        )
+                let ordinary = partition_by.is_empty() && d.get_truncate_key_expr().is_empty();
+                #[cfg(feature = "testexport")]
+                let observer = crate::tiforth_projection_test::lookup(ed.get_executor_id());
+                if ordinary && tiforth.quota.is_some() {
+                    let exec = crate::tiforth_limit::LimitExec::new(
+                        executor,
+                        d.get_limit(),
+                        is_src_scan_executor,
+                        tasks,
+                    )?;
+                    engine = Engine::Tiforth;
+                    #[cfg(feature = "testexport")]
+                    let exec = exec.observe(observer);
+                    Box::new(exec.collect_summary(summary_slot_index))
+                } else {
+                    #[cfg(feature = "testexport")]
+                    if let Some(watch) = observer {
+                        watch.lock().unwrap().native += 1;
+                    }
+                    if partition_by.is_empty() {
+                        if !d.get_truncate_key_expr().is_empty() {
+                            engine = Engine::native("K25");
+                            Box::new(
+                                BatchLimitExecutor::new_rank_limit(
+                                    executor,
+                                    d.get_limit() as usize,
+                                    is_src_scan_executor,
+                                    config.clone(),
+                                    d.get_truncate_key_expr().into(),
+                                )?
+                                .collect_summary(summary_slot_index),
+                            )
+                        } else {
+                            engine = Engine::native("switch_off");
+                            Box::new(
+                                BatchLimitExecutor::new(
+                                    executor,
+                                    d.get_limit() as usize,
+                                    is_src_scan_executor,
+                                )?
+                                .collect_summary(summary_slot_index),
+                            )
+                        }
                     } else {
-                        engine = Engine::native("K24");
+                        engine = Engine::native("K26");
                         Box::new(
-                            BatchLimitExecutor::new(
+                            BatchPartitionTopNExecutor::new(
+                                config.clone(),
                                 executor,
+                                partition_by,
+                                vec![],
+                                vec![],
                                 d.get_limit() as usize,
-                                // The delegated stateless child can honor SQL LIMIT
-                                // demand directly, including warning-producing filters.
-                                is_src_scan_executor || bounded_tiforth_child,
                             )?
                             .collect_summary(summary_slot_index),
                         )
                     }
-                } else {
-                    engine = Engine::native("K26");
-                    Box::new(
-                        BatchPartitionTopNExecutor::new(
-                            config.clone(),
-                            executor,
-                            partition_by,
-                            vec![],
-                            vec![],
-                            d.get_limit() as usize,
-                        )?
-                        .collect_summary(summary_slot_index),
-                    )
                 }
             }
             ExecType::TypeTopN => {
@@ -1309,7 +1315,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             }
         };
 
-        bounded_tiforth_child = bounded_tiforth_output;
         is_src_scan_executor = false;
     }
 

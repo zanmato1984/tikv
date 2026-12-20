@@ -327,3 +327,249 @@ fn paged_selection_preserves_cross_slice_diagnostics() {
         );
     }
 }
+
+fn pushed_limit(id: &str, count: u64) -> Executor {
+    let mut node = Executor::default();
+    node.set_tp(ExecType::TypeLimit);
+    node.set_executor_id(id.to_owned());
+    node.mut_limit().set_limit(count);
+    node
+}
+
+#[test]
+fn limit_matches_physical_resume_and_summary_in_both_directions() {
+    let fields = [field(FieldTypeTp::LongLong, 20, 0); 1];
+    let input: Vec<_> = (0..400).map(|i| vec![Datum::I64(i)]).collect();
+    let id = "paged-ordinary-limit";
+    for desc in [false, true] {
+        let mut source = scan(&fields);
+        source.mut_tbl_scan().set_desc(desc);
+        for count in [0, 32, 110, 128, 224, 225, 300, 400, 401] {
+            for remaining in [false, true] {
+                let request = dag(vec![source.clone(), pushed_limit(id, count)], vec![0]);
+                let (store, range) = fixture_storage(&request, &input);
+                let run = |enabled: bool| {
+                    let mut range = range.clone();
+                    let mut rows = Vec::new();
+                    let mut pages = Vec::new();
+                    loop {
+                        let budget = if remaining {
+                            count.saturating_sub(rows.len() as u64)
+                        } else {
+                            count
+                        };
+                        let mut req = request.clone();
+                        req.mut_executors()[1].mut_limit().set_limit(budget);
+                        let watch = observe(id);
+                        let quota = Arc::new(MemoryQuota::new(64 << 20));
+                        let mut runner = build(
+                            req,
+                            store.clone(),
+                            range.clone(),
+                            Some(128),
+                            None,
+                            enabled.then(|| quota.clone()),
+                        );
+                        let (response, resume) = block_on(runner.handle_request()).unwrap();
+                        drop(runner);
+                        assert_eq!(quota.in_use(), 0);
+                        let trace = watch.trace.lock().unwrap();
+                        assert_eq!(trace.native, usize::from(!enabled));
+                        if enabled {
+                            assert_eq!(trace.opens, ["limit"]);
+                        }
+                        assert!(!response.has_error());
+                        assert_eq!(response.get_warning_count(), 0);
+                        let page = decode(&response, 1);
+                        let summaries: Vec<_> = response
+                            .get_execution_summaries()
+                            .iter()
+                            .map(|s| (s.get_num_iterations(), s.get_num_produced_rows()))
+                            .collect();
+                        assert_eq!(summaries.len(), 2);
+                        assert_eq!(summaries[1].1, page.len() as u64);
+                        assert_eq!(summaries[0].1, summaries[1].1);
+                        if count == 0 {
+                            assert_eq!(summaries, [(0, 0), (1, 0)]);
+                        }
+                        if pages.is_empty() {
+                            assert_eq!(page.len(), budget.min(224) as usize);
+                            assert_eq!(resume.is_some(), budget > 224);
+                        }
+                        rows.extend(page);
+                        pages.push((resume.clone(), summaries));
+                        let Some(scanned) = resume else { break };
+                        assert!(pages.len() < 4);
+                        if desc {
+                            assert!(scanned.lower_inclusive.as_slice() < range.get_end());
+                            range.set_end(scanned.lower_inclusive);
+                        } else {
+                            assert!(scanned.upper_exclusive.as_slice() > range.get_start());
+                            range.set_start(scanned.upper_exclusive);
+                        }
+                    }
+                    // Reusing a request leaves the global cap to the SQL parent.
+                    let mut expected: Vec<_> = (0..400).map(|i| json!([i])).collect();
+                    if desc {
+                        expected.reverse();
+                    }
+                    if remaining || count <= 224 {
+                        expected.truncate(count as usize);
+                    }
+                    assert_eq!(rows, expected);
+                    (rows, pages)
+                };
+                assert_eq!(run(true), run(false));
+            }
+        }
+    }
+}
+
+#[test]
+fn limit_after_sparse_filter_keeps_scanned_range_and_warnings() {
+    let id = "sparse-limit";
+    let mut request = cast_request("sparse-limit-selection", false);
+    request.mut_executors().push(pushed_limit(id, 300));
+    let mut input = cast_rows();
+    for (i, row) in input.iter_mut().enumerate() {
+        if i % 3 == 1 {
+            row[1] = Datum::Bytes(b"0".to_vec());
+        }
+    }
+    input[110][1] = Datum::Bytes(b"1x".to_vec());
+    let (store, range) = fixture_storage(&request, &input);
+    for (paging, keys) in [(Some(128), None), (None, Some(128)), (None, None)] {
+        let run = |enabled: bool| {
+            let watch = observe(id);
+            let sel = observe("sparse-limit-selection");
+            let quota = Arc::new(MemoryQuota::new(64 << 20));
+            let mut runner = build(
+                request.clone(),
+                store.clone(),
+                range.clone(),
+                paging,
+                keys,
+                enabled.then(|| quota.clone()),
+            );
+            let (response, resume) = block_on(runner.handle_request()).unwrap();
+            drop(runner);
+            assert_eq!(quota.in_use(), 0);
+            let trace = watch.trace.lock().unwrap();
+            assert_eq!(trace.opens.len(), usize::from(enabled));
+            assert_eq!(trace.native, usize::from(!enabled));
+            assert!(!response.has_error());
+            let paged = paging.is_some() || keys.is_some();
+            let delegated = enabled && !paged;
+            assert_eq!(!sel.trace.lock().unwrap().opens.is_empty(), delegated);
+            // Native Selection carries the third batch's count over to
+            // the fourth (#126). It still only returns one warning.
+            assert_eq!(
+                response.get_warning_count(),
+                if !enabled && !paged { 2 } else { 1 }
+            );
+            assert_eq!(response.get_warnings().len(), 1);
+            let warning = &response.get_warnings()[0];
+            assert_eq!(warning.get_code(), 1292);
+            let message = "Truncated incorrect INTEGER value: '1x'";
+            if delegated {
+                assert_eq!(warning.get_msg(), message);
+            } else {
+                assert_eq!(warning.get_msg(), format!("evaluation failed: {message}"));
+            }
+            assert_eq!(resume.is_some(), paging.is_some() || keys.is_some());
+            Page {
+                resume,
+                chunks: response
+                    .get_chunks()
+                    .iter()
+                    .map(|c| c.get_rows_data().to_vec())
+                    .collect(),
+                warnings: vec![(warning.get_code(), warning.get_msg().to_owned())],
+                summaries: response
+                    .get_execution_summaries()
+                    .iter()
+                    .map(|s| (s.get_num_iterations(), s.get_num_produced_rows()))
+                    .collect(),
+            }
+        };
+        let mut native = run(false);
+        if paging.is_none() && keys.is_none() {
+            let text = &mut native.warnings[0].1;
+            *text = text.strip_prefix("evaluation failed: ").unwrap().to_owned();
+        }
+        assert_eq!(run(true), native);
+    }
+}
+
+#[test]
+fn stream_callbacks_share_the_limit_and_byte_budget_does_not_split_it() {
+    let id = "stream-limit";
+    let request = dag(
+        vec![
+            scan(&[field(FieldTypeTp::LongLong, 20, 0)]),
+            pushed_limit(id, 75),
+        ],
+        vec![0],
+    );
+    let input: Vec<_> = (0..100).map(|i| vec![Datum::I64(i)]).collect();
+    let (store, range) = fixture_storage(&request, &input);
+    let expected: Vec<_> = (0..75).map(|i| json!([i])).collect();
+    for tasks in [1, 4] {
+        for streaming in [false, true] {
+            let run = |enabled: bool| {
+                let watch = observe(id);
+                let quota = Arc::new(MemoryQuota::new(64 << 20));
+                let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
+                    request.clone(),
+                    vec![range.clone()],
+                    store.clone(),
+                    StubAccessor::none(),
+                    Deadline::from_now(Duration::from_secs(300)),
+                    32,
+                    streaming,
+                    None,
+                    None,
+                    (!streaming).then_some(1),
+                    Arc::new(QuotaLimiter::default()),
+                    TiforthOptions {
+                        quota: enabled.then(|| quota.clone()),
+                        task_count: NonZeroUsize::new(tasks).unwrap(),
+                        ..TiforthOptions::default()
+                    },
+                )
+                .unwrap();
+                let mut delivered = Vec::new();
+                if streaming {
+                    let mut rows = vec![];
+                    for stop in [32, 64, 75] {
+                        let (packet, done) = block_on(runner.handle_streaming_request()).unwrap();
+                        let (response, scanned) = packet.unwrap();
+                        assert_eq!(done, stop == 75);
+                        assert_eq!(response.get_warning_count(), 0);
+                        let mut page = SelectResponse::default();
+                        page.mut_chunks()
+                            .push(protobuf::parse_from_bytes(response.get_data()).unwrap());
+                        rows.extend(decode(&page, 1));
+                        assert_eq!(rows.len(), stop);
+                        delivered.push((scanned, response.get_output_counts().to_vec()));
+                    }
+                    assert_eq!(rows, expected);
+                } else {
+                    let (packet, next) = block_on(runner.handle_request()).unwrap();
+                    assert!(next.is_none());
+                    assert_eq!(decode(&packet, 1), expected);
+                }
+                drop(runner);
+                assert_eq!(quota.in_use(), 0);
+                let trace = watch.trace.lock().unwrap();
+                assert_eq!(trace.native, usize::from(!enabled));
+                assert_eq!(trace.opens.len(), usize::from(enabled));
+                if enabled {
+                    assert_eq!(trace.finishes, 1);
+                }
+                delivered
+            };
+            assert_eq!(run(true), run(false));
+        }
+    }
+}
