@@ -53,22 +53,33 @@ adapter delivers warnings from a warning-only scan, Selection and Projection
 as batches, with Selection before Projection for each row. Reads with possible
 terminal errors keep their delivery boundary.
 
-With TiForth enabled, an unpaged
-unary DAG consisting of a table scan followed by hash aggregation can run
-`COUNT(k) GROUP BY k` with TiForth. The key must be a non-null signed BIGINT
-column; DISTINCT, other aggregate functions, and intermediate output channels
-stay on the native path.
+For grouped `TypeAggregation`, the runner first checks two optimizations
+for unpaged linear plans. A single signed BIGINT key can use the dedicated
+COUNT path. A prepared plan can project inputs for partial COUNT and AVG.
+The general path in `tiforth_grouped.rs` binds the grouping expressions
+and aggregate arguments together. It supports multiple keys, grouping
+without aggregate calls, COUNT DISTINCT and paged execution. A declined
+input retains its binding reason in the native executor's route record.
 
-The endpoint passes its existing shared `MemoryQuota` into the DAG; this is not
-the CPU/I/O limiter or a new account per request. The ordinary admission guard
-still covers the request estimate. Separately, each TiForth backing block
-reserves its bytes before physical allocation with the TiKV allocator. The
-block keeps its reservation until its final owner drops, even on another
-thread after the request completes. A refusal terminates this execution;
-only plans rejected *before selection* use the native executor. This accounts
-for TiForth's input keys, group table and Arrow output, not all TiKV scan or
-response-encoding memory.
-`tikv_coprocessor_executor_count{type="batch_tiforth_count"}` counts selections.
+With paging or a scan key budget, the general path checks progress after
+the sink consumes each whole scan batch. It closes the page at the group
+or key limit, drains every group in that page, and hands the runner one
+batch and the child's scan boundary. Dropping a suffix of the results
+would lose groups because the next request resumes after all consumed
+keys. DISTINCT has request scope. For a global distinct count across
+requests, group by the distinct arguments as well and deduplicate above
+the scan. Summing page counts can double-count a value.
+
+The endpoint passes its existing shared `MemoryQuota` into the DAG.
+The ordinary admission guard still covers the request estimate.
+Each TiForth backing block reserves its bytes before physical allocation
+with the TiKV allocator. The block keeps its reservation until its final
+owner drops, even on another thread after the request completes.
+A runtime failure ends execution. The quota covers TiForth's input keys,
+group table and Arrow output. TiKV scan and response encoding have their
+own accounting. In `tikv_coprocessor_executor_count` the type
+`batch_tiforth_count` counts the dedicated path and
+`batch_tiforth_hash_agg` counts prepared and general grouped plans.
 
 ### Batched unary result merging
 
