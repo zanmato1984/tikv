@@ -84,3 +84,11 @@ see RUSTSEC-2024-0357
 [[await-holding-invalid-types]]
 path = "dashmap::mapref::one::Ref"
 reason = "https://github.com/tikv/tikv/issues/19238"
+
+[[disallowed-types]]
+path = "tiforth_memory::EngineSpace"
+reason = "Use SiteId::host for host allocations and named TiForth sites for observations."
+
+[[disallowed-methods]]
+path = "tiforth_memory::SiteId::engine"
+reason = "Use SiteId::host for host allocations and named TiForth sites for observations."
