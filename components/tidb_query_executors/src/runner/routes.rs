@@ -46,6 +46,7 @@ pub(crate) struct Routes {
 
 pub(super) enum Engine {
     Host,
+    PageForward { limit: u64, paging_size: u64 },
     Tiforth,
     Native(Cow<'static, str>),
 }
@@ -67,8 +68,15 @@ impl Routes {
 
     pub(super) fn open(&self, slot: usize, tp: ExecType, engine: Engine) {
         let switch = if self.enabled { "on" } else { "off" };
+        let mut forward = None;
         let (name, reason) = match engine {
             Engine::Host => ("host", None),
+            Engine::PageForward { limit, paging_size } => {
+                debug_assert_eq!(tp, ExecType::TypeTopN);
+                debug_assert!(limit > paging_size);
+                forward = Some((limit, paging_size));
+                ("host", None)
+            }
             Engine::Tiforth => {
                 debug_assert!(self.enabled);
                 ("tiforth", None)
@@ -83,14 +91,23 @@ impl Routes {
             ),
         };
         if let Some(capture) = &self.capture {
+            let suffix = if forward.is_some() {
+                "/page-forward"
+            } else {
+                ""
+            };
             let mut row = json!({
                 "host": "tikv",
                 "stmt": capture.0.stmt,
-                "plan_id": format!("{}/{}", capture.0.fragment, slot),
+                "plan_id": format!("{}/{slot}{suffix}", capture.0.fragment),
                 "operator": format!("{tp:?}"),
                 "switch": switch,
                 "engine": name,
             });
+            if let Some((limit, paging_size)) = forward {
+                row["limit"] = limit.into();
+                row["paging_size"] = paging_size.into();
+            }
             if let Some(code) = reason {
                 row["reason"] = Value::String(code.into_owned());
             }
@@ -98,7 +115,11 @@ impl Routes {
         } else {
             // A normal storage request has no replay case ID. Keep its
             // observation in the request log without inventing an SQL ID.
-            if let Some(code) = reason {
+            if let Some((limit, paging_size)) = forward {
+                tikv_util::debug!("DAG executor opened"; "host" => "tikv",
+                    "plan_id" => %format_args!("{slot}/page-forward"), "operator" => ?tp,
+                    "switch" => switch, "engine" => name, "limit" => limit, "paging_size" => paging_size);
+            } else if let Some(code) = reason {
                 tikv_util::debug!("DAG executor opened"; "host" => "tikv",
                     "plan_id" => slot, "operator" => ?tp, "switch" => switch,
                     "engine" => name, "reason" => %code);

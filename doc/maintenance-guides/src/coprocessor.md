@@ -31,6 +31,14 @@ transitional default is off. The endpoint passes the same memory account
 to each enabled stage. `server.end-point-tiforth-task-count` controls
 parallelism independently. Scans and index lookup remain host operations.
 
+When a non-partitioned TopN has a limit larger than this page's row
+budget, the DAG builder keeps only the summary wrapper in both arms.
+The child sees the same demand and supplies the scanned range. Record
+the host open with the slot suffix `/page-forward`, limit and page size.
+On resume, check the new page size again. An unpaged request or a page
+at least as wide as the limit opens the actual sort under the original
+slot ID. Exercise both paths in `runner/grouped.rs`.
+
 A resolved TiForth projection also checks each final field and physical
 layout against `TIKV_CARRIERS` before opening. A type allowed as an operand
 may lack a native result writer. Keep `tiforth_field.rs`, the writers in

@@ -35,6 +35,7 @@ struct Reply {
     rows: Vec<Value>,
     range: Option<tidb_query_common::storage::IntervalRange>,
     scanned: i64,
+    routes: Vec<Value>,
 }
 
 fn execute(
@@ -80,20 +81,44 @@ fn execute(
     let bypass = top && page.is_some_and(|size| size < last_exec.get_top_n().get_limit());
     assert_eq!(
         last["engine"],
-        if !enabled {
-            "native"
-        } else if bypass {
+        if bypass {
             "host"
+        } else if !enabled {
+            "native"
         } else {
             "tiforth"
         },
         "{routes:?}"
     );
     let mut rows = decode(&response, request.get_output_offsets().len());
-    if !top {
+    if bypass {
+        assert_eq!(last["plan_id"], "dag/1/page-forward");
+        assert_eq!(last["limit"], last_exec.get_top_n().get_limit());
+        assert_eq!(last["paging_size"], page.unwrap());
+        assert!(last.get("reason").is_none());
+    } else if top {
+        assert_eq!(last["plan_id"], "dag/1");
+        assert!(last.get("limit").is_none() && last.get("paging_size").is_none());
+    }
+    if top {
+        let summaries = response.get_execution_summaries();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[1].get_num_produced_rows(), rows.len() as u64);
+        if bypass {
+            assert_eq!(
+                summaries[0].get_num_iterations(),
+                summaries[1].get_num_iterations()
+            );
+            assert_eq!(
+                summaries[0].get_num_produced_rows(),
+                summaries[1].get_num_produced_rows()
+            );
+        }
+    } else {
         rows.sort_by_cached_key(Value::to_string);
     }
     Reply {
+        routes,
         rows,
         range,
         scanned: response.get_output_counts().iter().sum(),
@@ -388,6 +413,57 @@ fn top_n_scan_and_handoff() {
                     assert_eq!(on.rows.last(), Some(&json!([3073 - n])));
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn top_n_starts_sorting_when_the_page_can_hold_the_limit() {
+    const ID: &str = "top_n_growing_page";
+    let fields = [field(FieldTypeTp::LongLong, 20, 0)];
+    let mut request = ordered(&fields, &[(0, true)], 5);
+    request.mut_executors()[1].set_executor_id(ID.into());
+    let input = (0..4097).map(|i| vec![Datum::I64(i)]).collect::<Vec<_>>();
+    let (store, mut range) = fixture_storage(&request, &input);
+    let mut next = 0;
+    for size in [1, 2, 4, 8] {
+        let forward = size < 5;
+        let run = |enabled| {
+            let watch = crate::tiforth_projection_test::observe(ID);
+            let reply = execute(&request, &store, &range, Some(size), None, enabled);
+            let trace = watch.trace.lock().unwrap();
+            assert_eq!(trace.native, usize::from(!forward && !enabled));
+            if !forward && enabled {
+                assert_eq!(trace.opens, ["top_n"]);
+            } else {
+                assert!(trace.opens.is_empty());
+            }
+            for route in &reply.routes {
+                eprintln!("TOP_N_PAGE {route}");
+            }
+            reply
+        };
+        let off = run(false);
+        let on = run(true);
+        assert_eq!(on.range, off.range);
+        assert_eq!(on.scanned, off.scanned);
+        assert_eq!(on.rows, off.rows);
+        if forward {
+            // The page budget never truncates a physical scan batch.
+            assert!(on.scanned >= size as i64);
+            let end = next + on.scanned;
+            assert_eq!(on.rows, (next..end).map(|i| json!([i])).collect::<Vec<_>>());
+            next = end;
+            let resume = on.range.unwrap().upper_exclusive;
+            assert!(resume.as_slice() > range.get_start());
+            range.set_start(resume);
+        } else {
+            assert!(on.range.is_none());
+            assert_eq!(next + on.scanned, 4097);
+            assert_eq!(
+                on.rows,
+                (4092..4097).rev().map(|i| json!([i])).collect::<Vec<_>>()
+            );
         }
     }
 }

@@ -1187,14 +1187,16 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             // forwards each child batch with unchanged demand and resume key.
             // Keep the summary slot, but there is no local sort to execute.
             ExecType::TypeTopN
-                if aggregate_quota.is_some()
-                    && ed.get_top_n().get_partition_by().is_empty()
+                if ed.get_top_n().get_partition_by().is_empty()
                     && config
                         .paging_size
                         .is_some_and(|page| ed.get_top_n().get_limit() > page) =>
             {
                 EXECUTOR_COUNT_METRICS.batch_top_n.inc();
-                engine = Engine::Host;
+                engine = Engine::PageForward {
+                    limit: ed.get_top_n().get_limit(),
+                    paging_size: config.paging_size.unwrap(),
+                };
                 Box::new(executor.collect_summary(summary_slot_index))
             }
             ExecType::TypeTopN => {
@@ -1245,16 +1247,20 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                             .collect_vec();
 
                         if partition_by.is_empty() {
-                            Box::new(
-                                BatchTopNExecutor::new(
-                                    config.clone(),
-                                    executor,
-                                    order_exprs_def,
-                                    order_is_desc,
-                                    d.get_limit() as usize,
-                                )?
-                                .collect_summary(summary_slot_index),
-                            )
+                            let native = BatchTopNExecutor::new(
+                                config.clone(),
+                                executor,
+                                order_exprs_def,
+                                order_is_desc,
+                                d.get_limit() as usize,
+                            )?;
+                            #[cfg(feature = "testexport")]
+                            if let Some(watch) =
+                                crate::tiforth_projection_test::lookup(ed.get_executor_id())
+                            {
+                                watch.lock().unwrap().native += 1;
+                            }
+                            Box::new(native.collect_summary(summary_slot_index))
                         } else {
                             Box::new(
                                 BatchPartitionTopNExecutor::new(
