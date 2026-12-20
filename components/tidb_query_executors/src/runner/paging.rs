@@ -1,5 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+use tidb_query_datatype::expr::Flag;
+
 use super::*;
 
 #[derive(Debug, PartialEq)]
@@ -211,6 +213,64 @@ fn cast_rows() -> Vec<Vec<Datum>> {
     (0..400)
         .map(|i| vec![Datum::I64(i), Datum::Bytes(b"1".to_vec())])
         .collect()
+}
+
+#[test]
+fn warning_batches_follow_the_expression_proof_across_statement_flags() {
+    use tiforth_types::statement::pushdown_flags::*;
+    let mut input = cast_rows();
+    input[110][1] = Datum::Bytes(b"1x".to_vec());
+    let id = "statement-warning-pair";
+    let base = cast_request(id, true);
+    let (store, range) = fixture_storage(&base, &input);
+    for kind in [
+        FLAG_IN_SELECT_STMT,
+        FLAG_IN_INSERT_STMT,
+        FLAG_IN_UPDATE_OR_DELETE_STMT,
+        FLAG_IN_LOAD_DATA_STMT,
+        FLAG_IN_SELECT_STMT | FLAG_IN_RESTRICTED_SQL,
+        FLAG_IN_SELECT_STMT | FLAG_IN_SET_OPR_STMT,
+    ] {
+        for alternate in 0..3 {
+            let mut request = base.clone();
+            request.set_flags(kind | FLAG_TRUNCATE_AS_WARNING | FLAG_OVERFLOW_AS_WARNING);
+            if alternate == 1 {
+                request.set_root_executor(base.get_executors().last().unwrap().clone());
+            } else if alternate == 2 {
+                request.set_is_rpn_expr(true);
+            }
+            let watch = observe(id);
+            let output = observe(&format!("{id}-output"));
+            let quota = Arc::new(MemoryQuota::new(64 << 20));
+            let mut runner = build(
+                request,
+                store.clone(),
+                range.clone(),
+                None,
+                None,
+                Some(quota.clone()),
+            );
+            let (response, resume) = block_on(runner.handle_request()).unwrap();
+            drop(runner);
+            assert_eq!(quota.in_use(), 0);
+            assert!(resume.is_none() && !response.has_error());
+            let selection = watch.trace.lock().unwrap();
+            let projection = output.trace.lock().unwrap();
+            assert!(!selection.opens.is_empty() && !projection.opens.is_empty());
+            assert_eq!(
+                selection.child_demands,
+                [32, 64, 128, 256],
+                "kind {kind}, alternate {alternate}"
+            );
+            assert_eq!(response.get_warning_count(), 2);
+            assert_eq!(response.get_warnings().len(), 2);
+            for w in response.get_warnings() {
+                assert_eq!(w.get_code(), 1292);
+                assert_eq!(w.get_msg(), "Truncated incorrect INTEGER value: '1x'");
+            }
+            assert_eq!(decode(&response, 1), vec![json!([1]); 400]);
+        }
+    }
 }
 
 #[test]

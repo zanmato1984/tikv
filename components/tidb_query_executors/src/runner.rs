@@ -16,7 +16,7 @@ use tidb_query_common::{
 use tidb_query_datatype::{
     EvalType, FieldTypeAccessor,
     codec::table::{CommonHandle, IntHandle},
-    expr::{EvalConfig, EvalContext, EvalWarnings, Flag},
+    expr::{EvalConfig, EvalContext, EvalWarnings},
 };
 use tikv_util::{
     deadline::Deadline,
@@ -1343,31 +1343,15 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         let executors_len = req.get_executors().len();
         let collect_exec_summary = req.get_collect_execution_summaries();
         let tiforth = tiforth.into();
-        let unary = !is_streaming
+        // The shared expression proof checks the actual statement flags
+        // and whether a child can report an error. Neither the SQL statement
+        // kind nor the alternate wire representations change that proof.
+        // A scan batch with undelivered rows cannot cross a range boundary.
+        let batch_unary_warnings = !is_streaming
+            && paging_size.is_none()
             && max_keys_read.is_none()
             && paging_size_bytes.is_none()
             && req.get_intermediate_output_channels().is_empty();
-        let unpaged = unary && paging_size.is_none();
-        // SQL modes affect expression evaluation, not batch size. TiKV's
-        // SqlMode only names a subset of the modes in a normal Go request.
-        // Keep the raw request for EvalConfig and the statement snapshot.
-        use tiforth_types::statement::pushdown_flags::{
-            FLAG_IGNORE_ZERO_IN_DATE, PUSHDOWN_FLAGS_DECLARED_MASK,
-        };
-        let flags = req.get_flags() & PUSHDOWN_FLAGS_DECLARED_MASK;
-        // Go also sends IGNORE_ZERO_IN_DATE, which EvalConfig omits.
-        const READ_FLAGS: u64 = Flag::IGNORE_TRUNCATE.bits()
-            | Flag::TRUNCATE_AS_WARNING.bits()
-            | Flag::PAD_CHAR_TO_FULL_LENGTH.bits()
-            | Flag::IN_SELECT_STMT.bits()
-            | Flag::OVERFLOW_AS_WARNING.bits()
-            | FLAG_IGNORE_ZERO_IN_DATE
-            | Flag::DIVIDED_BY_ZERO_AS_WARNING.bits();
-        let batch_unary_warnings = unpaged
-            && flags & Flag::IN_SELECT_STMT.bits() != 0
-            && flags & !READ_FLAGS == 0
-            && !req.has_root_executor()
-            && !req.get_is_rpn_expr();
         #[cfg(feature = "testexport")]
         let encoder_observer = req
             .get_executors()
