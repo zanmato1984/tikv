@@ -60,6 +60,10 @@ impl<Src: BatchExecutor> BatchProjectionExecutor<Src> {
 
     #[cfg(test)]
     pub fn new_for_test(src: Src, exprs: Vec<RpnExpression>) -> Self {
+        Self::from_rpn(EvalContext::default(), src, exprs)
+    }
+
+    pub(crate) fn from_rpn(context: EvalContext, src: Src, exprs: Vec<RpnExpression>) -> Self {
         let schema = get_schema_from_exprs(src.schema(), &exprs);
         let exprs_len = exprs.len();
         let mut no_dup_column_ref_only = true;
@@ -79,7 +83,7 @@ impl<Src: BatchExecutor> BatchProjectionExecutor<Src> {
             }
         }
         Self {
-            context: EvalContext::default(),
+            context,
             src,
             schema,
             exprs,
@@ -89,37 +93,146 @@ impl<Src: BatchExecutor> BatchProjectionExecutor<Src> {
     }
 
     pub fn new(config: Arc<EvalConfig>, src: Src, exprs_def: Vec<Expr>) -> Result<Self> {
-        let exprs_len = exprs_def.len();
-        let mut exprs = Vec::with_capacity(exprs_len);
         let mut ctx = EvalContext::new(config);
-        let mut no_dup_column_ref_only = true;
-        let mut column_offset_set = HashSet::with_capacity(exprs_len);
-        let mut column_offset_vec = Vec::with_capacity(exprs_len);
-        for def in exprs_def {
-            let rpn_expression =
-                RpnExpressionBuilder::build_from_expr_tree(def, &mut ctx, src.schema().len())?;
-            if no_dup_column_ref_only && rpn_expression.len() == 1 {
-                check_column_ref(
-                    &rpn_expression,
-                    &mut column_offset_set,
-                    &mut no_dup_column_ref_only,
-                    &mut column_offset_vec,
-                );
-            } else {
-                no_dup_column_ref_only = false;
-            }
-            exprs.push(rpn_expression);
-        }
-        let schema = get_schema_from_exprs(src.schema(), &exprs);
+        let exprs = exprs_def
+            .into_iter()
+            .map(|def| {
+                RpnExpressionBuilder::build_from_expr_tree(def, &mut ctx, src.schema().len())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self::from_rpn(ctx, src, exprs))
+    }
 
-        Ok(Self {
-            context: ctx,
-            src,
-            schema,
-            exprs,
-            no_dup_column_ref_only,
-            column_offsets: column_offset_vec,
-        })
+    #[inline]
+    pub(crate) async fn next_batch_with_first_projected_column(
+        &mut self,
+        scan_rows: usize,
+        first_projected: impl FnMut(usize) + Send,
+    ) -> BatchExecuteResult {
+        self.project_batch(scan_rows, None::<fn(usize)>, Some(first_projected)).await
+    }
+
+    pub(crate) async fn next_batch_with_input_rows(
+        &mut self,
+        scan_rows: usize,
+        on_input: impl FnMut(usize) + Send,
+    ) -> BatchExecuteResult {
+        self.project_batch(scan_rows, Some(on_input), None::<fn(usize)>).await
+    }
+
+    async fn project_batch(
+        &mut self,
+        scan_rows: usize,
+        mut on_input: Option<impl FnMut(usize) + Send>,
+        mut first_projected: Option<impl FnMut(usize) + Send>,
+    ) -> BatchExecuteResult {
+        let mut src_result = self.src.next_batch(scan_rows).await;
+        let child_schema = self.src.schema();
+        let mut eval_result = Vec::with_capacity(self.schema().len());
+        let BatchExecuteResult {
+            mut is_drained,
+            mut logical_rows,
+            mut warnings,
+            ..
+        } = src_result;
+        let logical_len = logical_rows.len();
+        let extra_common_keys = src_result.physical_columns.take_extra_common_handle_keys();
+        let mut new_extra_common_keys = None;
+
+        if is_drained.is_ok() && logical_len != 0 {
+            if let Some(on_input) = &mut on_input {
+                on_input(logical_len);
+            }
+            if self.no_dup_column_ref_only {
+                for (index, offset) in self.column_offsets.iter().enumerate() {
+                    if let Some(first_projected) = &mut first_projected {
+                        // A moved column may still contain raw datums. Decode
+                        // before notifying the caller when it needs the key
+                        // to have passed evaluation.
+                        if let Err(error) = self.exprs[index].ensure_columns_decoded(
+                            &mut self.context,
+                            child_schema,
+                            &mut src_result.physical_columns,
+                            &logical_rows,
+                        ) {
+                            is_drained = Err(error);
+                            logical_rows.clear();
+                            break;
+                        }
+                        if index == 0 {
+                            first_projected(logical_len);
+                        }
+                    }
+                    // Little trick here, we push a None column to the end of the physical columns,
+                    // and then swap it with the offset column and then remove
+                    // the end column, this is to avoid the overhead of moving all the columns after
+                    // the offset column
+                    src_result
+                        .physical_columns
+                        .push(LazyBatchColumn::from(VectorValue::Int(vec![None].into())));
+                    eval_result.push(src_result.physical_columns.swap_remove(*offset));
+                }
+                if is_drained.is_ok() {
+                    new_extra_common_keys = extra_common_keys;
+                }
+            } else {
+                for expr in &self.exprs {
+                    match expr.eval(
+                        &mut self.context,
+                        child_schema,
+                        &mut src_result.physical_columns,
+                        &logical_rows,
+                        logical_len,
+                    ) {
+                        Err(e) => {
+                            is_drained = is_drained.and(Err(e));
+                            logical_rows.clear();
+                            break;
+                        }
+                        Ok(col) => {
+                            if eval_result.is_empty() {
+                                if let Some(first_projected) = &mut first_projected {
+                                    first_projected(logical_len);
+                                }
+                            }
+                            if col.is_scalar() {
+                                eval_result.push(LazyBatchColumn::from(VectorValue::from_scalar(
+                                    col.scalar_value().unwrap(),
+                                    logical_len,
+                                )));
+                            } else {
+                                eval_result
+                                    .push(LazyBatchColumn::from(col.take_vector_value().unwrap()));
+                            }
+                        }
+                    }
+                }
+
+                if !self.exprs.is_empty() && is_drained.is_ok() {
+                    if let Some(mut keys) = extra_common_keys {
+                        let mut new_keys = Vec::with_capacity(logical_len);
+                        for &idx in logical_rows.iter() {
+                            new_keys.push(mem::take(&mut keys[idx]));
+                        }
+                        new_extra_common_keys = Some(new_keys);
+                    }
+                    logical_rows.clear();
+                    logical_rows.extend(0..logical_len);
+                }
+            }
+        }
+
+        warnings.merge(&mut self.context.warnings);
+        let physical_columns = LazyBatchColumnVec::with_columns_and_extra_common_handle_keys(
+            eval_result,
+            new_extra_common_keys,
+        );
+        BatchExecuteResult {
+            physical_columns,
+            logical_rows,
+            is_drained,
+            warnings,
+        }
     }
 }
 
@@ -169,85 +282,7 @@ impl<Src: BatchExecutor> BatchExecutor for BatchProjectionExecutor<Src> {
 
     #[inline]
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
-        let mut src_result = self.src.next_batch(scan_rows).await;
-        let child_schema = self.src.schema();
-        let mut eval_result = Vec::with_capacity(self.schema().len());
-        let BatchExecuteResult {
-            mut is_drained,
-            mut logical_rows,
-            mut warnings,
-            ..
-        } = src_result;
-        let logical_len = logical_rows.len();
-        let extra_common_keys = src_result.physical_columns.take_extra_common_handle_keys();
-        let mut new_extra_common_keys = None;
-
-        if is_drained.is_ok() && logical_len != 0 {
-            if self.no_dup_column_ref_only {
-                for offset in self.column_offsets.iter() {
-                    // Little trick here, we push a None column to the end of the physical columns,
-                    // and then swap it with the offset column and then remove
-                    // the end column, this is to avoid the overhead of moving all the columns after
-                    // the offset column
-                    src_result
-                        .physical_columns
-                        .push(LazyBatchColumn::from(VectorValue::Int(vec![None].into())));
-                    eval_result.push(src_result.physical_columns.swap_remove(*offset));
-                }
-                new_extra_common_keys = extra_common_keys;
-            } else {
-                for expr in &self.exprs {
-                    match expr.eval(
-                        &mut self.context,
-                        child_schema,
-                        &mut src_result.physical_columns,
-                        &logical_rows,
-                        logical_len,
-                    ) {
-                        Err(e) => {
-                            is_drained = is_drained.and(Err(e));
-                            logical_rows.clear();
-                            break;
-                        }
-                        Ok(col) => {
-                            if col.is_scalar() {
-                                eval_result.push(LazyBatchColumn::from(VectorValue::from_scalar(
-                                    col.scalar_value().unwrap(),
-                                    logical_len,
-                                )));
-                            } else {
-                                eval_result
-                                    .push(LazyBatchColumn::from(col.take_vector_value().unwrap()));
-                            }
-                        }
-                    }
-                }
-
-                if !self.exprs.is_empty() && is_drained.is_ok() {
-                    if let Some(mut keys) = extra_common_keys {
-                        let mut new_keys = Vec::with_capacity(logical_len);
-                        for &idx in logical_rows.iter() {
-                            new_keys.push(mem::take(&mut keys[idx]));
-                        }
-                        new_extra_common_keys = Some(new_keys);
-                    }
-                    logical_rows.clear();
-                    logical_rows.extend(0..logical_len);
-                }
-            }
-        }
-
-        warnings.merge(&mut self.context.warnings);
-        let physical_columns = LazyBatchColumnVec::with_columns_and_extra_common_handle_keys(
-            eval_result,
-            new_extra_common_keys,
-        );
-        BatchExecuteResult {
-            physical_columns,
-            logical_rows,
-            is_drained,
-            warnings,
-        }
+        self.project_batch(scan_rows, None::<fn(usize)>, None::<fn(usize)>).await
     }
 
     #[inline]
