@@ -25,7 +25,7 @@ fn endpoint(
 ) -> Endpoint<RocksEngine> {
     let engine = TestEngineBuilder::new().build().unwrap();
     let cfg = Config {
-        end_point_enable_tiforth_count: enable,
+        end_point_enable_tiforth: enable,
         ..Default::default()
     };
     init_data_with_details(Context::default(), engine, product, data, true, &cfg).1

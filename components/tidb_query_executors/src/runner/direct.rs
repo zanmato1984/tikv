@@ -204,9 +204,7 @@ fn run_with(
     let watch = tiforth.then(|| observe_first_page(&quota));
     let options = if tiforth {
         TiforthOptions {
-            count: Some(quota.clone()),
-            projection: Some(quota.clone()),
-            selection: Some(quota.clone()),
+            quota: Some(quota.clone()),
             ..TiforthOptions::default()
         }
     } else {
@@ -582,13 +580,13 @@ fn chain_without_replacing_stage_claims_nothing() {
     assert!(watch.grants(DATUM_VALUES) > 0);
 }
 
-/// A native Projection (TiForth off for projections) above a TiForth
-/// Selection reads the scan's columns: nothing is claimed.
+/// The single switch enables both nodes. A separate, explicitly constructed
+/// native reader above the Selection must still receive datum columns.
 #[test]
 fn native_reader_keeps_datum_columns() {
     let fields = fields();
     let width = fields.len();
-    let request = dag(
+    let mut request = dag(
         vec![
             scan(&fields),
             selection(vec![call(
@@ -600,7 +598,12 @@ fn native_reader_keeps_datum_columns() {
         ],
         (0..width as u32).collect(),
     );
-    let (native, _) = run(request.clone(), width, false);
+    let (native, direct) = both(request.clone(), width, false);
+    assert!(!native.is_empty());
+    assert!(direct.grants(DIRECT) > 0);
+
+    // Exercise the mixed reader contract without a second routing switch.
+    let mut parent = request.mut_executors().pop().unwrap().take_projection();
     let quota = Arc::new(MemoryQuota::new(usize::MAX / 2));
     let watch = observe_first_page(&quota);
     let (store, range) = storage(&fields);
@@ -617,13 +620,21 @@ fn native_reader_keeps_datum_columns() {
         None,
         Arc::new(QuotaLimiter::default()),
         TiforthOptions {
-            selection: Some(quota.clone()),
-            count: Some(quota.clone()),
+            quota: Some(quota.clone()),
             ..TiforthOptions::default()
         },
     )
     .unwrap();
+    runner.out_most_executor = Box::new(
+        BatchProjectionExecutor::new(
+            runner.config.clone(),
+            runner.out_most_executor,
+            parent.take_exprs().into(),
+        )
+        .unwrap(),
+    );
     let (response, _) = block_on(runner.handle_request()).unwrap();
+    assert!(!response.has_error());
     drop(runner);
     let mut rows = vec![];
     for chunk in response.get_chunks() {
@@ -637,6 +648,8 @@ fn native_reader_keeps_datum_columns() {
     }
     assert_eq!(rows, native);
     assert_eq!(watch.grants(DIRECT), 0);
+    assert!(watch.grants(DATUM_VALUES) > 0);
+    assert_eq!(quota.in_use(), 0);
 }
 
 /// A row v2 integer payload of an invalid width fails the scan with the
@@ -674,7 +687,7 @@ fn invalid_payload_width_fails_as_native() {
     assert_eq!(error(true), native);
 }
 
-/// Runs `request` over `entries` with only a TiForth projection and selection
+/// Runs `request` over `entries` with the TiForth endpoint switch
 /// enabled, giving the result rows or the error message.
 fn outcome(
     request: &DagRequest,
@@ -692,8 +705,7 @@ fn outcome_with(
 ) -> std::result::Result<Vec<Datum>, String> {
     let quota = Arc::new(MemoryQuota::new(usize::MAX / 2));
     let options = TiforthOptions {
-        projection: tiforth.then(|| quota.clone()),
-        selection: tiforth.then(|| quota.clone()),
+        quota: tiforth.then(|| quota.clone()),
         ..TiforthOptions::default()
     };
     let mut range = KeyRange::default();

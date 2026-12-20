@@ -22,21 +22,14 @@ It is a read-heavy hot path and directly impacts query latency.
 - execute in read pool
 - collect stats and emit response
 
-### Experimental grouped COUNT memory
+### TiForth DAG execution
 
-The experimental `server.end-point-enable-tiforth-projection` option enables
-the signed BIGINT column, less-than and Boolean AND bindings in an unpaged
-unary TableScan → Projection DAG. The endpoint supplies its memory quota for
-Arrow buffers. Unsupported complete projections run on the native executor.
-The default is off.
-
-The independent, default-off `server.end-point-enable-tiforth-selection`
-option accepts a unary TableScan → Selection with one bound signed BIGINT
-less-than between columns. The native scan and result encoder retain their
-physical columns. One BP task filters the scan’s logical rows, borrows its
-survivor runs and returns their physical offsets in scan order. Its Arrow
-input and predicate buffers use the same endpoint memory quota. Unsupported
-bindings, composed DAGs and paging use native execution.
+Set `server.end-point-enable-tiforth` when constructing the endpoint.
+The single switch replaces the independent COUNT, Selection and Projection
+settings. It applies to the entire DAG, including nested operators. The
+transitional default is off. The endpoint passes the same memory account
+to each enabled stage. `server.end-point-tiforth-task-count` controls
+parallelism independently. Scans and index lookup remain host operations.
 
 A resolved TiForth projection also checks each final field and physical
 layout against `TIKV_CARRIERS` before opening. A type allowed as an operand
@@ -52,7 +45,7 @@ adapter delivers warnings from a warning-only scan, Selection and Projection
 as batches, with Selection before Projection for each row. Reads with possible
 terminal errors keep their delivery boundary.
 
-With `server.end-point-enable-tiforth-count` (off by default), an unpaged
+With TiForth enabled, an unpaged
 unary DAG consisting of a table scan followed by hash aggregation can run
 `COUNT(k) GROUP BY k` with TiForth. The key must be a non-null signed BIGINT
 column; DISTINCT, other aggregate functions, and intermediate output channels

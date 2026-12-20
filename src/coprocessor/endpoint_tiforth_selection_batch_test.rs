@@ -339,7 +339,7 @@ fn tiforth_selection_batch_semantics_through_endpoint() {
                 let stages = native_selections::observe(dag.get_executors());
                 let endpoint = Endpoint::<RocksEngine>::new(
                     &Config {
-                        end_point_enable_tiforth_selection: enabled,
+                        end_point_enable_tiforth: enabled,
                         end_point_tiforth_task_count: tiforth_test_task_count(),
                         end_point_memory_quota: ReadableSize(64 << 20),
                         ..Config::default()

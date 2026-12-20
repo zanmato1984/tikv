@@ -62,7 +62,7 @@ fn dual_locate_refunds_first_input_when_second_is_denied() {
         let mut runner = case.runner(
             case.dag.clone(),
             TiforthOptions {
-                projection: Some(quota.clone()),
+                quota: Some(quota.clone()),
                 ..TiforthOptions::default()
             },
         );
@@ -158,7 +158,7 @@ fn drain(
 ) -> Value {
     let quota = Arc::new(MemoryQuota::new(if deny { 0 } else { 64 << 20 }));
     let options = TiforthOptions {
-        projection: selected.then(|| quota.clone()),
+        quota: selected.then(|| quota.clone()),
         ..TiforthOptions::default()
     };
     dag.mut_executors()

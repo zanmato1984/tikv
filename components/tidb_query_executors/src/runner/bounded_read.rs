@@ -148,9 +148,7 @@ fn execute(
         .collect();
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
-        count: enabled.then(|| quota.clone()),
-        selection: enabled.then(|| quota.clone()),
-        projection: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone()),
         task_count: crate::runner::harness_task_count(),
     };
     let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(

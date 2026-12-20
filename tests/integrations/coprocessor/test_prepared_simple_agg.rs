@@ -48,7 +48,7 @@ fn endpoint<E: Engine>(store: &Store<E>, enabled: bool) -> Endpoint<E> {
     ));
     Endpoint::new(
         &Config {
-            end_point_enable_tiforth_count: enabled,
+            end_point_enable_tiforth: enabled,
             ..Default::default()
         },
         pool.handle(),

@@ -188,10 +188,8 @@ fn tiforth_decimal_json_through_endpoint() {
     let endpoint = |enabled, quota| {
         Endpoint::<RocksEngine>::new(
             &Config {
-                end_point_enable_tiforth_projection: enabled,
+                end_point_enable_tiforth: enabled,
                 end_point_tiforth_task_count: tiforth_test_task_count(),
-                end_point_enable_tiforth_count: enabled,
-                end_point_enable_tiforth_selection: enabled,
                 end_point_memory_quota: ReadableSize(quota),
                 ..Config::default()
             },
@@ -623,8 +621,7 @@ fn tiforth_working_decimal_between_native_endpoint_projections() {
     let make_endpoint = |enabled| {
         Endpoint::<RocksEngine>::new(
             &Config {
-                end_point_enable_tiforth_projection: enabled,
-                end_point_enable_tiforth_selection: enabled,
+                end_point_enable_tiforth: enabled,
                 end_point_tiforth_task_count: tiforth_test_task_count(),
                 ..Config::default()
             },
@@ -1237,7 +1234,7 @@ fn tiforth_type_representatives_through_endpoint() {
             let stages = native_selections::observe_with_projection(dag.get_executors());
             let endpoint = Endpoint::<RocksEngine>::new(
                 &Config {
-                    end_point_enable_tiforth_projection: enabled,
+                    end_point_enable_tiforth: enabled,
                     end_point_tiforth_task_count: tiforth_test_task_count(),
                     end_point_memory_quota: ReadableSize(64 << 20),
                     ..Config::default()

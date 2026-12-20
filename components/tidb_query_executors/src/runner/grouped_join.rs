@@ -49,12 +49,10 @@ fn rejected_join(case: &Case, request: &DagRequest, enabled: bool) -> Value {
     );
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
-        count: enabled.then(|| quota.clone()),
-        selection: enabled.then(|| quota.clone()),
-        projection: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone()),
         task_count: crate::runner::harness_task_count(),
     };
-    let active = options.count.is_some();
+    let active = options.quota.is_some();
     let root_watch = observe("inner_join");
     let result = try_fixture_runner(
         request.clone(),
@@ -119,12 +117,10 @@ fn clustered_scan(original: &Value, enabled: bool) -> Value {
     range.set_end(table::encode_row_key(table_id, i64::MAX));
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
-        count: enabled.then(|| quota.clone()),
-        selection: enabled.then(|| quota.clone()),
-        projection: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone()),
         task_count: crate::runner::harness_task_count(),
     };
-    let active = options.count.is_some();
+    let active = options.quota.is_some();
     let watch = observe("clustered_scan");
     let encoded = wire(&request);
     let mut runner = fixture_runner(request, (FixtureStorage::from(data), range), options);

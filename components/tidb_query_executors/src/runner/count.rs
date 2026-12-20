@@ -141,7 +141,7 @@ fn stream_groups(case: &Case, enabled: bool) -> Value {
     let (store, range) = fixture_storage(&request, &case.input);
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
-        count: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone()),
         ..TiforthOptions::default()
     };
     let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
@@ -348,7 +348,7 @@ fn deadline_after_first_count_page() {
     control_canary.alloc(607).unwrap();
     let page = observe_first_page(&origin);
     let options = TiforthOptions {
-        count: Some(origin.clone()),
+        quota: Some(origin.clone()),
         ..TiforthOptions::default()
     };
     let mut runner = case.runner(case.dag.clone(), options);
@@ -428,7 +428,7 @@ fn native_grouped_count_preserves_each_equivalent_call_ordinal() {
         let mut runner = case.runner(
             case.dag.clone(),
             TiforthOptions {
-                count: enabled.then(|| quota.clone()),
+                quota: enabled.then(|| quota.clone()),
                 ..TiforthOptions::default()
             },
         );

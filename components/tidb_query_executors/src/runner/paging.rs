@@ -31,10 +31,8 @@ fn build(
         None,
         Arc::new(QuotaLimiter::default()),
         TiforthOptions {
-            selection: quota.clone(),
-            projection: quota,
+            quota,
             task_count: NonZeroUsize::new(4).unwrap(),
-            ..TiforthOptions::default()
         },
     )
     .unwrap()

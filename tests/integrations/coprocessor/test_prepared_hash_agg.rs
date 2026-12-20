@@ -167,7 +167,7 @@ fn count_paging() -> Vec<Value> {
     let id = "prepared_hash_agg_count_paging";
     let endpoints = [false, true].map(|enabled| {
         let config = Config {
-            end_point_enable_tiforth_count: enabled,
+            end_point_enable_tiforth: enabled,
             end_point_tiforth_task_count: task_count(),
             ..Default::default()
         };
@@ -279,7 +279,7 @@ fn prepared_hash_agg_matches_native_endpoint() {
                 let endpoint = endpoint_with_config(
                     &store,
                     Config {
-                        end_point_enable_tiforth_count: enabled,
+                        end_point_enable_tiforth: enabled,
                         end_point_tiforth_task_count: task_count(),
                         ..Default::default()
                     },

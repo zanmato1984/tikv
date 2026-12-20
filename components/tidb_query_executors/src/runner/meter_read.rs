@@ -19,8 +19,7 @@ fn pages(
         .map(|e| observe(e.get_executor_id()))
         .collect();
     let options = TiforthOptions {
-        selection: enabled.then(|| quota.clone()),
-        projection: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone()),
         ..TiforthOptions::default()
     };
     let mut runner = fixture_runner(request.clone(), storage, options);

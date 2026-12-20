@@ -62,12 +62,10 @@ struct IntermediateOutputChannel {
 /// them are polled inline in the request's own future.
 pub const MAX_TIFORTH_TASKS: usize = crate::tiforth_stream::MAX_TASKS;
 
-/// Independent opt-ins. An existing COUNT-only caller can continue to pass
-/// its optional endpoint quota to the DAG constructors.
+/// One endpoint decision for the entire request, including nested operators.
 pub struct TiforthOptions {
-    pub count: Option<Arc<MemoryQuota>>,
-    pub projection: Option<Arc<MemoryQuota>>,
-    pub selection: Option<Arc<MemoryQuota>>,
+    /// The shared endpoint quota when enabled. None selects native execution.
+    pub quota: Option<Arc<MemoryQuota>>,
     /// `server.end-point-tiforth-task-count`. A paged request, an ordered
     /// (stream) aggregation and a program that needs TiForth's ordered lane
     /// use one task.
@@ -93,18 +91,16 @@ pub(crate) fn harness_task_count() -> NonZeroUsize {
 impl Default for TiforthOptions {
     fn default() -> Self {
         Self {
-            count: None,
-            projection: None,
-            selection: None,
+            quota: None,
             task_count: NonZeroUsize::MIN,
         }
     }
 }
 
 impl From<Option<Arc<MemoryQuota>>> for TiforthOptions {
-    fn from(count: Option<Arc<MemoryQuota>>) -> Self {
+    fn from(quota: Option<Arc<MemoryQuota>>) -> Self {
         Self {
-            count,
+            quota,
             ..Self::default()
         }
     }
@@ -396,7 +392,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     allow_warning_batches: bool,
     dag_zone: Option<(&str, i64)>,
 ) -> Result<Box<dyn BatchExecutor<StorageStats = S::Statistics>>> {
-    let mut tiforth = tiforth.into();
+    let tiforth = tiforth.into();
     // Keep the original HashAgg flags. Native no-key/ordered aggregation
     // has its own scan-domain proof, including forward index scans.
     let aggregate_input = executor_descriptors
@@ -441,7 +437,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     // Resolve once before enabling direct decoding. Each stage, including
     // ordered aggregation, must see the same request snapshot.
     let statement =
-        if tiforth.selection.is_some() || tiforth.projection.is_some() || tiforth.count.is_some() {
+        if tiforth.quota.is_some() {
             use crate::tiforth_resolved::{needs_time_zone, request_settings, statement_settings};
             let settings = if executor_descriptors.iter().any(needs_time_zone) {
                 match dag_zone {
@@ -458,7 +454,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
         } else {
             None
         };
-    let aggregate_quota = tiforth.count.clone();
+    let aggregate_quota = tiforth.quota.as_ref();
     let linear_table = executor_descriptors.first().is_some_and(|scan| {
         scan.get_tp() == ExecType::TypeTableScan
             && scan.get_tbl_scan().get_primary_column_ids().is_empty()
@@ -481,8 +477,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             if select.get_tp() == ExecType::TypeSelection
                 && project.get_tp() == ExecType::TypeProjection
                 && rest.iter().all(|exec| exec.get_tp() == ExecType::TypeLimit));
-    tiforth.projection = tiforth.projection.filter(|_| unpaged);
-    tiforth.count = tiforth.count.filter(|_| unpaged);
+    let unpaged_quota = aggregate_quota.filter(|_| unpaged);
     // A completed Selection pull returns physical survivor offsets from the
     // current child batch and delegates take_scanned_range to that child.
     // No operator state from this tree is needed to restart the next page.
@@ -492,9 +487,8 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
         && executor_descriptors[1..]
             .iter()
             .all(|ed| ed.get_tp() == ExecType::TypeSelection);
-    tiforth.selection = tiforth
-        .selection
-        .filter(|_| linear && (!is_scanned_range_aware || paged_selection));
+    let selection_quota =
+        aggregate_quota.filter(|_| linear && (!is_scanned_range_aware || paged_selection));
     // A paged request resumes from the scanned range of the page it returns;
     // it runs every TiForth pipeline on one task.
     let paged = is_scanned_range_aware || config.paging_size.is_some_and(|size| size > 0);
@@ -510,10 +504,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     // The scan decodes the integer columns of an all-TiForth chain straight
     // from the row format (tiforth_direct). Only a TiForth Projection or
     // grouped COUNT ends such a chain.
-    let direct = tiforth
-        .projection
-        .as_ref()
-        .or(tiforth.count.as_ref())
+    let direct = unpaged_quota
         .filter(|_| linear_table && statement.is_some())
         .map(|quota| {
             (
@@ -646,7 +637,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             if summary_slot_index + 1 != executors_len || aggregate_input != Some(ordered) {
                 return None;
             }
-            let quota = aggregate_quota.as_ref()?.clone();
+            let quota = aggregate_quota?.clone();
             let plan = crate::tiforth_count::PreparedSimpleAggPlan::bind(
                 ed.get_aggregation(),
                 executor.schema(),
@@ -682,17 +673,18 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
 
                 // One or two ordered integer comparisons first, then the
                 // general typed predicates through the catalog.
-                let integer = tiforth.selection.as_ref().zip(statement.as_ref()).and_then(
-                    |(quota, statement)| {
-                        crate::tiforth_selection::Plan::bind_request(
-                            ed.get_selection(),
-                            executor.schema(),
-                            quota.clone(),
-                            statement,
-                        )
-                    },
-                );
-                let typed = match (&integer, tiforth.selection.as_ref().zip(statement.as_ref())) {
+                let integer =
+                    selection_quota
+                        .zip(statement.as_ref())
+                        .and_then(|(quota, statement)| {
+                            crate::tiforth_selection::Plan::bind_request(
+                                ed.get_selection(),
+                                executor.schema(),
+                                quota.clone(),
+                                statement,
+                            )
+                        });
+                let typed = match (&integer, selection_quota.zip(statement.as_ref())) {
                     (None, Some((quota, settings)))
                         if !ed.get_selection().has_child()
                             && ed.get_selection().get_rpn_conditions().is_empty()
@@ -740,7 +732,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     Box::new(exec.collect_summary(summary_slot_index))
                 } else {
                     // A supported native Selection owns its fallback binding.
-                    if let (Some(_), Some(statement)) = (&tiforth.selection, &statement) {
+                    if let (Some(_), Some(statement)) = (selection_quota, &statement) {
                         if BatchSelectionExecutor::check_supported(ed.get_selection()).is_err() {
                             for expr in ed.get_selection().get_conditions() {
                                 crate::tiforth_bigint::check_integer_call(
@@ -768,8 +760,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             ExecType::TypeProjection => {
                 EXECUTOR_COUNT_METRICS.batch_projection.inc();
 
-                let plan = if let (Some(quota), Some(statement)) = (&tiforth.projection, &statement)
-                {
+                let plan = if let (Some(quota), Some(statement)) = (unpaged_quota, &statement) {
                     if let Some(locate) = crate::tiforth_projection::BinaryLocate::inspect(
                         ed.get_projection(),
                         executor.schema(),
@@ -802,7 +793,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     .and_then(|stages| stages.get(&summary_slot_index))
                     .map(String::as_str)
                     .unwrap_or(observer_id);
-                let plan = match (plan, tiforth.projection.as_ref().zip(statement.as_ref())) {
+                let plan = match (plan, unpaged_quota.zip(statement.as_ref())) {
                     (None, Some((quota, settings)))
                         if !ed.get_projection().has_child()
                             && ed.get_projection().get_rpn_exprs().is_empty()
@@ -842,7 +833,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     };
                     Box::new(exec.collect_summary(summary_slot_index))
                 } else {
-                    if let (Some(_), Some(statement)) = (&tiforth.projection, &statement) {
+                    if let (Some(_), Some(statement)) = (unpaged_quota, &statement) {
                         for expr in ed.get_projection().get_exprs() {
                             crate::tiforth_bigint::check_integer_call(
                                 expr,
@@ -918,7 +909,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                             _ => false,
                         })
                 };
-                let count = match tiforth.count.as_ref().zip(statement.as_ref()) {
+                let count = match unpaged_quota.zip(statement.as_ref()) {
                     Some((quota, settings)) if count_shape => {
                         crate::tiforth_count::CountPlan::bind_request(
                             aggregation,
@@ -931,7 +922,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     _ => None,
                 };
                 let prepared = if count.is_none() {
-                    tiforth.count.as_ref().and_then(|quota| {
+                    unpaged_quota.and_then(|quota| {
                         crate::tiforth_count::PreparedHashAggPlan::bind(
                             ed.get_aggregation(),
                             executor.schema(),
@@ -1293,11 +1284,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             && flags & !READ_FLAGS == 0
             && !req.has_root_executor()
             && !req.get_is_rpn_expr();
-        // Gate before an unsupported native budget can be discarded.
-        tiforth.count = tiforth.count.filter(|_| unpaged);
-        tiforth.projection = tiforth.projection.filter(|_| unpaged);
-        // The builder checks the full physical tree before admitting row paging.
-        tiforth.selection = tiforth.selection.filter(|_| unary);
+        tiforth.quota = tiforth.quota.filter(|_| unary);
         #[cfg(feature = "testexport")]
         let encoder_observer = req
             .get_executors()

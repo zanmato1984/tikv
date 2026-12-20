@@ -321,12 +321,9 @@
 ## By default, it will be set to 12.5% of the available memory of TiKV.
 # end-point-memory-quota = "0B"
 
-## Use the experimental TiForth executor for supported unary grouped COUNTs.
-# end-point-enable-tiforth-count = false
-# Use the TiForth expression pipe for eligible unary BIGINT projections.
-# end-point-enable-tiforth-projection = false
-# Use the TiForth Selection pipe for eligible unary signed BIGINT comparisons.
-# end-point-enable-tiforth-selection = false
+## One routing switch per endpoint. False selects native execution.
+## The rollout default stays off until grouped aggregation is ready.
+# end-point-enable-tiforth = false
 ## Number of TiForth tasks per coprocessor request (1 to 16). The tasks are
 ## polled inline in the request's own future; a paged request uses one task.
 # end-point-tiforth-task-count = 1

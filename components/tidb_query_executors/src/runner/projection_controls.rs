@@ -68,7 +68,7 @@ fn dense_pages(case: &Case, quota: &Arc<MemoryQuota>, enabled: bool, stop: Dense
     let mut runner = case.runner(
         request,
         TiforthOptions {
-            projection: enabled.then(|| quota.clone()),
+            quota: enabled.then(|| quota.clone()),
             ..TiforthOptions::default()
         },
     );
@@ -231,7 +231,7 @@ fn execute(spec: &Value) -> Value {
             let watch = observe(&id);
             let quota = Arc::new(MemoryQuota::new(64 << 20));
             let mut runner = fixture_runner(request, storage.clone(), TiforthOptions {
-                projection: enabled.then(|| quota.clone()), ..Default::default()
+                quota: enabled.then(|| quota.clone()), ..Default::default()
             });
             let (response, range) = block_on(runner.handle_request()).unwrap();
             assert!(!response.has_error() && range.is_none());

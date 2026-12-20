@@ -90,9 +90,7 @@ pub struct Endpoint<E: Engine> {
     background_limited_semaphore: Option<Arc<Semaphore>>,
     /// The memory quota for coprocessor requests.
     memory_quota: Arc<MemoryQuota>,
-    enable_tiforth_count: bool,
-    enable_tiforth_projection: bool,
-    enable_tiforth_selection: bool,
+    enable_tiforth: bool,
     tiforth_task_count: std::num::NonZeroUsize,
 
     concurrency_manager: ConcurrencyManager,
@@ -226,9 +224,7 @@ impl<E: Engine> Endpoint<E> {
             shared_semaphore,
             background_limited_semaphore,
             memory_quota,
-            enable_tiforth_count: cfg.end_point_enable_tiforth_count,
-            enable_tiforth_projection: cfg.end_point_enable_tiforth_projection,
-            enable_tiforth_selection: cfg.end_point_enable_tiforth_selection,
+            enable_tiforth: cfg.end_point_enable_tiforth,
             // Config validation keeps the count within 1..=MAX_TIFORTH_TASKS.
             tiforth_task_count: std::num::NonZeroUsize::new(cfg.end_point_tiforth_task_count)
                 .unwrap_or(std::num::NonZeroUsize::MIN),
@@ -351,13 +347,7 @@ impl<E: Engine> Endpoint<E> {
 
                 let batch_row_limit = self.get_batch_row_limit(is_streaming);
                 let tiforth = tidb_query_executors::runner::TiforthOptions {
-                    count: self.enable_tiforth_count.then(|| self.memory_quota.clone()),
-                    selection: self
-                        .enable_tiforth_selection
-                        .then(|| self.memory_quota.clone()),
-                    projection: self
-                        .enable_tiforth_projection
-                        .then(|| self.memory_quota.clone()),
+                    quota: self.enable_tiforth.then(|| self.memory_quota.clone()),
                     task_count: self.tiforth_task_count,
                 };
                 let quota_limiter = self.quota_limiter.clone();

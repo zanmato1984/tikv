@@ -372,7 +372,7 @@ fn concurrent_locate_requests_keep_their_literals() {
                 .iter()
                 .map(|(dag, expected)| {
                     let options = TiforthOptions {
-                        projection: enabled.then(|| quota.clone()),
+                        quota: enabled.then(|| quota.clone()),
                         ..Default::default()
                     };
                     (
