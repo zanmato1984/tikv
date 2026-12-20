@@ -247,7 +247,13 @@ fn declared_sums(packet: &kvproto::coprocessor::Request) -> Vec<u8> {
     copy.write_to_bytes().unwrap()
 }
 
-fn replay_pair(store: &Store<RocksEngine>, id: &str, wire: &[u8], case: Case) -> Vec<Value> {
+fn replay_pair(
+    store: &Store<RocksEngine>,
+    id: &str,
+    wire: &[u8],
+    case: Case,
+    constant: bool,
+) -> Vec<Value> {
     let mut arms = Vec::new();
     for enabled in [false, true] {
         let endpoint = endpoint_with_config(
@@ -316,12 +322,29 @@ fn replay_pair(store: &Store<RocksEngine>, id: &str, wire: &[u8], case: Case) ->
             usize::from(!enabled),
             "{id} enabled={enabled} error={error:?}"
         );
-        if enabled && error.is_none() {
-            assert_eq!(logged.finishes, 1);
+        // Counting the HashAgg open alone cannot distinguish a native
+        // RPN projection from actual TiForth execution of the two sums.
+        if enabled {
+            let calls = usize::from(!constant) + usize::from(!matches!(case, Case::AvgOnly));
+            assert_eq!(logged.bind_attempts, calls, "{id}");
+            if error.is_none() {
+                assert_eq!(logged.finishes, 1);
+            }
+            let expected = match case {
+                Case::EmptySelection => vec![],
+                Case::FirstError if !constant => vec![("keys", 6)],
+                Case::FirstError => vec![("keys", 6), ("arguments", 6)],
+                _ => vec![("keys", work as usize), ("arguments", work as usize)],
+            };
+            assert_eq!(logged.grouped_inputs, expected, "{id}");
+        } else {
+            assert_eq!(logged.bind_attempts, 0);
+            assert!(logged.grouped_inputs.is_empty());
         }
         arms.push(
             json!({"enabled": enabled, "rows": rows, "fields": fields, "warnings": warnings,
                          "error": error, "opens": logged.opens, "pages": logged.pages, "grouped_work": work,
+                         "bind_attempts": logged.bind_attempts, "input_projections": logged.grouped_inputs,
                          "scan_work": scan, "selection_work": selection,
                          "iterations": ru.get_coprocessor_executor_iterations(),
                          "response_bytes": ru.get_coprocessor_response_bytes(),
@@ -375,7 +398,7 @@ fn check_working_sums() {
     ];
     expected.sort_by_cached_key(Value::to_string);
     for wire in [packet.write_to_bytes().unwrap(), declared_sums(&packet)] {
-        let arms = replay_pair(&store, &id, &wire, Case::Original);
+        let arms = replay_pair(&store, &id, &wire, Case::Original, false);
         assert!(arms[1]["error"].is_null());
         assert_eq!(arms[1]["warnings"], json!([]));
         assert_eq!(arms[1]["rows"], json!(expected));
@@ -396,8 +419,8 @@ fn prepared_hash_agg_matches_native_endpoint() {
     let mut receipts = Vec::new();
     for constant in [false, true] {
         // A coprocessor returns the AVG count and subtotal for every raw
-        // input mode, including an omitted mode. Exercise both the prepared
-        // path and the blocking path, which also serves paged requests.
+        // input mode, including an omitted mode. All three modes use the
+        // same TiForth projections with and without paging.
         let raw = [Case::Original, Case::Complete, Case::Implicit];
         let controls = [
             Case::SwappedCounts,
@@ -455,14 +478,14 @@ fn prepared_hash_agg_matches_native_endpoint() {
                 packet.set_paging_size(page);
             }
             let wire = packet.write_to_bytes().unwrap();
-            let arms = replay_pair(&store, &id, &wire, case);
+            let arms = replay_pair(&store, &id, &wire, case, constant);
             if !constant
                 && page != 0
                 && matches!(case, Case::Original | Case::Complete | Case::Implicit)
             {
                 // Replay the same page, including its snapshot and key range.
                 let explicit = declared_sums(&packet);
-                let declared = replay_pair(&store, &id, &explicit, case);
+                let declared = replay_pair(&store, &id, &explicit, case, constant);
                 for (old, new) in arms.iter().zip(&declared) {
                     for name in [
                         "rows",
@@ -499,10 +522,8 @@ fn prepared_hash_agg_matches_native_endpoint() {
                         (1.4e308, 1.6e308)
                     };
                     let operands = format!("({lhs} + {rhs})");
-                    assert!(
-                        result["error"].to_string().contains(&operands),
-                        "{result:?}"
-                    );
+                    let expected = format!("DOUBLE value is out of range in '{operands}'");
+                    assert_eq!(result["error"], json!([1690, expected]), "{result:?}");
                 }
                 Case::EmptySelection => {
                     assert!(result["error"].is_null());

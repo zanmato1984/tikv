@@ -104,27 +104,18 @@ impl<Src: BatchExecutor> BatchProjectionExecutor<Src> {
     }
 
     #[inline]
-    pub(crate) async fn next_batch_with_first_projected_column(
-        &mut self,
-        scan_rows: usize,
-        first_projected: impl FnMut(usize) + Send,
-    ) -> BatchExecuteResult {
-        self.project_batch(scan_rows, None::<fn(usize)>, Some(first_projected)).await
-    }
-
     pub(crate) async fn next_batch_with_input_rows(
         &mut self,
         scan_rows: usize,
         on_input: impl FnMut(usize) + Send,
     ) -> BatchExecuteResult {
-        self.project_batch(scan_rows, Some(on_input), None::<fn(usize)>).await
+        self.project_batch(scan_rows, Some(on_input)).await
     }
 
     async fn project_batch(
         &mut self,
         scan_rows: usize,
         mut on_input: Option<impl FnMut(usize) + Send>,
-        mut first_projected: Option<impl FnMut(usize) + Send>,
     ) -> BatchExecuteResult {
         let mut src_result = self.src.next_batch(scan_rows).await;
         let child_schema = self.src.schema();
@@ -144,25 +135,7 @@ impl<Src: BatchExecutor> BatchProjectionExecutor<Src> {
                 on_input(logical_len);
             }
             if self.no_dup_column_ref_only {
-                for (index, offset) in self.column_offsets.iter().enumerate() {
-                    if let Some(first_projected) = &mut first_projected {
-                        // A moved column may still contain raw datums. Decode
-                        // before notifying the caller when it needs the key
-                        // to have passed evaluation.
-                        if let Err(error) = self.exprs[index].ensure_columns_decoded(
-                            &mut self.context,
-                            child_schema,
-                            &mut src_result.physical_columns,
-                            &logical_rows,
-                        ) {
-                            is_drained = Err(error);
-                            logical_rows.clear();
-                            break;
-                        }
-                        if index == 0 {
-                            first_projected(logical_len);
-                        }
-                    }
+                for offset in &self.column_offsets {
                     // Little trick here, we push a None column to the end of the physical columns,
                     // and then swap it with the offset column and then remove
                     // the end column, this is to avoid the overhead of moving all the columns after
@@ -172,9 +145,7 @@ impl<Src: BatchExecutor> BatchProjectionExecutor<Src> {
                         .push(LazyBatchColumn::from(VectorValue::Int(vec![None].into())));
                     eval_result.push(src_result.physical_columns.swap_remove(*offset));
                 }
-                if is_drained.is_ok() {
-                    new_extra_common_keys = extra_common_keys;
-                }
+                new_extra_common_keys = extra_common_keys;
             } else {
                 for expr in &self.exprs {
                     match expr.eval(
@@ -190,11 +161,6 @@ impl<Src: BatchExecutor> BatchProjectionExecutor<Src> {
                             break;
                         }
                         Ok(col) => {
-                            if eval_result.is_empty() {
-                                if let Some(first_projected) = &mut first_projected {
-                                    first_projected(logical_len);
-                                }
-                            }
                             if col.is_scalar() {
                                 eval_result.push(LazyBatchColumn::from(VectorValue::from_scalar(
                                     col.scalar_value().unwrap(),
@@ -282,7 +248,7 @@ impl<Src: BatchExecutor> BatchExecutor for BatchProjectionExecutor<Src> {
 
     #[inline]
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
-        self.project_batch(scan_rows, None::<fn(usize)>, None::<fn(usize)>).await
+        self.project_batch(scan_rows, None::<fn(usize)>).await
     }
 
     #[inline]

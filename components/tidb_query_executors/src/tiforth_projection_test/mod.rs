@@ -16,6 +16,8 @@ use tipb::FieldType;
 pub struct Trace {
     pub native: usize,
     pub bind_attempts: usize,
+    /// Calls to TiForth Projection inside a HashAgg, before evaluation.
+    pub grouped_inputs: Vec<(&'static str, usize)>,
     pub count_bind_attempts: usize,
     pub count_native: usize,
     pub count_key_rows: Vec<Vec<[Option<i64>; 2]>>,

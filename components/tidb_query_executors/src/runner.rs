@@ -944,20 +944,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     }
                     _ => None,
                 };
-                let prepared = if count.is_none() {
-                    unpaged_quota.and_then(|quota| {
-                        crate::tiforth_count::PreparedHashAggPlan::bind(
-                            ed.get_aggregation(),
-                            executor.schema(),
-                            config.clone(),
-                            statement.as_ref()?,
-                            tasks,
-                        )
-                        .map(|plan| (quota, plan))
-                    })
-                } else {
-                    None
-                };
                 if let Some((quota, plan)) = count {
                     engine = Engine::Tiforth;
                     EXECUTOR_COUNT_METRICS.batch_tiforth_count.inc();
@@ -977,24 +963,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                         None => exec,
                     };
                     Box::new(exec.collect_summary(summary_slot_index))
-                } else if let Some((quota, plan)) = prepared {
-                    engine = Engine::Tiforth;
-                    EXECUTOR_COUNT_METRICS.batch_tiforth_hash_agg.inc();
-                    #[cfg(feature = "testexport")]
-                    if let Some(watch) =
-                        crate::tiforth_projection_test::lookup(ed.get_executor_id())
-                    {
-                        watch.lock().unwrap().opens.push("hash_agg".into());
-                    }
-                    Box::new(
-                        plan.build(
-                            config.clone(),
-                            executor,
-                            quota.clone(),
-                            ed.get_executor_id(),
-                        )
-                        .collect_summary(summary_slot_index),
-                    )
                 } else {
                     let grouped = match aggregate_quota.zip(statement.as_ref()) {
                         Some((quota, settings)) => {

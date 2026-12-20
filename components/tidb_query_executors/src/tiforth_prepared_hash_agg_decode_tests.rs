@@ -2,7 +2,6 @@
 
 use futures::executor::block_on;
 use tidb_query_datatype::codec::datum::NIL_FLAG;
-use tipb::Expr;
 use tipb_helper::ExprDefBuilder;
 use tracker::{
     GLOBAL_TRACKERS, RequestInfo, RequestType, Tracker, clear_tls_tracker_token,
@@ -92,22 +91,21 @@ fn direct_group_key_and_avg_decode_preserve_native_work_order() {
         let input = source(key_error, argument_error);
         let quota = Arc::new(MemoryQuota::new(128 * 1024));
         let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
-        let mut prepared = PreparedHashAggPlan::bind(
+        let mut grouped = BlockingPlan::bind_aggregate(
             &request,
             input.schema(),
             config.clone(),
             &settings,
-            std::num::NonZeroUsize::MIN,
+            quota.clone().into(),
+            NonZeroUsize::MIN,
+            "direct_hash_agg_decode",
         )
         .unwrap()
-        .build(
-            config.clone(),
-            input,
-            quota.clone(),
-            "direct_hash_agg_decode",
-        );
+        .into_option()
+        .expect("grouped aggregation must bind")
+        .build(input, "direct_hash_agg_decode");
         let off = read_error_and_work(&mut native);
-        let on = read_error_and_work(&mut prepared);
+        let on = read_error_and_work(&mut grouped);
         assert!(
             off.0.contains(&format!("datum flag {invalid_flag}")),
             "{off:?}"

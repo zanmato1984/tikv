@@ -61,10 +61,7 @@ mod prepared;
 mod product;
 #[path = "tiforth_resolved_count.rs"]
 mod resolved;
-pub(crate) use prepared::{
-    PreparedHashAggPlan,
-    simple::{PreparedSimpleAggPlan, ordered_index_prefix},
-};
+pub(crate) use prepared::simple::{PreparedSimpleAggPlan, ordered_index_prefix};
 
 pub(crate) struct CountPlan {
     time_zone: tiforth_functions::cast::CivilTimeZone,

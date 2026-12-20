@@ -89,17 +89,25 @@ fn working_real_addition(expr: &mut Expr) {
     }
 }
 
+struct GroupedInputs {
+    keys: Vec<Expr>,
+    arguments: Vec<Expr>,
+}
+
 fn descriptor(
     request: &Aggregation,
     native: &[FieldType],
     settings: &StatementSettings,
-) -> Result<(Vec<Expr>, HashAggPlan, Vec<FieldType>)> {
+) -> Result<(GroupedInputs, HashAggPlan, Vec<FieldType>)> {
     let mut inputs = Arguments::default();
     let groups = request
         .get_group_by()
         .iter()
         .map(|expr| inputs.add(expr))
         .collect::<Result<Vec<_>>>()?;
+    // Use the number of slots, not the number of keys. Repeated columns
+    // and arguments that refer to a key reuse the original slot.
+    let key_slots = inputs.exprs.len();
     let mut calls = Vec::new();
     let mut outputs = Vec::new();
     let mut fields = Vec::new();
@@ -207,8 +215,12 @@ fn descriptor(
     for expr in &mut inputs.exprs {
         working_real_addition(expr);
     }
+    let arguments = inputs.exprs.split_off(key_slots);
     Ok((
-        inputs.exprs,
+        GroupedInputs {
+            keys: inputs.exprs,
+            arguments,
+        },
         HashAggPlan {
             groups,
             calls,
@@ -229,26 +241,79 @@ enum Output {
     },
 }
 
-pub(crate) struct BlockingPlan {
-    output: Vec<FieldType>,
+struct InputProjection {
     projection: Projection,
     typed: TypedInputs,
     raw: Arc<Schema>,
+    #[cfg(feature = "testexport")]
+    trace: Option<(crate::tiforth_projection_test::Observer, &'static str)>,
+}
+
+impl InputProjection {
+    fn new(inputs: BoundInputs, projection: Projection) -> Self {
+        Self {
+            projection,
+            typed: inputs.typed,
+            raw: inputs.arrow,
+            #[cfg(feature = "testexport")]
+            trace: None,
+        }
+    }
+
+    fn project(
+        &mut self,
+        columns: &mut LazyBatchColumnVec,
+        rows: &[usize],
+        memory: &HostMemory,
+        warnings: &mut EvalWarnings,
+    ) -> Result<RecordBatch> {
+        let result = (|| {
+            let arrays = self.typed.arrays(columns, rows, &self.raw, memory, None)?;
+            let schema = crate::tiforth_bigint::observed_schema(&self.raw, &arrays);
+            let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(rows.len()));
+            let raw =
+                RecordBatch::try_new_with_options(schema, arrays, &options).map_err(diagnostic)?;
+            #[cfg(feature = "testexport")]
+            if let Some((trace, stage)) = &self.trace {
+                trace
+                    .lock()
+                    .unwrap()
+                    .grouped_inputs
+                    .push((*stage, raw.num_rows()));
+            }
+            self.projection.project(&raw).map_err(diagnostic)
+        })();
+        self.typed.take_warnings(warnings);
+        if let Some(err) = self.typed.take_error() {
+            return Err(err);
+        }
+        result
+    }
+}
+
+pub(crate) struct BlockingPlan {
+    output: Vec<FieldType>,
+    first: InputProjection,
+    arguments: Option<Box<InputProjection>>,
     input: Arc<Input>,
     result: Output,
-    pull: tiforth_pipeline::pull::BatchPull<HashAggError>,
+    pull: Option<tiforth_pipeline::pull::BatchPull<HashAggError>>,
     config: Arc<EvalConfig>,
     quota: crate::tiforth_memory::OperatorMemory,
 }
 
 impl BlockingPlan {
-    fn projection(inputs: &BoundInputs, memory: &HostMemory) -> Result<(Projection, Arc<Schema>)> {
+    fn projection(
+        inputs: &BoundInputs,
+        memory: &HostMemory,
+        offset: usize,
+    ) -> Result<(Projection, Arc<Schema>)> {
         let fields = BoundInputs::fields(&inputs.logical);
         let outputs = inputs
             .bound
             .iter()
             .enumerate()
-            .map(|(i, b)| (format!("input_{i}"), b.clone()))
+            .map(|(i, b)| (format!("input_{}", offset + i), b.clone()))
             .collect::<Vec<_>>();
         let projection: Projection =
             Projection::build_bound(&outputs, inputs.logical_schema(&fields)?, memory.clone(), 0)
@@ -314,7 +379,7 @@ impl BlockingPlan {
             Binding::Native(code) => return Ok(Binding::Native(code)),
         };
         let memory = quota.host();
-        let (projection, schema) = Self::projection(&inputs, &memory)?;
+        let (projection, schema) = Self::projection(&inputs, &memory, 0)?;
         // Same RU estimate as BatchTopNExecutor::process_batch_input.
         let work_per_row = (keys.len() as u64).saturating_mul(u64::from(limit.max(2).ilog2()));
         let order = keys
@@ -359,16 +424,15 @@ impl BlockingPlan {
         });
         Ok(Binding::Bound(Self {
             output: native.to_vec(),
-            projection,
-            typed: inputs.typed,
-            raw: inputs.arrow,
+            first: InputProjection::new(inputs, projection),
+            arguments: None,
             input,
             result: Output::TopN {
                 limit,
                 rows: 0,
                 work_per_row,
             },
-            pull,
+            pull: Some(pull),
             config,
             quota,
         }))
@@ -408,15 +472,40 @@ impl BlockingPlan {
             return Ok(Binding::Native("K22".into()));
         }
         let (exprs, plan, output) = descriptor(request, native, settings)?;
-        let inputs = match BoundInputs::bind(&exprs, native, config.clone(), settings, id, false)? {
+        let bind =
+            |part: &[Expr]| BoundInputs::bind(part, native, config.clone(), settings, id, false);
+        let keys = match bind(&exprs.keys)? {
             Binding::Bound(inputs) => inputs,
             Binding::Native(reason) => return Ok(Binding::Native(reason)),
         };
+        let arguments = if exprs.arguments.is_empty() {
+            None
+        } else {
+            match bind(&exprs.arguments)? {
+                Binding::Bound(inputs) => Some(inputs),
+                Binding::Native(reason) => return Ok(Binding::Native(reason)),
+            }
+        };
         let memory = quota.host();
-        let (projection, schema) = Self::projection(&inputs, &memory)?;
-        let logical = inputs
+        let (key_projection, key_schema) = Self::projection(&keys, &memory, 0)?;
+        let (arg_projection, schema) = if let Some(args) = &arguments {
+            let (projection, arg_schema) = Self::projection(args, &memory, keys.bound.len())?;
+            let fields = key_schema
+                .fields()
+                .iter()
+                .chain(arg_schema.fields().iter())
+                .cloned()
+                .collect::<Vec<_>>();
+            (Some(projection), Arc::new(Schema::new(fields)))
+        } else {
+            (None, key_schema)
+        };
+        let expressions = keys
             .bound
             .iter()
+            .chain(arguments.iter().flat_map(|args| args.bound.iter()));
+        let logical = expressions
+            .clone()
             .enumerate()
             .map(|(i, b)| LogicalField {
                 id: i as u64,
@@ -425,11 +514,7 @@ impl BlockingPlan {
                 nullable: b.result_type().nullable,
             })
             .collect::<Vec<_>>();
-        let layouts = inputs
-            .bound
-            .iter()
-            .map(|b| b.physical_layout())
-            .collect::<Vec<_>>();
+        let layouts = expressions.map(|b| b.physical_layout()).collect::<Vec<_>>();
         let logical = LogicalSchema::new(&logical)
             .and_then(|s| s.with_layouts(&layouts))
             .map_err(diagnostic)?;
@@ -460,26 +545,43 @@ impl BlockingPlan {
         });
         Ok(Binding::Bound(Self {
             output,
-            projection,
-            typed: inputs.typed,
-            raw: inputs.arrow,
+            first: InputProjection::new(keys, key_projection),
+            arguments: arguments
+                .zip(arg_projection)
+                .map(|(args, projection)| Box::new(InputProjection::new(args, projection))),
             input,
             result: Output::Groups(progress),
-            pull,
+            pull: Some(pull),
             config,
             quota,
         }))
     }
 
     pub(crate) fn build<Src: BatchExecutor>(self, src: Src, _id: &str) -> BlockingExec<Src> {
+        #[cfg(feature = "testexport")]
+        let observer = crate::tiforth_projection_test::lookup(_id);
+        #[cfg(feature = "testexport")]
+        let plan = {
+            let mut plan = self;
+            if let (Output::Groups(_), Some(trace)) = (&plan.result, &observer) {
+                plan.first.trace = Some((trace.clone(), "keys"));
+                if let Some(args) = &mut plan.arguments {
+                    args.trace = Some((trace.clone(), "arguments"));
+                }
+            }
+            plan
+        };
+        #[cfg(not(feature = "testexport"))]
+        let plan = self;
         BlockingExec {
             src,
-            plan: self,
+            plan,
             waiter: None,
             #[cfg(feature = "testexport")]
-            observer: crate::tiforth_projection_test::lookup(_id),
+            observer,
         }
     }
+
     fn project(
         &mut self,
         columns: &mut LazyBatchColumnVec,
@@ -489,38 +591,40 @@ impl BlockingPlan {
         if rows.is_empty() {
             return Ok(None);
         }
-        let result = (|| {
-            let arrays = self
-                .typed
-                .arrays(columns, rows, &self.raw, &self.input.memory, None)?;
-            let schema = crate::tiforth_bigint::observed_schema(&self.raw, &arrays);
-            let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(rows.len()));
-            let raw =
-                RecordBatch::try_new_with_options(schema, arrays, &options).map_err(diagnostic)?;
-            let projected = self.projection.project(&raw).map_err(diagnostic)?;
-            match &mut self.result {
-                Output::Groups(_) => {
-                    record_executor_work(ExecutorName::batch_fast_hash_aggr, rows.len() as u64)
-                }
-                Output::TopN {
-                    limit,
-                    rows: seen,
-                    work_per_row,
-                } => {
-                    *seen = seen.saturating_add(rows.len()).min(*limit);
-                    record_executor_work(
-                        ExecutorName::batch_top_n,
-                        (rows.len() as u64).saturating_mul(*work_per_row),
-                    );
+        let first = self
+            .first
+            .project(columns, rows, &self.input.memory, warnings)?;
+        match &mut self.result {
+            Output::Groups(_) => {
+                // As in FastHashAgg, a key error incurs no grouped work.
+                // Charge before even decoding a separate argument column.
+                record_executor_work(ExecutorName::batch_fast_hash_aggr, rows.len() as u64);
+                if let Some(args) = &mut self.arguments {
+                    let rest = args.project(columns, rows, &self.input.memory, warnings)?;
+                    let arrays = first
+                        .columns()
+                        .iter()
+                        .chain(rest.columns())
+                        .cloned()
+                        .collect();
+                    let page = RecordBatch::try_new(self.input.schema.clone(), arrays)
+                        .map_err(diagnostic)?;
+                    return Ok(Some(Arc::new(page)));
                 }
             }
-            Ok(Some(Arc::new(projected)))
-        })();
-        self.typed.take_warnings(warnings);
-        if let Some(err) = self.typed.take_error() {
-            return Err(err);
+            Output::TopN {
+                limit,
+                rows: seen,
+                work_per_row,
+            } => {
+                *seen = seen.saturating_add(rows.len()).min(*limit);
+                record_executor_work(
+                    ExecutorName::batch_top_n,
+                    (rows.len() as u64).saturating_mul(*work_per_row),
+                );
+            }
         }
-        result
+        Ok(Some(Arc::new(first)))
     }
 }
 
@@ -534,7 +638,12 @@ pub(crate) struct BlockingExec<Src: BatchExecutor> {
 
 impl<Src: BatchExecutor> BlockingExec<Src> {
     async fn next(&mut self) -> Result<Step> {
-        poll_next(&mut self.plan.pull, &self.plan.input, BATCH_MAX_SIZE).await
+        let pull = self
+            .plan
+            .pull
+            .as_mut()
+            .ok_or_else(|| diagnostic("operator already stopped"))?;
+        poll_next(pull, &self.plan.input, BATCH_MAX_SIZE).await
     }
 
     // The runner stops on its own key/row budget even on Remain. Once
@@ -714,7 +823,10 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
             Err(error) => (LazyBatchColumnVec::empty(), Err(error)),
         };
         if !matches!(status, Ok(BatchExecIsDrain::Remain)) {
+            // A failed input projection can leave a populated sink parked.
+            // Refund it now, even if the runner retains the executor.
             self.waiter = None;
+            self.plan.pull = None;
             self.plan.input.place(None, true);
         }
         #[cfg(feature = "testexport")]
