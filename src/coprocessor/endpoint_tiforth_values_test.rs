@@ -207,6 +207,7 @@ fn tiforth_decimal_json_through_endpoint() {
         let inner: SelectResponse = protobuf::parse_from_bytes(outer.get_data()).unwrap();
         assert!(!inner.has_error(), "{inner:?}");
         assert_eq!(inner.get_warning_count(), 0);
+        assert!(inner.get_warnings().is_empty());
         inner
     };
     let row_bytes = |res: &SelectResponse| {
@@ -319,6 +320,7 @@ fn tiforth_decimal_json_through_endpoint() {
                 .collect();
             expected_wire.extend(encode_key(&mut EvalContext::default(), &encoded).unwrap());
         }
+        let mut native_counts = None;
         for enabled in [false, true] {
             let stages = native_selections::observe_with_projection(dag.get_executors());
             let encoder = observe(dag.get_executors().last().unwrap().get_executor_id());
@@ -359,9 +361,36 @@ fn tiforth_decimal_json_through_endpoint() {
                         "Binary"
                     ]
                 );
-                if has_predicate {
-                    assert!(projection_trace.child_demands.iter().all(|&d| d <= 2));
-                    assert!(res.get_execution_summaries()[0].get_num_produced_rows() < 6);
+            }
+            if has_predicate {
+                // Only a LIMIT directly above a scan reduces the child batch.
+                // Here each parent reads the previous stage's output.
+                let counts = res
+                    .get_execution_summaries()
+                    .iter()
+                    .map(|s| s.get_num_produced_rows())
+                    .collect::<Vec<_>>();
+                let kept = if label == "decimal_where" { 3 } else { 2 };
+                let limit_trace = encoder.trace.lock().unwrap();
+                println!(
+                    "{label}/{enabled} outputs={counts:?} scanned={:?} demands={:?} limit={:?} native={} warnings=0 errors=0",
+                    res.get_output_counts(),
+                    projection_trace.child_demands,
+                    limit_trace.opens,
+                    limit_trace.native
+                );
+                assert_eq!(res.get_output_counts(), &[6]);
+                assert_eq!(counts, [6, kept, kept, 2], "{label}/{enabled}");
+                if enabled {
+                    assert_eq!(Some(&counts), native_counts.as_ref());
+                    assert_eq!(projection_trace.child_demands, [32]);
+                    assert_eq!(limit_trace.native, 0);
+                    assert_eq!(limit_trace.opens, ["limit"]);
+                    assert_eq!(limit_trace.source_pages, [(kept as usize, true, vec![2])]);
+                } else {
+                    assert_eq!(limit_trace.native, 1);
+                    assert!(limit_trace.opens.is_empty());
+                    native_counts = Some(counts);
                 }
             }
             drop(projection_trace);
