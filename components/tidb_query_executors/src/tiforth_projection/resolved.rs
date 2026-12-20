@@ -356,18 +356,20 @@ mod tests {
     }
 }
 
-fn civil_time(
-    mut time: Time,
-    field: &FieldType,
-    context: &mut EvalContext,
-) -> Result<DateTimeValue> {
-    // The native decoder has already converted a TIMESTAMP from storage
-    // UTC to session time. Retag the copy to retain it when packing.
-    if time.get_time_type() == TimeType::Timestamp {
-        time.set_time_type(TimeType::DateTime)?;
-    }
-    let packed = time.to_packed_u64(context)?;
-    DateTimeValue::from_packed(packed, field.get_decimal().max(0) as u8).map_err(diagnostic)
+fn civil_time(mut time: Time, context: &mut EvalContext) -> Result<DateTimeValue> {
+    // A native IF may return a DATETIME(0) value under a DATETIME(6)
+    // declaration. Keep the original cell tag before packing session time:
+    // the native decoder has already converted TIMESTAMP from UTC.
+    let fsp = time.fsp();
+    let kind = match time.get_time_type() {
+        TimeType::Date => SqlKind::Date,
+        TimeType::DateTime => SqlKind::DateTime { fsp },
+        TimeType::Timestamp => {
+            time.set_time_type(TimeType::DateTime)?;
+            SqlKind::Timestamp { fsp }
+        }
+    };
+    DateTimeValue::from_cell(time.to_packed_u64(context)?, kind).map_err(diagnostic)
 }
 
 fn typed_literal(expr: &Expr, context: &mut EvalContext) -> Result<BoundExpression> {
@@ -395,7 +397,7 @@ fn typed_literal(expr: &Expr, context: &mut EvalContext) -> Result<BoundExpressi
                 field.as_accessor().tp().try_into()?,
                 field.get_decimal() as i8,
             )?;
-            let time = civil_time(time, field, context)?;
+            let time = civil_time(time, context)?;
             match ty.kind {
                 SqlKind::Date => Scalar::Date(time),
                 SqlKind::DateTime { .. } => Scalar::DateTime(Some(time)),
@@ -1033,8 +1035,8 @@ impl TypedInputs {
                     VectorValue::Duration(v) => v.get_option_ref(row).map(|v| v.to_nanos() as u64),
                     VectorValue::DateTime(v) => {
                         if let Some(time) = v.get_option_ref(row) {
-                            let dt = civil_time(*time, field, &mut self.context)?;
-                            status.as_mut().unwrap().as_mut_bytes()[index] = dt.status_code();
+                            let dt = civil_time(*time, &mut self.context)?;
+                            status.as_mut().unwrap().as_mut_bytes()[index] = dt.arrow_status();
                             Some(dt.packed())
                         } else {
                             None

@@ -12,6 +12,8 @@ use integer_fixture::*;
 use super::*;
 use crate::tiforth_projection_test::Trace;
 
+#[path = "civil.rs"]
+mod civil;
 #[path = "count.rs"]
 mod count;
 #[path = "paging.rs"]
