@@ -67,7 +67,8 @@ enum Case {
     AvgOnly,
     FirstError,
     EmptySelection,
-    NativePhase,
+    Complete,
+    Implicit,
 }
 
 fn request(table: &Table, id: &str, constant: bool, case: Case) -> kvproto::coprocessor::Request {
@@ -112,14 +113,18 @@ fn request(table: &Table, id: &str, constant: bool, case: Case) -> kvproto::copr
         5.0
     };
     let count_arg = real_add(col(b, Double), ExprDefBuilder::constant_real(count_addend));
-    let phase = if matches!(case, Case::NativePhase) {
+    let phase = if matches!(case, Case::Complete) {
         AggFunctionMode::CompleteMode
     } else {
         AggFunctionMode::Partial1Mode
     };
     let call = |fun, ty, arg| {
         let mut expr = ExprDefBuilder::aggr_func(fun, ty).push_child(arg).build();
-        expr.set_agg_func_mode(phase);
+        if matches!(case, Case::Implicit) {
+            expr.clear_agg_func_mode();
+        } else {
+            expr.set_agg_func_mode(phase);
+        }
         expr
     };
     let mut aggregate = Executor::default();
@@ -210,8 +215,12 @@ fn count_paging() -> Vec<Value> {
         assert_eq!(rows, [(7, 2)]);
         assert_refunded(endpoint.memory_quota_for_test());
         let logged = trace.trace.lock().unwrap();
-        assert!(logged.opens.is_empty());
-        assert_eq!(logged.count_native, 1);
+        if enabled {
+            assert_eq!(logged.opens, ["hash_agg"]);
+        } else {
+            assert!(logged.opens.is_empty());
+        }
+        assert_eq!(logged.count_native, usize::from(!enabled));
         arms.push(json!({"enabled": enabled, "rows": rows, "native": logged.count_native,
                          "opens": logged.opens, "remaining_quota": endpoint.memory_quota_for_test().in_use()}));
     }
@@ -224,14 +233,21 @@ fn prepared_hash_agg_matches_native_endpoint() {
         serde_json::from_str(include_str!("prepared_hash_agg_fixture.json")).unwrap();
     let mut receipts = Vec::new();
     for constant in [false, true] {
-        for case in [
-            Case::Original,
+        // A coprocessor returns the AVG count and subtotal for every raw
+        // input mode, including an omitted mode. Exercise both the prepared
+        // path and the blocking path, which also serves paged requests.
+        let raw = [Case::Original, Case::Complete, Case::Implicit];
+        let controls = [
             Case::SwappedCounts,
             Case::AvgOnly,
             Case::FirstError,
             Case::EmptySelection,
-            Case::NativePhase,
-        ] {
+        ];
+        for (case, page) in raw
+            .into_iter()
+            .flat_map(|case| [0, 1, 128].map(|page| (case, page)))
+            .chain(controls.map(|case| (case, 0)))
+        {
             let mut store = Store::<RocksEngine>::new();
             let table = TableBuilder::new()
                 .add_col("a", ColumnBuilder::new().build())
@@ -268,12 +284,15 @@ fn prepared_hash_agg_matches_native_endpoint() {
                 Case::AvgOnly => "avg-only",
                 Case::FirstError => "first-error",
                 Case::EmptySelection => "empty-selection",
-                Case::NativePhase => "native-phase",
+                Case::Complete => "complete",
+                Case::Implicit => "implicit",
             };
             let id = format!("fast_hash_agg_{}_{}", table.id, label);
-            let wire = request(&table, &id, constant, case)
-                .write_to_bytes()
-                .unwrap();
+            let mut packet = request(&table, &id, constant, case);
+            if page > 0 {
+                packet.set_paging_size(page);
+            }
+            let wire = packet.write_to_bytes().unwrap();
             let mut arms = Vec::new();
             for enabled in [false, true] {
                 let endpoint = endpoint_with_config(
@@ -289,6 +308,10 @@ fn prepared_hash_agg_matches_native_endpoint() {
                 request.merge_from_bytes(&wire).unwrap();
                 let response = handle_request(&endpoint, request);
                 assert!(!response.has_region_error());
+                let range = response.has_range().then(|| {
+                    let range = response.get_range();
+                    json!([range.get_start(), range.get_end()])
+                });
                 let mut result = SelectResponse::default();
                 result.merge_from_bytes(response.get_data()).unwrap();
                 let warnings = result
@@ -327,13 +350,17 @@ fn prepared_hash_agg_matches_native_endpoint() {
                         ])
                     })
                     .collect::<Vec<_>>();
-                let delegated = enabled && !matches!(case, Case::NativePhase);
                 assert_eq!(
                     logged.opens,
-                    if delegated { vec!["hash_agg"] } else { vec![] }
+                    if enabled { vec!["hash_agg"] } else { vec![] },
+                    "{id} enabled={enabled} error={error:?}"
                 );
-                assert_eq!(logged.native, usize::from(!delegated));
-                if delegated && error.is_none() {
+                assert_eq!(
+                    logged.native,
+                    usize::from(!enabled),
+                    "{id} enabled={enabled} error={error:?}"
+                );
+                if enabled && error.is_none() {
                     assert_eq!(logged.finishes, 1);
                 }
                 arms.push(
@@ -342,11 +369,13 @@ fn prepared_hash_agg_matches_native_endpoint() {
                                  "scan_work": scan, "selection_work": selection,
                                  "iterations": ru.get_coprocessor_executor_iterations(),
                                  "response_bytes": ru.get_coprocessor_response_bytes(),
+                                 "range": range,
                                  "remaining_quota": endpoint.memory_quota_for_test().in_use()}),
                 );
             }
             for field in [
                 "rows",
+                "range",
                 "fields",
                 "warnings",
                 "error",
@@ -378,8 +407,13 @@ fn prepared_hash_agg_matches_native_endpoint() {
                     assert_eq!(result["rows"], json!([]));
                     assert_eq!(result["grouped_work"], json!(0));
                 }
-                Case::Original | Case::SwappedCounts | Case::AvgOnly | Case::NativePhase => {
-                    assert!(result["error"].is_null());
+                Case::Original
+                | Case::SwappedCounts
+                | Case::AvgOnly
+                | Case::Complete
+                | Case::Implicit => {
+                    assert!(result["error"].is_null(), "{id}: {result:?}");
+                    assert_eq!(result["warnings"], json!([]), "{id}");
                     let key = if constant {
                         "constant_key_rows"
                     } else {
@@ -408,7 +442,7 @@ fn prepared_hash_agg_matches_native_endpoint() {
                     assert_eq!(result["grouped_work"], json!(5), "{id}: wire RU");
                 }
             }
-            receipts.push(json!({"key": if constant {"constant"} else {"computed"}, "case": label,
+            receipts.push(json!({"key": if constant {"constant"} else {"computed"}, "case": label, "page": page,
                                  "wire_hex": wire.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
                                  "arms": arms}));
         }

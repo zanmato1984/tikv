@@ -375,13 +375,17 @@ fn integer_sum_and_avg_subtotals() {
         vec![Datum::I64(2), Datum::Null, Datum::Null],
         vec![Datum::I64(1), Datum::I64(i64::MAX), Datum::U64(u64::MAX)],
     ];
-    for explicit in [false, true] {
+    for mode in [
+        None,
+        Some(tipb::AggFunctionMode::CompleteMode),
+        Some(tipb::AggFunctionMode::Partial1Mode),
+    ] {
         let subtotal = |tp, slot| {
             let mut call = Expr::default();
             call.set_tp(tp);
             call.mut_field_type().set_tp(FieldTypeTp::NewDecimal as i32);
-            if explicit {
-                call.set_agg_func_mode(tipb::AggFunctionMode::Partial1Mode);
+            if let Some(mode) = mode {
+                call.set_agg_func_mode(mode);
                 call.mut_field_type().set_flen(65);
                 call.mut_field_type().set_decimal(0);
             }
@@ -400,13 +404,28 @@ fn integer_sum_and_avg_subtotals() {
         );
         request.set_output_offsets((0..7).collect());
         let (store, range) = fixture_storage(&request, &input);
-        for page in [None, Some(128)] {
-            let off = execute(&request, &store, &range, page, None, false);
-            let on = execute(&request, &store, &range, page, None, true);
-            assert_eq!(on.rows, off.rows);
-            assert_eq!(on.rows.len(), 2);
-            assert!(on.rows.contains(&json!([{"decimal":"-1"},2,{"decimal":"-1"},{"decimal":"36893488147419103230"},2,{"decimal":"36893488147419103230"},1])));
-            assert!(on.rows.contains(&json!([null, 0, null, null, 0, null, 2])));
+        for computed in [false, true] {
+            if computed {
+                let mut key = call(ScalarFuncSig::PlusInt, column(0, &fields), literal(10));
+                key.set_field_type(fields[0].clone());
+                request.mut_executors()[1].mut_aggregation().mut_group_by()[0] = key;
+            }
+            let first = if computed { 11 } else { 1 };
+            for page in [None, Some(128), Some(1)] {
+                let off = execute(&request, &store, &range, page, None, false);
+                let on = execute(&request, &store, &range, page, None, true);
+                assert_eq!(on.rows, off.rows, "{mode:?} {computed} {page:?}");
+                assert_eq!(on.range, off.range);
+                assert_eq!(on.rows.len(), 2);
+                assert!(on.rows.contains(&json!([
+                    {"decimal":"-1"}, 2, {"decimal":"-1"},
+                    {"decimal":"36893488147419103230"}, 2, {"decimal":"36893488147419103230"}, first
+                ])));
+                assert!(
+                    on.rows
+                        .contains(&json!([null, 0, null, null, 0, null, first + 1]))
+                );
+            }
         }
     }
 }

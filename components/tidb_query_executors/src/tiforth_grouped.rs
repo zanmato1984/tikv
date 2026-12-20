@@ -102,9 +102,12 @@ fn descriptor(
                 args.push(AggregateArgument::Column(inputs.add(child)?));
             }
         }
-        // Legacy TiKV plans omit the phase. Its native AVG emits a count
-        // followed by a subtotal, even when the mode field is absent.
-        let mode = if def.get_tp() == ExprType::Avg && !def.has_agg_func_mode() {
+        // The coprocessor emits AVG as count and sum even for an explicit
+        // Complete mode or its protobuf default. See AggrFnDefinitionParserAvg
+        // and Go mockcopr's GetPartialResult. The caller owns final division.
+        let mode = if def.get_tp() == ExprType::Avg
+            && def.get_agg_func_mode() == AggFunctionMode::CompleteMode
+        {
             AggFunctionMode::Partial1Mode
         } else {
             def.get_agg_func_mode()

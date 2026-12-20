@@ -61,6 +61,12 @@ and aggregate arguments together. It supports multiple keys, grouping
 without aggregate calls, COUNT DISTINCT and paged execution. A declined
 input retains its binding reason in the native executor's route record.
 
+For a grouped AVG over raw rows, preserve the coprocessor's two output
+fields in order, unsigned count followed by sum. This applies to Partial1,
+Complete and an omitted mode. Using one final average would shift every
+subsequent output offset, including the grouping keys. See
+`AggrFnDefinitionParserAvg` and Go mockcopr's `GetPartialResult`.
+
 With paging or a scan key budget, the general path checks progress after
 the sink consumes each whole scan batch. It closes the page at the group
 or key limit, drains every group in that page, and hands the runner one
