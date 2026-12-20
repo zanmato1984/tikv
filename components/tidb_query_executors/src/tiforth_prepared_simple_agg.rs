@@ -116,9 +116,16 @@ impl PreparedSimpleAggPlan {
                 return None;
             };
             let function = definition.get_tp();
+            // Older coprocessor requests omit the phase on COUNT. Both
+            // Complete and Partial1 count non-NULL values into a single
+            // unsigned word. Never interpret a partial count as a raw row.
+            let raw_count = function == ExprType::Count
+                && (!definition.has_agg_func_mode()
+                    || definition.get_agg_func_mode() == AggFunctionMode::CompleteMode);
+            let partial = definition.has_agg_func_mode()
+                && definition.get_agg_func_mode() == AggFunctionMode::Partial1Mode;
             if !matches!(function, ExprType::Count | ExprType::Sum | ExprType::Avg)
-                || !definition.has_agg_func_mode()
-                || definition.get_agg_func_mode() != AggFunctionMode::Partial1Mode
+                || !(raw_count || partial)
                 || definition.get_has_distinct()
                 || !definition.get_order_by().is_empty()
                 || !(arg.get_tp() == ExprType::ColumnRef
@@ -233,13 +240,29 @@ impl PreparedSimpleAggPlan {
             )
         } else {
             let call_count = calls.len();
+            // TiKV omits the empty group even for a COUNT with the
+            // protobuf default Complete mode. Keep the subtotal check
+            // for plans consisting entirely of partial calls.
+            let empty = if calls.iter().any(|call| {
+                matches!(
+                    call,
+                    AggregateCall::Count {
+                        mode: CountMode::Complete,
+                        ..
+                    }
+                )
+            }) {
+                ScalarAggEmptyInput::SkipEmpty
+            } else {
+                ScalarAggEmptyInput::SkipEmptyPartial
+            };
             PreparedAggregate::Scalar(
                 ScalarAgg::bind_with_empty_input(
                     arrow.clone(),
                     logical,
                     ScalarAggPlan { calls, outputs },
                     tasks,
-                    ScalarAggEmptyInput::SkipEmptyPartial,
+                    empty,
                 )
                 .ok()?,
                 call_count,

@@ -269,3 +269,40 @@ fn integer_sum_and_avg_subtotals() {
         }
     }
 }
+
+#[test]
+fn scalar_count_phase() {
+    let fields = [field(FieldTypeTp::LongLong, 20, 0)];
+    for mode in [
+        None,
+        Some(tipb::AggFunctionMode::CompleteMode),
+        Some(tipb::AggFunctionMode::Partial1Mode),
+    ] {
+        let mut call = count(column(0, &fields));
+        // DagSelect::aggr_col copies the input field onto the COUNT.
+        call.set_field_type(fields[0].clone());
+        if let Some(mode) = mode {
+            call.set_agg_func_mode(mode);
+        } else {
+            call.clear_agg_func_mode();
+        }
+        let request = grouped(&fields, &[], vec![call]);
+        for input in [
+            vec![],
+            vec![vec![Datum::Null]],
+            vec![vec![Datum::I64(5)], vec![Datum::Null], vec![Datum::I64(7)]],
+        ] {
+            let (store, range) = fixture_storage(&request, &input);
+            let off = execute(&request, &store, &range, None, None, false);
+            let on = execute(&request, &store, &range, None, None, true);
+            assert_eq!(on.rows, off.rows);
+            let expected = match input.len() {
+                0 => vec![],
+                1 => vec![json!([0])],
+                _ => vec![json!([2])],
+            };
+            assert_eq!(on.rows, expected);
+            assert_eq!(on.scanned, input.len() as i64);
+        }
+    }
+}
