@@ -16,6 +16,8 @@ use crate::tiforth_projection_test::Trace;
 mod civil;
 #[path = "count.rs"]
 mod count;
+#[path = "grouped.rs"]
+mod grouped;
 #[path = "paging.rs"]
 mod paging;
 #[path = "projection_controls.rs"]

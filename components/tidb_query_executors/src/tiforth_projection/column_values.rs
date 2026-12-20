@@ -356,23 +356,37 @@ fn native_decimal(value: DecimalIntermediate) -> Result<Decimal> {
 }
 
 /// Read the validated civil value once. This is storage decoding of an
-/// existing DATE, including zero and partial dates. Do not reapply the
+/// existing civil value, including zero and partial dates. Do not reapply the
 /// statement's input policy or convert through a timestamp.
-pub(super) fn write_date(values: &arrow_array::StructArray) -> Result<LazyBatchColumn> {
+pub(super) fn write_civil(
+    values: &arrow_array::StructArray,
+    kind: tiforth_types::SqlKind,
+) -> Result<LazyBatchColumn> {
     use tidb_query_datatype::{
         codec::mysql::{Time, TimeType},
         expr::EvalContext,
     };
     use tiforth_types::{CivilColumn, SqlKind};
 
-    let dates = CivilColumn::new(values, SqlKind::Date).map_err(diagnostic)?;
+    let dates = CivilColumn::new(values, kind).map_err(diagnostic)?;
     let mut output = ChunkedVecSized::with_capacity(values.len());
     let mut decoder = EvalContext::default();
     for row in 0..values.len() {
         let date = dates.value(row).map_err(diagnostic)?;
         output.push(
             date.map(|value| {
-                Time::from_packed_u64(&mut decoder, value.packed(), TimeType::Date, 0)
+                let (tp, fsp) = match value.cell_kind(kind) {
+                    SqlKind::Date => (TimeType::Date, 0),
+                    SqlKind::DateTime { fsp } => (TimeType::DateTime, fsp),
+                    SqlKind::Timestamp { fsp } => (TimeType::Timestamp, fsp),
+                    _ => return Err(diagnostic("unexpected civil column")),
+                };
+                Ok(Time::from_packed_civil(
+                    &mut decoder,
+                    value.packed(),
+                    tp,
+                    fsp as i8,
+                )?)
             })
             .transpose()?,
         );

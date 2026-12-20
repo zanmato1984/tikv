@@ -42,14 +42,18 @@ pub(crate) const TIKV_CARRIERS: CarrierSupport = CarrierSupport::new(
     false,
     DecimalCarrier::Working,
 )
-// Only these projection results can leave the fragment. FLOAT, DATETIME,
-// TIMESTAMP, DURATION or vector can still be an operand of a supported call.
+// Projection and grouped aggregation share the result writer. Vector
+// operands are readable, but cannot yet leave the fragment.
 .with_output_codes(&[
     FieldTypeTp::Tiny as i32,
     FieldTypeTp::Short as i32,
     FieldTypeTp::Int24 as i32,
     FieldTypeTp::Long as i32,
     FieldTypeTp::LongLong as i32,
+    FieldTypeTp::Float as i32,
+    FieldTypeTp::DateTime as i32,
+    FieldTypeTp::Timestamp as i32,
+    FieldTypeTp::Duration as i32,
     FieldTypeTp::Double as i32,
     FieldTypeTp::NewDecimal as i32,
     FieldTypeTp::Json as i32,
@@ -65,7 +69,10 @@ pub(crate) const TIKV_CARRIERS: CarrierSupport = CarrierSupport::new(
 .with_decimal_outputs(&[DecimalCarrier::Working, DecimalCarrier::Fitted]);
 
 /// TiDB's declaration as the plan states it: the collation keeps its
-/// framework sign and the charset name is passed as is.
+/// framework sign and the charset name is passed as is. For an omitted
+/// string collation, Go ProtoToCollation uses mysql.DefaultCollationID
+/// (utf8mb4_bin). TiKV's Collation::from_i32(0) uses the legacy no-pad
+/// behavior. Explicit, including negative, IDs still go through resolution.
 pub(crate) fn wire(f: &FieldType) -> WireField<'_> {
     WireField {
         ty: WireFieldType {
@@ -76,7 +83,10 @@ pub(crate) fn wire(f: &FieldType) -> WireField<'_> {
             elems: f.get_elems().len(),
             array: f.get_array(),
         },
-        collate: f.get_collate(),
+        collate: match f.get_collate() {
+            0 if matches!(f.get_tp(), 15 | 249..=254) => 46,
+            id => id,
+        },
         charset: f.get_charset(),
     }
 }

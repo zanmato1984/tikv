@@ -1,0 +1,271 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! A completed scan batch is indivisible even if it crosses a page boundary.
+use super::*;
+
+fn grouped(fields: &[FieldType], keys: &[usize], calls: Vec<Expr>) -> DagRequest {
+    let mut agg = Executor::default();
+    agg.set_tp(ExecType::TypeAggregation);
+    for &key in keys {
+        agg.mut_aggregation()
+            .mut_group_by()
+            .push(column(key, fields));
+    }
+    let width = (keys.len() + calls.len()) as u32;
+    agg.mut_aggregation().set_agg_func(calls.into());
+    let mut request = dag(vec![scan(fields), agg], (0..width).collect());
+    request.set_flags(482);
+    request
+}
+
+fn count(arg: Expr) -> Expr {
+    let mut count = Expr::default();
+    count.set_tp(ExprType::Count);
+    count.set_field_type(field(
+        FieldTypeTp::LongLong,
+        20,
+        FieldTypeFlag::UNSIGNED.bits(),
+    ));
+    count.mut_children().push(arg);
+    count.set_agg_func_mode(tipb::AggFunctionMode::Partial1Mode);
+    count
+}
+
+struct Reply {
+    rows: Vec<Value>,
+    range: Option<tidb_query_common::storage::IntervalRange>,
+    scanned: i64,
+}
+
+fn execute(
+    request: &DagRequest,
+    store: &FixtureStorage,
+    range: &KeyRange,
+    page: Option<u64>,
+    keys: Option<u64>,
+    enabled: bool,
+) -> Reply {
+    let capture = RouteCapture::new("group:1".into(), "dag".into());
+    let quota = Arc::new(MemoryQuota::new(64 << 20));
+    let opts = TiforthOptions {
+        quota: enabled.then(|| quota.clone()),
+        capture: Some(capture.clone()),
+        task_count: NonZeroUsize::new(4).unwrap(),
+    };
+    let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
+        request.clone(),
+        vec![range.clone()],
+        store.clone(),
+        StubAccessor::none(),
+        Deadline::from_now(Duration::from_secs(300)),
+        1024,
+        false,
+        page,
+        keys,
+        None,
+        Arc::new(QuotaLimiter::default()),
+        opts,
+    )
+    .unwrap();
+    let (response, range) = block_on(runner.handle_request()).unwrap();
+    drop(runner);
+    assert_eq!(quota.in_use(), 0);
+    assert!(!response.has_error());
+    assert_eq!(response.get_warning_count(), 0);
+    let routes = capture.take();
+    let last = routes.last().unwrap();
+    assert_eq!(last["operator"], "TypeAggregation");
+    assert_eq!(
+        last["engine"],
+        if enabled { "tiforth" } else { "native" },
+        "{routes:?}"
+    );
+    let mut rows = decode(&response, request.get_output_offsets().len());
+    rows.sort_by_cached_key(Value::to_string);
+    Reply {
+        rows,
+        range,
+        scanned: response.get_output_counts().iter().sum(),
+    }
+}
+
+#[test]
+fn string_group_and_first() {
+    for coll in [-45, -46] {
+        let mut key = field(FieldTypeTp::VarChar, 20, 0);
+        key.set_collate(coll);
+        key.set_charset("utf8mb4".into());
+        let fields = [key, field(FieldTypeTp::LongLong, 20, 0)];
+        let mut first = Expr::default();
+        first.set_tp(ExprType::First);
+        first.set_agg_func_mode(tipb::AggFunctionMode::Partial1Mode);
+        first.set_field_type(fields[1].clone());
+        first.mut_children().push(column(1, &fields));
+        let mut representative = first.clone();
+        representative.set_field_type(fields[0].clone());
+        representative.mut_children()[0] = column(0, &fields);
+        let request = grouped(
+            &fields,
+            &[0],
+            vec![
+                count(literal(1)),
+                first,
+                representative,
+                count(column(1, &fields)),
+            ],
+        );
+        let input = vec![
+            vec![Datum::Bytes(b"A".to_vec()), Datum::Null],
+            vec![Datum::Bytes(b"a".to_vec()), Datum::I64(10)],
+            vec![Datum::Bytes(b"B".to_vec()), Datum::I64(20)],
+            vec![Datum::Bytes(b"B".to_vec()), Datum::I64(30)],
+        ];
+        let (store, range) = fixture_storage(&request, &input);
+        for page in [None, Some(128), Some(1)] {
+            let on = execute(&request, &store, &range, page, None, true);
+            let off = execute(&request, &store, &range, page, None, false);
+            assert_eq!(on.rows, off.rows);
+            assert_eq!(on.range, off.range);
+            assert_eq!(on.range.is_some(), page == Some(1));
+            assert_eq!(on.scanned, 4);
+            assert_eq!(on.rows.len(), if coll == -45 { 2 } else { 3 });
+            if coll == -45 {
+                assert!(on.rows.contains(&json!([2, null, "41", 1, "41"])));
+            }
+        }
+    }
+}
+
+#[test]
+fn whole_batch_before_resume() {
+    let fields = [field(FieldTypeTp::LongLong, 20, 0)];
+    let request = grouped(&fields, &[0], vec![count(literal(1))]);
+    let input = (0..2049).map(|i| vec![Datum::I64(i)]).collect::<Vec<_>>();
+    let (store, range) = fixture_storage(&request, &input);
+    for page in [1, 128, 1023, 1024, 1025] {
+        let expected = if page <= 1024 { 1024 } else { 2048 };
+        let on = execute(&request, &store, &range, Some(page), None, true);
+        let off = execute(&request, &store, &range, Some(page), None, false);
+        assert_eq!(on.scanned, expected);
+        assert_eq!(on.rows.len(), expected as usize);
+        assert_eq!(on.rows, off.rows);
+        assert_eq!(on.range, off.range);
+        let mut suffix = range.clone();
+        suffix.set_start(on.range.unwrap().upper_exclusive);
+        let last = execute(&request, &store, &suffix, None, None, true);
+        assert_eq!(last.scanned, 2049 - expected);
+        assert_eq!(last.rows.len(), (2049 - expected) as usize);
+        assert!(last.range.is_none());
+        // Native may stop on an empty Remain at the key boundary (#124).
+        let budget = execute(&request, &store, &range, None, Some(page), true);
+        assert_eq!(budget.rows, on.rows);
+        assert_eq!(budget.range, off.range);
+    }
+    let (store, range) = fixture_storage(&request, &input[..1024]);
+    for page in [Some(1), None] {
+        let exact = execute(&request, &store, &range, page, Some(1024), true);
+        assert_eq!(exact.rows.len(), 1024);
+        let mut suffix = range.clone();
+        suffix.set_start(exact.range.unwrap().upper_exclusive);
+        let empty = execute(&request, &store, &suffix, page, Some(1), true);
+        assert!(empty.rows.is_empty() && empty.range.is_none());
+        assert_eq!(empty.scanned, 0);
+    }
+}
+
+#[test]
+fn distinct_and_key_only() {
+    let fields = [
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, 0),
+    ];
+    let input = [1, 2]
+        .into_iter()
+        .flat_map(|i| {
+            [10, 20, 20]
+                .into_iter()
+                .map(move |x| vec![Datum::I64(i), Datum::I64(x)])
+        })
+        .collect::<Vec<_>>();
+    let mut distinct = count(column(1, &fields));
+    distinct.set_has_distinct(true);
+    distinct.set_agg_func_mode(tipb::AggFunctionMode::CompleteMode);
+    let direct = grouped(&fields, &[0], vec![distinct]);
+    let pairs = grouped(&fields, &[0, 1], vec![]);
+    for request in [&direct, &pairs] {
+        let (store, range) = fixture_storage(request, &input);
+        for page in [None, Some(1), Some(128)] {
+            let on = execute(request, &store, &range, page, None, true);
+            let off = execute(request, &store, &range, page, None, false);
+            if request.get_executors()[1]
+                .get_aggregation()
+                .get_agg_func()
+                .is_empty()
+            {
+                assert_eq!(
+                    on.rows,
+                    vec![
+                        json!([1, 10]),
+                        json!([1, 20]),
+                        json!([2, 10]),
+                        json!([2, 20])
+                    ]
+                );
+                assert_eq!(on.rows, off.rows);
+            } else {
+                // Go counts distinct values, native ignores the modifier (#112).
+                assert_eq!(on.rows, vec![json!([2, 1]), json!([2, 2])]);
+                assert_eq!(off.rows, vec![json!([3, 1]), json!([3, 2])]);
+            }
+            assert_eq!(on.range, off.range);
+        }
+    }
+}
+
+#[test]
+fn integer_sum_and_avg_subtotals() {
+    let fields = [
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, FieldTypeFlag::UNSIGNED.bits()),
+    ];
+    let input = vec![
+        vec![Datum::I64(1), Datum::I64(i64::MIN), Datum::U64(u64::MAX)],
+        vec![Datum::I64(2), Datum::Null, Datum::Null],
+        vec![Datum::I64(1), Datum::I64(i64::MAX), Datum::U64(u64::MAX)],
+    ];
+    for explicit in [false, true] {
+        let subtotal = |tp, slot| {
+            let mut call = Expr::default();
+            call.set_tp(tp);
+            call.mut_field_type().set_tp(FieldTypeTp::NewDecimal as i32);
+            if explicit {
+                call.set_agg_func_mode(tipb::AggFunctionMode::Partial1Mode);
+                call.mut_field_type().set_flen(65);
+                call.mut_field_type().set_decimal(0);
+            }
+            call.mut_children().push(column(slot, &fields));
+            call
+        };
+        let mut request = grouped(
+            &fields,
+            &[0],
+            vec![
+                subtotal(ExprType::Sum, 1),
+                subtotal(ExprType::Avg, 1),
+                subtotal(ExprType::Sum, 2),
+                subtotal(ExprType::Avg, 2),
+            ],
+        );
+        request.set_output_offsets((0..7).collect());
+        let (store, range) = fixture_storage(&request, &input);
+        for page in [None, Some(128)] {
+            let off = execute(&request, &store, &range, page, None, false);
+            let on = execute(&request, &store, &range, page, None, true);
+            assert_eq!(on.rows, off.rows);
+            assert_eq!(on.rows.len(), 2);
+            assert!(on.rows.contains(&json!([{"decimal":"-1"},2,{"decimal":"-1"},{"decimal":"36893488147419103230"},2,{"decimal":"36893488147419103230"},1])));
+            assert!(on.rows.contains(&json!([null, 0, null, null, 0, null, 2])));
+        }
+    }
+}

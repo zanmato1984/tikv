@@ -51,6 +51,9 @@ const PAGE_ROWS: usize = 32;
 /// of at most this many rows.
 const COUNT_OUTPUT_ROWS: usize = BATCH_MAX_SIZE;
 
+#[path = "tiforth_grouped.rs"]
+mod grouped;
+pub(crate) use grouped::GroupedPlan;
 #[path = "tiforth_prepared_hash_agg.rs"]
 mod prepared;
 #[path = "tiforth_product_hash_agg.rs"]

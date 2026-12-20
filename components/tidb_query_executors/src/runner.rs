@@ -925,24 +925,10 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeAggregation => {
                 let aggregation = ed.get_aggregation();
-                // The grouped COUNT route owns COUNT calls plus FIRST of its
-                // single group key (the key TiDB re-emits beside the count).
-                // Any other mix is bound atomically by the prepared adapter.
-                let count_shape = {
-                    use crate::tiforth_bigint::column_offset;
-                    let key = match aggregation.get_group_by() {
-                        [key] => column_offset(key),
-                        _ => None,
-                    };
-                    let calls = aggregation.get_agg_func();
-                    calls.iter().any(|call| call.get_tp() == tipb::ExprType::Count)
-                        && calls.iter().all(|call| match call.get_tp() {
-                            tipb::ExprType::Count => true,
-                            tipb::ExprType::First => key.is_some()
-                                && matches!(call.get_children(), [arg] if column_offset(arg) == key),
-                            _ => false,
-                        })
-                };
+                // The one-word fast path is an optimization. Other supported
+                // shapes (including paged COUNT) use the general HashAgg.
+                let count_shape =
+                    crate::tiforth_count::CountPlan::one_word(aggregation, executor.schema());
                 let count = match unpaged_quota.zip(statement.as_ref()) {
                     Some((quota, settings)) if count_shape => {
                         crate::tiforth_count::CountPlan::bind_request(
@@ -968,6 +954,20 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     })
                 } else {
                     None
+                };
+                let grouped = match aggregate_quota.zip(statement.as_ref()) {
+                    Some((quota, settings)) if count.is_none() && prepared.is_none() => {
+                        crate::tiforth_count::GroupedPlan::bind(
+                            aggregation,
+                            executor.schema(),
+                            config.clone(),
+                            settings,
+                            Arc::clone(quota),
+                            tasks,
+                            ed.get_executor_id(),
+                        )?
+                    }
+                    _ => None,
                 };
                 if let Some((quota, plan)) = count {
                     engine = Engine::Tiforth;
@@ -1005,6 +1005,19 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                             ed.get_executor_id(),
                         )
                         .collect_summary(summary_slot_index),
+                    )
+                } else if let Some(plan) = grouped {
+                    engine = Engine::Tiforth;
+                    EXECUTOR_COUNT_METRICS.batch_tiforth_hash_agg.inc();
+                    #[cfg(feature = "testexport")]
+                    if let Some(watch) =
+                        crate::tiforth_projection_test::lookup(ed.get_executor_id())
+                    {
+                        watch.lock().unwrap().opens.push("hash_agg".into());
+                    }
+                    Box::new(
+                        plan.build(executor, ed.get_executor_id())
+                            .collect_summary(summary_slot_index),
                     )
                 } else if BatchFastHashAggregationExecutor::check_supported(ed.get_aggregation())
                     .is_ok()
