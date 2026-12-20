@@ -42,6 +42,7 @@ pub(super) fn pull(
     let options = TiforthOptions {
         quota: enabled.then(|| quota.clone()),
         task_count: crate::runner::harness_task_count(),
+        ..TiforthOptions::default()
     };
     let mut runner = try_fixture_ranges(request.clone(), store, ranges, options).unwrap();
     let mut ctx = EvalContext::new(runner.config.clone());

@@ -33,6 +33,7 @@ fn build(
         TiforthOptions {
             quota,
             task_count: NonZeroUsize::new(4).unwrap(),
+            ..TiforthOptions::default()
         },
     )
     .unwrap()

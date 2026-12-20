@@ -150,6 +150,7 @@ fn execute(
     let options = TiforthOptions {
         quota: enabled.then(|| quota.clone()),
         task_count: crate::runner::harness_task_count(),
+        ..TiforthOptions::default()
     };
     let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
         request,

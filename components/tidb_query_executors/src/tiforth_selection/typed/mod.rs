@@ -33,6 +33,7 @@ use tiforth_operator::{
 use tikv_util::memory::MemoryQuota;
 use tipb::{FieldType, Selection};
 
+use crate::tiforth_projection::resolved::Binding;
 use super::SELECTION_BATCH_ROWS;
 use crate::{interface::*, tiforth_stream::Fragment};
 
@@ -59,6 +60,7 @@ impl Plan {
             .ok_or_else(|| diagnostic("catalog declined the selection"))
     }
 
+    #[cfg(test)]
     pub(crate) fn try_bind_resolved(
         desc: &Selection,
         native: &[FieldType],
@@ -67,11 +69,21 @@ impl Plan {
         settings: &tiforth_functions::statement::StatementSettings,
         id: &str,
     ) -> Result<Option<Self>> {
+        Self::bind_for_runner(desc, native, quota, config, settings, id).map(Binding::into_option)
+    }
+
+    pub(crate) fn bind_for_runner(
+        desc: &Selection,
+        native: &[FieldType],
+        quota: Arc<MemoryQuota>,
+        config: Arc<EvalConfig>,
+        settings: &tiforth_functions::statement::StatementSettings,
+        id: &str,
+    ) -> Result<Binding<Self>> {
         use crate::tiforth_projection::resolved::BoundInputs;
-        let Some(inputs) =
-            BoundInputs::new(desc.get_conditions(), native, config, settings, id, true)?
-        else {
-            return Ok(None);
+        let inputs = match BoundInputs::bind(desc.get_conditions(), native, config, settings, id, true)? {
+            Binding::Bound(inputs) => inputs,
+            Binding::Native(reason) => return Ok(Binding::Native(reason)),
         };
         let fields = BoundInputs::fields(&inputs.logical);
         let logical = inputs.logical_schema(&fields)?;
@@ -85,7 +97,7 @@ impl Plan {
         let expression = ExpressionConfig::default()
             .context(inputs.statement())
             .diagnostics(inputs.reporter());
-        Ok(Some(Self {
+        Ok(Binding::Bound(Self {
             input: inputs.arrow,
             typed: inputs.typed,
             memory,

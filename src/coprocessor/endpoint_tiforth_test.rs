@@ -97,6 +97,11 @@ fn tiforth_resolved_calls_through_endpoint() {
                 end_point_tiforth_task_count: tiforth_test_task_count(),
                 ..Config::default()
             };
+            let sql = spec["sql_case"].as_str().unwrap_or(id);
+            let capture = tidb_query_executors::runner::RouteCapture::new(
+                format!("{sql}:1"),
+                id.to_owned(),
+            );
             let copr = Endpoint::<RocksEngine>::new(
                 &config,
                 read_pool.handle(),
@@ -104,7 +109,8 @@ fn tiforth_resolved_calls_through_endpoint() {
                 ResourceTagFactory::new_for_test(),
                 Arc::new(QuotaLimiter::default()),
                 None,
-            );
+            )
+            .with_route_capture(capture.clone());
             let mut request = coppb::Request::default();
             request
                 .mut_context()
@@ -134,6 +140,8 @@ fn tiforth_resolved_calls_through_endpoint() {
                 outer.get_region_error()
             );
             let expected = &runner[mode];
+            let routes = json!(capture.take());
+            assert_eq!(routes, expected["executor_routes"], "{id}/{mode}");
             if id == "locate/native_convert_using" && expected["phase"] == "planning_error" {
                 // The Go planner keeps CONVERT at the SQL root. This synthetic
                 // request checks that native TiKV rejects it with either setting.
@@ -142,7 +150,7 @@ fn tiforth_resolved_calls_through_endpoint() {
                 receipts.push(json!({
                     "id":format!("{id}/{mode}"), "table_id":table_id, "records":records.len(),
                     "dag_hex":spec["dag_hex"], "ranges":ranges,
-                    "config":{"enabled":config.end_point_enable_tiforth},
+                    "config":{"enabled":config.end_point_enable_tiforth}, "executor_routes":routes,
                     "outer_response_hex":hex::encode(outer.write_to_bytes().unwrap()),
                     "other_error":outer.get_other_error(), "packet_hex":"", "terminal":true,
                 }));
@@ -212,7 +220,7 @@ fn tiforth_resolved_calls_through_endpoint() {
             let mut receipt = json!({
                 "id":format!("{id}/{mode}"), "table_id":table_id, "records":records.len(),
                 "dag_hex":spec["dag_hex"], "ranges":ranges,
-                "config":{"enabled":config.end_point_enable_tiforth},
+                "config":{"enabled":config.end_point_enable_tiforth}, "executor_routes":routes,
                 "outer_response_hex":hex::encode(outer.write_to_bytes().unwrap()),
                 "packet_hex":hex::encode(outer.get_data()), "terminal":actual.has_error(),
             });

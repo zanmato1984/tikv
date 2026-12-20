@@ -38,6 +38,7 @@ fn execute(
     let options = TiforthOptions {
         quota: enabled.then(|| quota.clone()),
         task_count: crate::runner::harness_task_count(),
+        ..TiforthOptions::default()
     };
     let mut runner = fixture_runner(request, fixture_storage(layout, input), options);
     let (response, resume) = block_on(runner.handle_request()).unwrap();

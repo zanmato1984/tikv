@@ -331,6 +331,7 @@ impl Case {
         let options = TiforthOptions {
             quota: enabled.then(|| quota.clone()),
             task_count: crate::runner::harness_task_count(),
+            ..TiforthOptions::default()
         };
         let submitted = json_datum(&Datum::Bytes(request.write_to_bytes().unwrap()));
         let built = try_fixture_runner(request, storage, options);

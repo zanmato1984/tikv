@@ -1,0 +1,93 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! Observe successful DAG executor opens. The physical ID in TiKV is the
+//! executor's slot in the execution summary. It exists even when TiDB omits
+//! every executor_id, and survives a new request for the next page.
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use tipb::ExecType;
+
+/// Scope a capture to one SQL statement and storage fragment. Share the same
+/// capture for all pages. Independent fragments use different names even if
+/// they happen to have the same executor IDs.
+#[derive(Clone)]
+pub struct RouteCapture(Arc<Capture>);
+
+struct Capture {
+    stmt: String,
+    fragment: String,
+    opens: Mutex<Vec<Value>>,
+}
+
+impl RouteCapture {
+    pub fn new(stmt: String, fragment: String) -> Self {
+        Self(Arc::new(Capture {
+            stmt,
+            fragment,
+            opens: Mutex::new(Vec::new()),
+        }))
+    }
+
+    pub fn take(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.0.opens.lock().unwrap())
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Routes {
+    enabled: bool,
+    capture: Option<RouteCapture>,
+}
+
+pub(super) enum Engine {
+    Host,
+    Tiforth,
+    Native(&'static str),
+}
+
+impl Routes {
+    pub(super) fn new(enabled: bool, capture: Option<RouteCapture>) -> Self {
+        Self { enabled, capture }
+    }
+
+    pub(crate) fn scan(&self, slot: usize, tp: ExecType) {
+        self.open(slot, tp, Engine::Host);
+    }
+
+    pub(super) fn open(&self, slot: usize, tp: ExecType, engine: Engine) {
+        let switch = if self.enabled { "on" } else { "off" };
+        let (name, reason) = match engine {
+            Engine::Host => ("host", None),
+            Engine::Tiforth => {
+                debug_assert!(self.enabled);
+                ("tiforth", None)
+            }
+            Engine::Native(reason) => (
+                "native",
+                Some(if self.enabled { reason } else { "switch_off" }),
+            ),
+        };
+        if let Some(capture) = &self.capture {
+            let mut row = json!({
+                "host": "tikv",
+                "stmt": capture.0.stmt,
+                "plan_id": format!("{}/{}", capture.0.fragment, slot),
+                "operator": format!("{tp:?}"),
+                "switch": switch,
+                "engine": name,
+            });
+            if let Some(code) = reason {
+                row["reason"] = json!(code);
+            }
+            capture.0.opens.lock().unwrap().push(row);
+        } else {
+            // A normal storage request has no replay case ID. Keep its
+            // observation in the request log without inventing an SQL ID.
+            tikv_util::debug!("DAG executor opened"; "host" => "tikv",
+                "plan_id" => slot, "operator" => ?tp, "switch" => switch,
+                "engine" => name, "reason" => ?reason);
+        }
+    }
+}

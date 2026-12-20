@@ -434,8 +434,25 @@ fn typed_literal(expr: &Expr, context: &mut EvalContext) -> Result<BoundExpressi
     BoundExpression::literal(ty, scalar).map_err(|error| diagnostic(format!("{error:?}")))
 }
 
+/// Carry the first decisive binding refusal through to executor construction.
+/// No refusal is counted as a successful native open here.
+pub(crate) enum Binding<T> {
+    Bound(T),
+    Native(&'static str),
+}
+
+impl<T> Binding<T> {
+    #[cfg(test)]
+    pub(crate) fn into_option(self) -> Option<T> {
+        match self {
+            Self::Bound(value) => Some(value),
+            Self::Native(_) => None,
+        }
+    }
+}
+
 enum LowerError {
-    CatalogDeclined,
+    CatalogDeclined(&'static str),
     Invalid(Error),
 }
 
@@ -488,7 +505,7 @@ fn lower(
     if let Some(sig) = unrenderable_call(expr) {
         attempt(id);
         decline_catalog_call(id, &LocalBindError::Unrenderable(sig));
-        return Err(LowerError::CatalogDeclined);
+        return Err(LowerError::CatalogDeclined("K14"));
     }
     let mut tree = Resolved {
         input,
@@ -506,7 +523,7 @@ fn lower(
     };
     bound.map_err(|error| match error {
         // `on_decline` recorded the reason: the plan stays native.
-        TreeError::Declined(_) => LowerError::CatalogDeclined,
+        TreeError::Declined(_) => LowerError::CatalogDeclined("K15"),
         TreeError::Host(error) => LowerError::Invalid(error),
         // The bound call did not take its operands, or the predicate has no
         // SQL truth.
@@ -1236,6 +1253,7 @@ fn invalid_temporal_precision(f: &FieldType) -> bool {
 }
 
 impl BoundInputs {
+    #[cfg(test)]
     pub(crate) fn new(
         exprs: &[Expr],
         native: &[FieldType],
@@ -1244,21 +1262,25 @@ impl BoundInputs {
         id: &str,
         anchor: bool,
     ) -> Result<Option<Self>> {
-        // A declaration TiKV does not carry or a statement value TiForth
-        // cannot represent keeps the plan native.
+        Self::bind(exprs, native, config, settings, id, anchor).map(Binding::into_option)
+    }
+
+    pub(crate) fn bind(
+        exprs: &[Expr],
+        native: &[FieldType],
+        config: Arc<EvalConfig>,
+        settings: &StatementSettings,
+        id: &str,
+        anchor: bool,
+    ) -> Result<Binding<Self>> {
         if let Some(decline) = uncarried(exprs, native) {
             record_decline(id, &decline);
-            return Ok(None);
+            return Ok(Binding::Native("K11"));
         }
-        let statement = match StatementContext::try_from(settings.clone())
-            .map_err(|_| Decline::Statement("statement settings"))
-        {
-            Ok(context) => Arc::new(context),
-            Err(decline) => {
-                record_decline(id, &decline);
-                return Ok(None);
-            }
-        };
+        let statement = Arc::new(
+            StatementContext::try_from(settings.clone())
+                .map_err(|error| diagnostic(format!("{error:?}")))?,
+        );
         let mut columns = Vec::new();
         for expr in exprs {
             referenced(expr, &mut columns)?;
@@ -1342,7 +1364,7 @@ impl BoundInputs {
             .collect::<LowerResult<Vec<_>>>();
         let bound = match bound {
             Ok(bound) => bound,
-            Err(LowerError::CatalogDeclined) => return Ok(None),
+            Err(LowerError::CatalogDeclined(reason)) => return Ok(Binding::Native(reason)),
             Err(LowerError::Invalid(error)) => return Err(error),
         };
         if lowering.context.warnings.warning_cnt != 0 {
@@ -1356,7 +1378,7 @@ impl BoundInputs {
                 id,
                 &Decline::Unsupported("DECIMAL multiplication with a Working result"),
             );
-            return Ok(None);
+            return Ok(Binding::Native("K16"));
         }
         // Native evaluation is faster for these calls, but must not expose
         // diagnostics from a skipped operand anywhere in the fallback unit.
@@ -1370,7 +1392,7 @@ impl BoundInputs {
                 id,
                 &Decline::Unsupported("DECIMAL working-word comparison or branch"),
             );
-            return Ok(None);
+            return Ok(Binding::Native("K16"));
         }
         let arrow = (0..lf.len())
             .map(|index| schema.arrow_field(index).map_err(diagnostic))
@@ -1405,7 +1427,7 @@ impl BoundInputs {
             #[cfg(feature = "testexport")]
             observer: crate::tiforth_projection_test::lookup(id),
         };
-        Ok(Some(Self {
+        Ok(Binding::Bound(Self {
             typed,
             arrow: Arc::new(Schema::new(arrow)),
             bound,
@@ -1497,6 +1519,7 @@ impl Plan {
             .ok_or_else(|| diagnostic("catalog declined the projection"))
     }
 
+    #[cfg(test)]
     pub(crate) fn try_bind_resolved(
         desc: &Projection,
         native: &[FieldType],
@@ -1505,9 +1528,20 @@ impl Plan {
         settings: &StatementSettings,
         id: &str,
     ) -> Result<Option<Self>> {
-        let Some(inputs) = BoundInputs::new(desc.get_exprs(), native, config, settings, id, false)?
-        else {
-            return Ok(None);
+        Self::bind_for_runner(desc, native, quota, config, settings, id).map(Binding::into_option)
+    }
+
+    pub(crate) fn bind_for_runner(
+        desc: &Projection,
+        native: &[FieldType],
+        quota: Arc<MemoryQuota>,
+        config: Arc<EvalConfig>,
+        settings: &StatementSettings,
+        id: &str,
+    ) -> Result<Binding<Self>> {
+        let inputs = match BoundInputs::bind(desc.get_exprs(), native, config, settings, id, false)? {
+            Binding::Bound(inputs) => inputs,
+            Binding::Native(reason) => return Ok(Binding::Native(reason)),
         };
         let lf = BoundInputs::fields(&inputs.logical);
         let schema = inputs.logical_schema(&lf)?;
@@ -1540,7 +1574,7 @@ impl Plan {
                 host_binding().check_output(&wire(field), expression.physical_layout())
             {
                 record_reason(id, || decline.to_string());
-                return Ok(None);
+                return Ok(Binding::Native("K11"));
             }
         }
         let memory = crate::tiforth_memory::host_memory(quota);
@@ -1554,7 +1588,7 @@ impl Plan {
                     .diagnostics(inputs.reporter()),
             )
             .map_err(diagnostic)?;
-        Ok(Some(Self {
+        Ok(Binding::Bound(Self {
             input: inputs.arrow,
             slots: inputs.typed.slots.clone(),
             result,

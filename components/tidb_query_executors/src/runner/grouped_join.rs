@@ -51,6 +51,7 @@ fn rejected_join(case: &Case, request: &DagRequest, enabled: bool) -> Value {
     let options = TiforthOptions {
         quota: enabled.then(|| quota.clone()),
         task_count: crate::runner::harness_task_count(),
+        ..TiforthOptions::default()
     };
     let active = options.quota.is_some();
     let root_watch = observe("inner_join");
@@ -119,6 +120,7 @@ fn clustered_scan(original: &Value, enabled: bool) -> Value {
     let options = TiforthOptions {
         quota: enabled.then(|| quota.clone()),
         task_count: crate::runner::harness_task_count(),
+        ..TiforthOptions::default()
     };
     let active = options.quota.is_some();
     let watch = observe("clustered_scan");

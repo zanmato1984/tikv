@@ -75,7 +75,7 @@ fn returned_datums(response: &SelectResponse, width: usize) -> Vec<Vec<Value>> {
 }
 
 fn run_dag(dag: &DagRequest, store: (FixtureStorage, KeyRange), enabled: bool) -> Value {
-    run_ranges(dag, store.0, vec![store.1], enabled)
+    run_ranges(dag, store.0, vec![store.1], enabled, None)
 }
 
 fn run_ranges(
@@ -83,11 +83,13 @@ fn run_ranges(
     store: FixtureStorage,
     ranges: Vec<KeyRange>,
     enabled: bool,
+    capture: Option<RouteCapture>,
 ) -> Value {
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
         quota: enabled.then(|| quota.clone()),
         task_count: crate::runner::harness_task_count(),
+        capture: capture.clone(),
     };
     // Each watch records real construction or adapter calls at this executor ID.
     let watches: Vec<_> = dag
@@ -242,11 +244,15 @@ fn run_ranges(
         0,
         "storage runner retained quota after close"
     );
-    json!({"dag_hex": wire(dag), "route":route, "phase":phase, "stages":stages,
+    let mut result = json!({"dag_hex": wire(dag), "route":route, "phase":phase, "stages":stages,
            "fields":fields, "rows":rows, "row_datum_hex":row_datums, "warnings":warnings, "warning_wire_hex":warning_wire, "warning_response_hex":warning_response, "warning_count":warning_count,
            "error":error, "error_response_hex":error_response, "read_rows":read_rows, "statement_conditions":diagnostics, "conditions":conditions, "quota_after_close":quota.in_use(),
            "witness":{"kernel_conditions":kernel_conditions, "bind_attempts":bind_attempts,"core_rejection":rejection,"native":root.native,
-               "opens":root.opens,"pages":root.pages,"finishes":root.finishes}})
+               "opens":root.opens,"pages":root.pages,"finishes":root.finishes}});
+    if let Some(capture) = capture {
+        result["executor_routes"] = json!(capture.take());
+    }
+    result
 }
 
 // A Go statement may open another coprocessor request at the next page key.
@@ -466,10 +472,12 @@ fn captured_case(id: &str, spec: &Value) -> Value {
         result["bare_scan"][mode] = bare;
         if physical_scan != scan {
             result["physical_scan"][mode] =
-                run_ranges(&physical_scan, store.0.clone(), ranges.clone(), enabled);
+                run_ranges(&physical_scan, store.0.clone(), ranges.clone(), enabled, None);
         }
         if !sql_only {
-            let observed = run_ranges(&dag, store.0.clone(), ranges.clone(), enabled);
+            let sql = spec["sql_case"].as_str().unwrap_or(id);
+            let capture = RouteCapture::new(format!("{sql}:1"), id.to_owned());
+            let observed = run_ranges(&dag, store.0.clone(), ranges.clone(), enabled, Some(capture));
             if enabled && go_plan && observed["route"] != "tiforth_unsupported" {
                 if observed["phase"] == "planning_error" {
                     assert_eq!(id, "locate/native_convert_using", "{}", observed["error"]);

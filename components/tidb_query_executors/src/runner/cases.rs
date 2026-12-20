@@ -463,6 +463,7 @@ fn physical_bare_scan(
     let options = TiforthOptions {
         quota: enabled.then(|| quota.clone()),
         task_count: crate::runner::harness_task_count(),
+        ..TiforthOptions::default()
     };
     let mut runner = fixture_runner(request, (store, range.clone()), options);
     let fields: Vec<_> = runner.out_most_executor.schema().iter().map(describe).collect();
@@ -823,6 +824,7 @@ fn paged_request_runs_one_task() {
             TiforthOptions {
                 quota: Some(quota.clone()),
                 task_count: NonZeroUsize::new(4).unwrap(),
+                ..TiforthOptions::default()
             },
         )
         .unwrap();
@@ -879,6 +881,7 @@ fn deadline_is_checked_before_every_source_page() {
                 TiforthOptions {
                     quota: enabled.then(|| quota.clone()),
                     task_count: NonZeroUsize::new(tasks).unwrap(),
+                    ..TiforthOptions::default()
                 },
             )
             .unwrap();
@@ -979,6 +982,7 @@ fn projection_imports_only_referenced_columns() {
             TiforthOptions {
                 quota: Some(quota.clone()),
                 task_count: crate::runner::harness_task_count(),
+                ..TiforthOptions::default()
             },
         )
         .unwrap();

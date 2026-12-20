@@ -187,6 +187,78 @@ fn dag(executors: Vec<Executor>, output: Vec<u32>) -> DagRequest {
     request
 }
 
+#[test]
+fn routes_use_summary_slots_and_count_only_successful_opens() {
+    let fields = fields();
+    let mut filter = selection(vec![call(
+        ScalarFuncSig::GtInt,
+        column(1, &fields),
+        literal(0),
+    )]);
+    let mut output = project(all_columns(&fields));
+    // IDs are optional, and some requests reuse the same ID across stages.
+    filter.set_executor_id("duplicate".into());
+    output.set_executor_id("duplicate".into());
+    let mut limit = Executor::default();
+    limit.set_tp(ExecType::TypeLimit);
+    limit.mut_limit().set_limit(2);
+    let request = dag(vec![scan(&fields), filter, output, limit], vec![0]);
+    for enabled in [false, true] {
+        let capture = RouteCapture::new("routing:1".into(), "left".into());
+        let build = |req| {
+            let (store, range) = storage(&fields);
+            BatchExecutorsRunner::from_request::<_, ApiV1>(
+                req,
+                vec![range],
+                store,
+                StubAccessor::none(),
+                Deadline::from_now(Duration::from_secs(300)),
+                1024,
+                false,
+                None,
+                None,
+                None,
+                Arc::new(QuotaLimiter::default()),
+                TiforthOptions {
+                    quota: enabled.then(|| Arc::new(MemoryQuota::new(64 << 20))),
+                    capture: Some(capture.clone()),
+                    ..TiforthOptions::default()
+                },
+            )
+        };
+        for _ in 0..2 {
+            let mut runner = build(request.clone()).unwrap();
+            let (response, _) = block_on(runner.handle_request()).unwrap();
+            assert!(!response.has_error());
+        }
+        let records = capture.take();
+        assert_eq!(records.len(), 8);
+        assert_eq!(records[..4], records[4..]);
+        for (index, operator) in ["TypeTableScan", "TypeSelection", "TypeProjection", "TypeLimit"]
+            .iter().enumerate()
+        {
+            let row = &records[index];
+            assert_eq!(row["host"], "tikv");
+            assert_eq!(row["stmt"], "routing:1");
+            assert_eq!(row["plan_id"], format!("left/{index}"));
+            assert_eq!(row["operator"], *operator);
+            assert_eq!(row["switch"], if enabled { "on" } else { "off" });
+            if index == 0 || (enabled && index < 3) {
+                assert_eq!(row["engine"], if index == 0 { "host" } else { "tiforth" });
+                assert!(row.get("reason").is_none());
+            } else {
+                assert_eq!(row["engine"], "native");
+                assert_eq!(row["reason"], if enabled { "K24" } else { "switch_off" });
+            }
+        }
+        let mut invalid = request.clone();
+        invalid.mut_executors()[2].mut_projection().mut_exprs()[0]
+            .set_val(Vec::new());
+        assert!(build(invalid).is_err());
+        assert_eq!(capture.take(), &records[..2]);
+    }
+}
+
 /// The decoded result rows and, through TiForth, the allocation observation.
 fn run(request: DagRequest, width: usize, tiforth: bool) -> (Vec<Vec<Datum>>, Option<Observation>) {
     run_with(request, width, tiforth, None)
