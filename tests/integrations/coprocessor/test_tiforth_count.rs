@@ -116,7 +116,7 @@ fn test_tiforth_grouped_count_wire_and_retained_page() {
     let enabled = endpoint(&product, &data, true);
     let req = count_request(&product, true);
     {
-        let observation = observe_first_page(native.memory_quota_for_test());
+        let observation = observe_first_page(native.tiforth_memory_quota_for_test());
         let mut result = run_count(&native, req.clone(), data.len());
         result.sort_unstable();
         assert_eq!(result, expected);
@@ -124,7 +124,7 @@ fn test_tiforth_grouped_count_wire_and_retained_page() {
     }
     await_charge(native.memory_quota_for_test(), 0);
 
-    let origin = Arc::clone(enabled.memory_quota_for_test());
+    let origin = Arc::clone(enabled.tiforth_memory_quota_for_test());
     let observation = observe_first_page(&origin);
     let mut result = run_count(&enabled, req, data.len());
     let first_count = result[0].1 as i64;
@@ -134,12 +134,13 @@ fn test_tiforth_grouped_count_wire_and_retained_page() {
         .take()
         .expect("expected a TiForth output backing");
     drop(observation);
+    await_charge(enabled.memory_quota_for_test(), 0);
     drop(enabled);
 
-    // The one-element slice keeps the first 32-row count backing, not the
-    // keys or the whole query. A live canary makes a double refund observable
+    // All 40 counts fit in one page. Its backing also retains the 32-byte
+    // owner. A live canary makes a double refund observable
     // even though the quota clamps negative balances to zero.
-    let retained_bytes = 32 * size_of::<i64>();
+    let retained_bytes = expected.len() * size_of::<i64>() + 32;
     await_charge(&origin, retained_bytes);
     let mut origin_canary = OwnedAllocated::new(Arc::clone(&origin));
     origin_canary.alloc(501).unwrap();
@@ -166,36 +167,65 @@ fn test_tiforth_grouped_count_wire_and_retained_page() {
 #[test]
 fn test_tiforth_grouped_count_refuses_admitted_growth() {
     let product = ProductTable::new();
-    // 513 distinct groups require a 1024-slot backing, 32 KiB by itself;
-    // the same quota has room to admit the DAG and to scan it natively.
     let data: Vec<_> = (-256_i64..=256).map(|key| (key + 257, None, key)).collect();
-    let enabled = endpoint(&product, &data, true);
-    let origin = enabled.memory_quota_for_test();
-    let original_capacity = origin.capacity();
-    origin.set_capacity(32 * 1024);
-
-    // Nullable group keys are not eligible; all rows happen to be non-null.
-    // This must take the native branch on the exact same endpoint and quota.
     let expected: Vec<_> = (-256_i64..=256).map(|key| (key, 1_u64)).collect();
-    let mut native = rows(handle_select(&enabled, count_request(&product, false)));
-    native.sort_unstable();
-    assert_eq!(native, expected);
-    await_charge(origin, 0);
+    let native = endpoint(&product, &data, false);
+    let enabled = endpoint(&product, &data, true);
+    // The key declaration is nullable but none of the input values is NULL.
+    // Both routes must fit the same 32 KiB read-pool admission budget.
+    let req = count_request(&product, false);
+    for (host, on) in [(&native, false), (&enabled, true)] {
+        let admission = host.memory_quota_for_test();
+        let operators = host.tiforth_memory_quota_for_test();
+        assert!(!Arc::ptr_eq(admission, operators));
+        admission.set_capacity(32 * 1024);
+        let observation = observe_first_page(operators);
+        let mut actual = run_count(host, req.clone(), data.len());
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        assert_eq!(!observation.all_grants().is_empty(), on);
+        drop(observation);
+        await_charge(admission, 0);
+        await_charge(operators, 0);
+    }
 
-    let req = count_request(&product, true);
-    let denied = handle_select(&enabled, req.clone());
-    // Query-layer error, not a region-busy rejection at request admission.
-    let error = denied.get_error().get_msg();
-    assert!(
-        error.contains("TiForth grouped COUNT:") && error.contains("Denied"),
-        "{error}"
+    let admission = enabled.memory_quota_for_test();
+    let operators = enabled.tiforth_memory_quota_for_test();
+    let original_capacity = operators.capacity();
+    operators.set_capacity(32 * 1024);
+    let observation = observe_first_page(operators);
+    let outer = handle_request(&enabled, req.clone());
+    assert!(!outer.has_region_error() && outer.get_other_error().is_empty());
+    let denied: SelectResponse = protobuf::parse_from_bytes(outer.get_data()).unwrap();
+    assert_eq!(denied.get_error().get_code(), 8001);
+    assert_eq!(
+        denied.get_error().get_msg(),
+        "TiForth operator memory exceeded server.end-point-tiforth-memory-quota"
     );
     assert!(denied.get_chunks().is_empty());
-    await_charge(origin, 0);
+    assert!(observation.denial().is_some());
+    drop(observation);
+    await_charge(admission, 0);
+    await_charge(operators, 0);
 
-    origin.set_capacity(original_capacity);
+    operators.set_capacity(original_capacity);
+    assert_eq!(admission.capacity(), 32 * 1024);
+    admission.set_capacity(1);
+    let busy = handle_request(&enabled, req.clone());
+    let message = "Coprocessor task canceled due to exceeding memory quota";
+    assert!(busy.get_data().is_empty() && busy.get_other_error().is_empty());
+    assert_eq!(busy.get_region_error().get_message(), message);
+    assert_eq!(
+        busy.get_region_error().get_server_is_busy().get_reason(),
+        message
+    );
+    await_charge(admission, 0);
+    await_charge(operators, 0);
+
+    admission.set_capacity(32 * 1024);
     let mut recovered = rows(handle_select(&enabled, req));
     recovered.sort_unstable();
     assert_eq!(recovered, expected);
-    await_charge(origin, 0);
+    await_charge(admission, 0);
+    await_charge(operators, 0);
 }

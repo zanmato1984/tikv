@@ -349,6 +349,7 @@ fn native_scalar_and_ordered_subtotals_across_regions() {
                     thread::sleep(Duration::from_millis(1));
                 }
                 assert_eq!(quota.in_use(), 0);
+                assert_eq!(endpoint.tiforth_memory_quota_for_test().in_use(), 0);
                 let trace = observer.trace.lock().unwrap();
                 let selected = expected_delegate.filter(|_| arm == 1);
                 assert_eq!(

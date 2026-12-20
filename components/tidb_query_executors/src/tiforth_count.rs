@@ -36,6 +36,7 @@ use tidb_query_datatype::{
 use tidb_query_datatype::{FieldTypeTp, builder::FieldTypeBuilder};
 use tiforth_functions::aggregate::{CountArgument, CountMode};
 use tiforth_memory::HostMemory;
+#[cfg(any(test, feature = "testexport"))]
 use tikv_util::memory::MemoryQuota;
 #[cfg(test)]
 use tipb::AggFunctionMode;
@@ -105,10 +106,11 @@ impl CountPlan {
     pub(crate) fn build<Src: BatchExecutor>(
         self,
         src: Src,
-        quota: Arc<MemoryQuota>,
+        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
         tasks: NonZeroUsize,
     ) -> Result<CountExec<Src>> {
-        let memory = crate::tiforth_memory::host_memory(quota.clone());
+        let quota = quota.into();
+        let memory = quota.host();
         let input = Arc::new(Input::new(
             tasks,
             true,
@@ -142,7 +144,7 @@ impl CountPlan {
             pull,
             direct: Default::default(),
             #[cfg(feature = "testexport")]
-            quota,
+            quota: quota.pool().clone(),
         })
     }
 }

@@ -150,11 +150,10 @@ fn dense_resources(case: &Case, full: &Value) -> Value {
             // The first allocation of the next batch is refused: the scan's
             // row-format decode of a claimed integer column (tiforth_direct),
             // or the projection's input copy when it claims none.
-            let message = result["error"]["message"].as_str().unwrap();
-            assert!(
-                message.contains("TiForth direct integer input: Denied")
-                    || message.contains("TiForth projection: Denied"),
-                "{message}"
+            assert_eq!(result["error"]["code"], 8001);
+            assert_eq!(
+                result["error"]["message"],
+                crate::tiforth_memory::QUOTA_MESSAGE
             );
         } else {
             assert_eq!(result["rows"], full["rows"]);

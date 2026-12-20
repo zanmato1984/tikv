@@ -214,6 +214,7 @@ fn count_paging() -> Vec<Value> {
             .collect::<Vec<_>>();
         assert_eq!(rows, [(7, 2)]);
         assert_refunded(endpoint.memory_quota_for_test());
+        assert_refunded(endpoint.tiforth_memory_quota_for_test());
         let logged = trace.trace.lock().unwrap();
         if enabled {
             assert_eq!(logged.opens, ["hash_agg"]);
@@ -335,6 +336,7 @@ fn prepared_hash_agg_matches_native_endpoint() {
                 let selection = inputs.get_tikv_coprocessor_executor_work_total_batch_selection();
                 let work = inputs.get_tikv_coprocessor_executor_work_total_batch_fast_hash_aggr();
                 assert_refunded(endpoint.memory_quota_for_test());
+                assert_refunded(endpoint.tiforth_memory_quota_for_test());
                 let logged = trace.trace.lock().unwrap();
                 let fields = logged
                     .encoded_schema
@@ -370,7 +372,8 @@ fn prepared_hash_agg_matches_native_endpoint() {
                                  "iterations": ru.get_coprocessor_executor_iterations(),
                                  "response_bytes": ru.get_coprocessor_response_bytes(),
                                  "range": range,
-                                 "remaining_quota": endpoint.memory_quota_for_test().in_use()}),
+                                 "remaining_quota": endpoint.memory_quota_for_test().in_use(),
+                                 "remaining_operator_quota": endpoint.tiforth_memory_quota_for_test().in_use()}),
                 );
             }
             for field in [

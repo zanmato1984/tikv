@@ -29,6 +29,7 @@ use tiforth_types::{
     ByteSemantics, LogicalField, LogicalSchema, PhysicalLayout, SqlKind, SqlType,
     mysql::FieldPurpose,
 };
+#[cfg(test)]
 use tikv_util::memory::MemoryQuota;
 use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
 
@@ -260,7 +261,7 @@ impl BinaryLocate {
     pub(crate) fn build(
         self,
         mut desc: Projection,
-        quota: Arc<MemoryQuota>,
+        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
         config: Arc<EvalConfig>,
     ) -> Result<Plan> {
         let nullable = !self
@@ -284,7 +285,7 @@ impl BinaryLocate {
         }];
         let schema = LogicalSchema::new(&fields).map_err(diagnostic)?;
         let literal = call.mut_children()[0].take_val();
-        let memory = crate::tiforth_memory::host_memory(quota);
+        let memory = quota.into().host();
         let pipe = shape.bind(literal, schema, memory.clone())?;
         Ok(Plan {
             input: shape.input.clone(),

@@ -317,9 +317,16 @@
 ## Max time to handle Coprocessor requests before timeout.
 # end-point-request-max-handle-duration = "60s"
 
-## Memory usage limit for TiKV handling coprocessor requests.
+## Admission limit for coprocessor requests and their read-pool futures.
 ## By default, it will be set to 12.5% of the available memory of TiKV.
 # end-point-memory-quota = "0B"
+
+## Limit for TiForth operator allocations across requests on this endpoint.
+## Defaults independently to 12.5% of available memory, at least 500 MiB.
+## Both quotas may be in use at the same time. Changes apply to new charges.
+## An explicit zero denies all nonempty charges. Exceeding this quota ends
+## the query with SQL error 8001. No region-busy retry or native fallback.
+# end-point-tiforth-memory-quota = "500MiB"
 
 ## One routing switch per endpoint. False selects native execution.
 ## The rollout default stays off until grouped aggregation is ready.

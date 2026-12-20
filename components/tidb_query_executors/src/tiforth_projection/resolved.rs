@@ -50,6 +50,7 @@ use tiforth_types::{
     mysql::{FieldMetadata, FieldPurpose},
     statement::ReportedCondition,
 };
+#[cfg(test)]
 use tikv_util::memory::MemoryQuota;
 use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
 
@@ -1617,7 +1618,7 @@ impl Plan {
     pub(crate) fn bind_for_runner(
         desc: &Projection,
         native: &[FieldType],
-        quota: Arc<MemoryQuota>,
+        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
         config: Arc<EvalConfig>,
         settings: &StatementSettings,
         id: &str,
@@ -1661,7 +1662,7 @@ impl Plan {
                 return Ok(Binding::Native("K11".into()));
             }
         }
-        let memory = crate::tiforth_memory::host_memory(quota);
+        let memory = quota.into().host();
         attempt(id);
         let pipe = ProjectionOperator::build_bound(&outputs, schema, memory.clone(), 0)
             .map_err(diagnostic)?

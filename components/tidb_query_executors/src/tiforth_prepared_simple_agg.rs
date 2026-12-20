@@ -283,7 +283,7 @@ impl PreparedSimpleAggPlan {
         self,
         config: Arc<EvalConfig>,
         src: Src,
-        quota: Arc<MemoryQuota>,
+        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
         id: &str,
     ) -> PreparedAggregateExec<Src> {
         self.0.build(config, src, quota, id)

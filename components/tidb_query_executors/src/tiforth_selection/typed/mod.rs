@@ -30,6 +30,7 @@ use tiforth_operator::{
     expression_program::ExpressionConfig,
     selection::{SelectionPipe, SelectionPlan},
 };
+#[cfg(test)]
 use tikv_util::memory::MemoryQuota;
 use tipb::{FieldType, Selection};
 
@@ -75,7 +76,7 @@ impl Plan {
     pub(crate) fn bind_for_runner(
         desc: &Selection,
         native: &[FieldType],
-        quota: Arc<MemoryQuota>,
+        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
         config: Arc<EvalConfig>,
         settings: &tiforth_functions::statement::StatementSettings,
         id: &str,
@@ -88,7 +89,7 @@ impl Plan {
         let fields = BoundInputs::fields(&inputs.logical);
         let logical = inputs.logical_schema(&fields)?;
         crate::tiforth_resolved::attempt(id);
-        let memory = crate::tiforth_memory::host_memory(quota);
+        let memory = quota.into().host();
         // A page can relax a NOT NULL field that stores a NULL. Selection then
         // binds that page's physical validity.
         // A local program uses no invocation services, so it runs on any

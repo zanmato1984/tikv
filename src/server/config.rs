@@ -216,7 +216,11 @@ pub struct Config {
     #[serde(with = "perf_level_serde")]
     #[online_config(skip)]
     pub end_point_perf_level: PerfLevel,
+    /// Coprocessor request and read-pool future admission.
     pub end_point_memory_quota: ReadableSize,
+    /// Shared across TiForth operators on this endpoint. Independent of
+    /// admission, including when either capacity is changed online.
+    pub end_point_tiforth_memory_quota: ReadableSize,
     /// Use TiForth for DAG execution. Keep the default off until the
     /// remaining grouped-aggregation errors are resolved.
     #[online_config(skip)]
@@ -358,6 +362,7 @@ impl Default for Config {
             end_point_max_bg_concurrency: None,
             end_point_perf_level: PerfLevel::Uninitialized,
             end_point_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
+            end_point_tiforth_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
             end_point_enable_tiforth: false,
             end_point_tiforth_task_count: 1,
             snap_io_max_bytes_per_sec: ReadableSize(DEFAULT_SNAP_MAX_BYTES_PER_SEC),
@@ -729,6 +734,10 @@ mod tests {
         invalid_cfg.validate().unwrap_err();
 
         assert_eq!(cfg.end_point_tiforth_task_count, 1);
+        assert_eq!(
+            cfg.end_point_tiforth_memory_quota,
+            *DEFAULT_ENDPOINT_MEMORY_QUOTA
+        );
         for count in [1, 4, tidb_query_executors::runner::MAX_TIFORTH_TASKS] {
             let mut valid_cfg = cfg.clone();
             valid_cfg.end_point_tiforth_task_count = count;

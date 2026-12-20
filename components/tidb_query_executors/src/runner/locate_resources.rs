@@ -82,7 +82,8 @@ fn dual_locate_refunds_first_input_when_second_is_denied() {
         let tidb_query_common::error::ErrorInner::Evaluate(error) = *failure.0 else {
             panic!("expected a native evaluation error");
         };
-        assert!(error.to_string().contains("Denied"));
+        assert_eq!(error.code(), 8001);
+        assert_eq!(error.to_string(), crate::tiforth_memory::QUOTA_MESSAGE);
         assert!(chunk.get_rows_data().is_empty());
         assert_eq!(warnings.warning_cnt, 0);
 

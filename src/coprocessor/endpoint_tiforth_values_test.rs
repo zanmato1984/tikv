@@ -190,7 +190,7 @@ fn tiforth_decimal_json_through_endpoint() {
             &Config {
                 end_point_enable_tiforth: enabled,
                 end_point_tiforth_task_count: tiforth_test_task_count(),
-                end_point_memory_quota: ReadableSize(quota),
+                end_point_tiforth_memory_quota: ReadableSize(quota),
                 ..Config::default()
             },
             read_pool.handle(),
@@ -420,10 +420,16 @@ fn tiforth_decimal_json_through_endpoint() {
     assert_eq!(copr.settled_memory_quota_in_use_for_test(), 0);
 
     let quota = endpoint(true, 1 << 20);
-    let watch = observe_first_page(quota.memory_quota_for_test());
+    let watch = observe_first_page(quota.tiforth_memory_quota_for_test());
     let large = dag(72, None, None);
     let error = block_on(quota.parse_and_handle_unary_request(request(72, &large), None));
-    assert!(error_message(&error).contains("Denied"), "{error:?}");
+    assert!(!error.has_region_error() && error.get_other_error().is_empty());
+    let inner: SelectResponse = protobuf::parse_from_bytes(error.get_data()).unwrap();
+    assert_eq!(inner.get_error().get_code(), 8001);
+    assert_eq!(
+        inner.get_error().get_msg(),
+        "TiForth operator memory exceeded server.end-point-tiforth-memory-quota"
+    );
     let denial = watch.denial().expect("denial at the host Arrow allocation");
     assert_eq!((denial.site.version(), denial.site.site()), (0x8000, 0x4b11));
     assert_eq!(denial.attempts, 1);

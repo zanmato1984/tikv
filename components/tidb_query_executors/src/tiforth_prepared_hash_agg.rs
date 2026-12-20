@@ -258,7 +258,7 @@ impl PreparedHashAggPlan {
         self,
         config: Arc<EvalConfig>,
         src: Src,
-        quota: Arc<MemoryQuota>,
+        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
         _id: &str,
     ) -> PreparedAggregateExec<Src> {
         self.0.build(config, src, quota, _id)
@@ -270,11 +270,11 @@ impl PreparedOutput {
         self,
         config: Arc<EvalConfig>,
         src: Src,
-        quota: Arc<MemoryQuota>,
+        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
         _id: &str,
     ) -> PreparedAggregateExec<Src> {
         let work = self.aggregate.work();
-        let memory = crate::tiforth_memory::host_memory(quota);
+        let memory = quota.into().host();
         // The prepared projection charges grouped work after key evaluation.
         let input = Arc::new(Input::new(self.tasks, false, memory.clone(), self.input));
         let reader = input.clone();

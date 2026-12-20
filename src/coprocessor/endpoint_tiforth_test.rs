@@ -237,7 +237,11 @@ fn tiforth_resolved_calls_through_endpoint() {
                     usize::from(enabled),
                     "{id}/{mode}"
                 );
-                assert_eq!(copr.memory_quota.in_use(), 0, "{id}/{mode}");
+                assert_eq!(
+                    copr.settled_memory_quota_in_use_for_test(),
+                    0,
+                    "{id}/{mode}"
+                );
                 let original = aggregate.unwrap().get_aggregation();
                 receipt["hash_agg"] = json!({
                     "id":aggregate.unwrap().get_executor_id(),

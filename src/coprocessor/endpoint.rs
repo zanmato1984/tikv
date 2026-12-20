@@ -90,6 +90,7 @@ pub struct Endpoint<E: Engine> {
     background_limited_semaphore: Option<Arc<Semaphore>>,
     /// The memory quota for coprocessor requests.
     memory_quota: Arc<MemoryQuota>,
+    tiforth_memory_quota: Arc<MemoryQuota>,
     enable_tiforth: bool,
     route_capture: Option<tidb_query_executors::runner::RouteCapture>,
     tiforth_task_count: std::num::NonZeroUsize,
@@ -167,6 +168,11 @@ impl<E: Engine> Endpoint<E> {
         &self.memory_quota
     }
 
+    #[cfg(feature = "testexport")]
+    pub fn tiforth_memory_quota_for_test(&self) -> &Arc<MemoryQuota> {
+        &self.tiforth_memory_quota
+    }
+
     /// The memory quota in use once the request's read-pool task has
     /// finished. The task sends the response before it releases its quota
     /// (read_pool_spawn_with_memory_quota_check), so a caller that has just
@@ -175,7 +181,10 @@ impl<E: Engine> Endpoint<E> {
     pub fn settled_memory_quota_in_use_for_test(&self) -> usize {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         loop {
-            let in_use = self.memory_quota.in_use();
+            let in_use = self
+                .memory_quota
+                .in_use()
+                .saturating_add(self.tiforth_memory_quota.in_use());
             if in_use == 0 || std::time::Instant::now() >= deadline {
                 return in_use;
             }
@@ -227,11 +236,15 @@ impl<E: Engine> Endpoint<E> {
         );
         let memory_quota = Arc::new(MemoryQuota::new(cfg.end_point_memory_quota.0 as _));
         register_coprocessor_memory_quota_metrics(memory_quota.clone());
+        let tiforth_memory_quota =
+            Arc::new(MemoryQuota::new(cfg.end_point_tiforth_memory_quota.0 as _));
+        register_tiforth_memory_quota_metrics(tiforth_memory_quota.clone());
         Self {
             read_pool,
             shared_semaphore,
             background_limited_semaphore,
             memory_quota,
+            tiforth_memory_quota,
             enable_tiforth: cfg.end_point_enable_tiforth,
             route_capture: None,
             // Config validation keeps the count within 1..=MAX_TIFORTH_TASKS.
@@ -253,7 +266,10 @@ impl<E: Engine> Endpoint<E> {
     }
 
     pub fn config_manager(&self) -> Box<dyn ConfigManager> {
-        Box::new(CopConfigManager::new(self.memory_quota.clone()))
+        Box::new(CopConfigManager::new(
+            self.memory_quota.clone(),
+            self.tiforth_memory_quota.clone(),
+        ))
     }
 
     fn check_memory_locks(&self, req_ctx: &ReqContext) -> Result<()> {
@@ -356,7 +372,9 @@ impl<E: Engine> Endpoint<E> {
 
                 let batch_row_limit = self.get_batch_row_limit(is_streaming);
                 let tiforth = tidb_query_executors::runner::TiforthOptions {
-                    quota: self.enable_tiforth.then(|| self.memory_quota.clone()),
+                    quota: self
+                        .enable_tiforth
+                        .then(|| self.tiforth_memory_quota.clone()),
                     capture: self.route_capture.clone(),
                     task_count: self.tiforth_task_count,
                 };

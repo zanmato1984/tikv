@@ -76,14 +76,21 @@ keys. DISTINCT has request scope. For a global distinct count across
 requests, group by the distinct arguments as well and deduplicate above
 the scan. Summing page counts can double-count a value.
 
-The endpoint passes its existing shared `MemoryQuota` into the DAG.
-The ordinary admission guard still covers the request estimate.
+The endpoint has two shared quotas. The read-pool guard reserves the
+request estimate and future size against `server.end-point-memory-quota`
+for both routes. Only admission failure returns region busy. TiForth
+operators share `server.end-point-tiforth-memory-quota` across DAGs,
+defaulting independently to 12.5% of available memory (minimum 500 MiB).
+Plan for both limits to be in use concurrently. The operator quota covers
+direct input values and lazy validity, gathered rows, aggregate state,
+Arrow output and buffered result reservations. Native scan storage and
+response encoding retain their own accounting.
 Each TiForth backing block reserves its bytes before physical allocation
 with the TiKV allocator. The block keeps its reservation until its final
 owner drops, even on another thread after the request completes.
-A runtime failure ends execution. The quota covers TiForth's input keys,
-group table and Arrow output. TiKV scan and response encoding have their
-own accounting. In `tikv_coprocessor_executor_count` the type
+An operator quota refusal ends execution with SQL error 8001. TiKV
+does not retry it or re-open the native executor. These DAGs do not
+install a spill service. In `tikv_coprocessor_executor_count` the type
 `batch_tiforth_count` counts the dedicated path and
 `batch_tiforth_hash_agg` counts prepared and general grouped plans.
 
@@ -184,8 +191,11 @@ collection and finalization are in `src/coprocessor/batch.rs`.
   `IoType::ForegroundRead`. Any change that moves blocking work into or out of
   this path should be reviewed against foreground IO expectations.
 - Online config is limited but real: `Endpoint::config_manager()` exposes
-  `CopConfigManager`, which currently updates memory quota. If config scope
-  expands, update lifecycle and operational sections in this guide together.
+  `CopConfigManager`. Resizing either quota affects new reservations
+  without revoking outstanding blocks, even when the new limit is zero.
+  Inspect `tikv_coprocessor_memory_quota` for read-pool admission and
+  `tikv_coprocessor_tiforth_memory_quota` for operator allocation. Both
+  expose `capacity` and `in_use` in bytes.
 
 ## Data Model And Metadata Contracts
 

@@ -241,15 +241,8 @@ pub(super) fn run() -> Vec<Value> {
     assert_eq!(off["warning_count"], 0);
     let observation = observe_first_page(&quota);
     let mut on = refusal.execute(true, &quota);
-    assert_eq!(on["error"]["code"], 10000);
-    assert!(
-        on["error"]["message"]
-            .as_str()
-            .unwrap()
-            .ends_with("TiForth grouped COUNT: HashAgg admission: Denied"),
-        "{}",
-        on["error"]
-    );
+    assert_eq!(on["error"]["code"], 8001);
+    assert_eq!(on["error"]["message"], crate::tiforth_memory::QUOTA_MESSAGE);
     assert_eq!(on["rows"], json!([]));
     assert_eq!(on["warning_count"], 0);
     assert_eq!(off["fields"], on["fields"]);

@@ -66,11 +66,11 @@ pub(crate) mod routes;
 pub use routes::RouteCapture;
 use routes::{Engine, Routes};
 
-use crate::tiforth_projection::resolved::Binding;
+use crate::{tiforth_memory::OperatorMemory, tiforth_projection::resolved::Binding};
 
 /// One endpoint decision for the entire request, including nested operators.
 pub struct TiforthOptions {
-    /// The shared endpoint quota when enabled. None selects native execution.
+    /// The shared operator quota when enabled. None selects native execution.
     pub quota: Option<Arc<MemoryQuota>>,
     /// Request-local replay sink. Does not affect the routing decision.
     pub capture: Option<RouteCapture>,
@@ -123,6 +123,7 @@ pub struct BatchExecutorsRunner<SS> {
     deadline: Deadline,
 
     out_most_executor: Box<dyn BatchExecutor<StorageStats = SS>>,
+    operator_memory: Option<OperatorMemory>,
 
     /// The offset of the columns need to be outputted. For example, TiDB may
     /// only needs a subset of the columns in the result so that unrelated
@@ -374,7 +375,9 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     is_scanned_range_aware: bool,
     tiforth: impl Into<TiforthOptions>,
 ) -> Result<Box<dyn BatchExecutor<StorageStats = S::Statistics>>> {
-    build_executors_with_warning_batches::<S, F>(
+    let tiforth = tiforth.into();
+    let memory = tiforth.quota.map(OperatorMemory::from);
+    let tree = build_executors_with_warning_batches::<S, F>(
         executor_descriptors,
         intermediate_output_descriptors,
         storage,
@@ -382,10 +385,13 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
         ranges,
         config,
         is_scanned_range_aware,
-        tiforth,
+        memory.as_ref(),
+        tiforth.capture,
+        tiforth.task_count,
         false,
         None,
-    )
+    );
+    OperatorMemory::finish(memory.as_ref(), tree)
 }
 
 #[allow(clippy::explicit_counter_loop)]
@@ -397,12 +403,13 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     ranges: Vec<KeyRange>,
     config: Arc<EvalConfig>,
     is_scanned_range_aware: bool,
-    tiforth: impl Into<TiforthOptions>,
+    operator_memory: Option<&OperatorMemory>,
+    capture: Option<RouteCapture>,
+    task_count: NonZeroUsize,
     allow_warning_batches: bool,
     dag_zone: Option<(&str, i64)>,
 ) -> Result<Box<dyn BatchExecutor<StorageStats = S::Statistics>>> {
-    let tiforth = tiforth.into();
-    let routes = Routes::new(tiforth.quota.is_some(), tiforth.capture);
+    let routes = Routes::new(operator_memory.is_some(), capture);
     // Keep the original HashAgg flags. Native no-key/ordered aggregation
     // has its own scan-domain proof, including forward index scans.
     let aggregate_input = executor_descriptors
@@ -447,7 +454,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     // Resolve once before enabling direct decoding. Each stage, including
     // ordered aggregation, must see the same request snapshot.
     let statement =
-        if tiforth.quota.is_some() {
+        if operator_memory.is_some() {
             use crate::tiforth_resolved::{needs_time_zone, request_settings, statement_settings};
             let settings = if executor_descriptors.iter().any(needs_time_zone) {
                 match dag_zone {
@@ -464,7 +471,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
         } else {
             None
         };
-    let aggregate_quota = tiforth.quota.as_ref();
+    let aggregate_quota = operator_memory;
     let linear_table = executor_descriptors.first().is_some_and(|scan| {
         scan.get_tp() == ExecType::TypeTableScan
             && scan.get_tbl_scan().get_primary_column_ids().is_empty()
@@ -492,15 +499,11 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     // Projection immediately hands back an equal number of materialized rows.
     // Neither needs the source to be a plain table scan. Only the direct
     // decoder and the warning optimization above require that narrower tree.
-    let expression_quota = tiforth.quota.as_ref();
+    let expression_quota = operator_memory;
     // A paged request resumes from the scanned range of the page it returns;
     // it runs every TiForth pipeline on one task.
     let paged = is_scanned_range_aware || config.paging_size.is_some_and(|size| size > 0);
-    let tasks = if paged {
-        NonZeroUsize::MIN
-    } else {
-        tiforth.task_count
-    };
+    let tasks = if paged { NonZeroUsize::MIN } else { task_count };
     #[cfg(feature = "testexport")]
     let observed_stages =
         crate::tiforth_projection_test::native_selections::lookup(&executor_descriptors);
@@ -555,7 +558,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                         descriptor.get_desc(),
                         is_scanned_range_aware,
                         primary_prefix_column_ids,
-                        handle.sink(crate::tiforth_memory::host_memory(quota.clone())),
+                        handle.sink(quota.host()),
                     )?
                     .collect_summary(summary_slot_index),
                 )
@@ -964,7 +967,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     {
                         watch.lock().unwrap().opens.push("grouped_count".into());
                     }
-                    let exec = plan.build(executor, Arc::clone(quota), tasks)?;
+                    let exec = plan.build(executor, quota.clone(), tasks)?;
                     direct_stage = true;
                     let exec = match chain
                         .as_mut()
@@ -987,7 +990,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                         plan.build(
                             config.clone(),
                             executor,
-                            Arc::clone(quota),
+                            quota.clone(),
                             ed.get_executor_id(),
                         )
                         .collect_summary(summary_slot_index),
@@ -1000,7 +1003,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                                 executor.schema(),
                                 config.clone(),
                                 settings,
-                                Arc::clone(quota),
+                                quota.clone(),
                                 tasks,
                                 ed.get_executor_id(),
                             )?
@@ -1119,7 +1122,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                 let ordinary = partition_by.is_empty() && d.get_truncate_key_expr().is_empty();
                 #[cfg(feature = "testexport")]
                 let observer = crate::tiforth_projection_test::lookup(ed.get_executor_id());
-                if ordinary && tiforth.quota.is_some() {
+                if ordinary && operator_memory.is_some() {
                     let exec = crate::tiforth_limit::LimitExec::new(
                         executor,
                         d.get_limit(),
@@ -1201,7 +1204,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                             executor.schema(),
                             config.clone(),
                             settings,
-                            Arc::clone(quota),
+                            quota.clone(),
                             tasks,
                             ed.get_executor_id(),
                         )?
@@ -1430,7 +1433,8 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         config.max_keys_read = max_keys_read;
         let config = Arc::new(config);
         let intermediate_output_descriptors = req.take_intermediate_output_channels();
-        let out_most_executor = build_executors_with_warning_batches::<_, F>(
+        let operator_memory = tiforth.quota.map(OperatorMemory::from);
+        let tree = build_executors_with_warning_batches::<_, F>(
             req.take_executors().into(),
             &intermediate_output_descriptors,
             storage,
@@ -1449,10 +1453,13 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 || paging_size.is_some()
                 || max_keys_read.is_some()
                 || paging_size_bytes.is_some(),
-            tiforth,
+            operator_memory.as_ref(),
+            tiforth.capture,
+            tiforth.task_count,
             batch_unary_warnings,
             Some((req.get_time_zone_name(), req.get_time_zone_offset())),
-        )?;
+        );
+        let out_most_executor = OperatorMemory::finish(operator_memory.as_ref(), tree)?;
 
         let req_encode_type = req.get_encode_type();
         let get_encode_type_with_check =
@@ -1521,6 +1528,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         Ok(Self {
             deadline,
             out_most_executor,
+            operator_memory,
             output_offsets,
             config,
             collect_exec_summary,
@@ -1842,6 +1850,8 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         self.deadline.check()?;
 
         let mut result = self.out_most_executor.next_batch(batch_size).await;
+        result.is_drained =
+            OperatorMemory::finish(self.operator_memory.as_ref(), result.is_drained);
         let is_drained = match result.is_drained {
             Err(err) => return Err(err),
             Ok(is_drained) => is_drained,

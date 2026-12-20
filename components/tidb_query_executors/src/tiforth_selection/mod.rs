@@ -31,6 +31,7 @@ use tiforth_operator::selection::{SelectionPipe, SelectionPlan};
 use tiforth_types::{
     IntegerStorage, LogicalField, LogicalSchema, PhysicalLayout, SqlKind, SqlType,
 };
+#[cfg(test)]
 use tikv_util::memory::MemoryQuota;
 use tipb::{Expr, ExprType, FieldType, Selection};
 
@@ -137,7 +138,7 @@ impl Plan {
     pub(crate) fn bind_request(
         desc: &Selection,
         native: &[FieldType],
-        quota: Arc<MemoryQuota>,
+        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
         statement: &StatementSettings,
     ) -> Option<Self> {
         #[cfg(test)]
@@ -160,7 +161,7 @@ impl Plan {
             Some(comparison) => Some(comparison.bind(native, true, statement)?),
             None => None,
         };
-        let memory = crate::tiforth_memory::host_memory(quota);
+        let memory = quota.into().host();
         Some(Self {
             bound: Arc::new(BoundSelection { first, second }),
             memory,

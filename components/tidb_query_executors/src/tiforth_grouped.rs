@@ -213,7 +213,7 @@ pub(crate) struct BlockingPlan {
     result: Output,
     pull: tiforth_pipeline::pull::BatchPull<HashAggError>,
     config: Arc<EvalConfig>,
-    quota: Arc<MemoryQuota>,
+    quota: crate::tiforth_memory::OperatorMemory,
 }
 
 impl BlockingPlan {
@@ -247,7 +247,7 @@ impl BlockingPlan {
         native: &[FieldType],
         config: Arc<EvalConfig>,
         settings: &StatementSettings,
-        quota: Arc<MemoryQuota>,
+        quota: crate::tiforth_memory::OperatorMemory,
         tasks: NonZeroUsize,
         id: &str,
     ) -> Result<Binding<Self>> {
@@ -288,7 +288,7 @@ impl BlockingPlan {
             Binding::Bound(inputs) => inputs,
             Binding::Native(code) => return Ok(Binding::Native(code)),
         };
-        let memory = crate::tiforth_memory::host_memory(quota.clone());
+        let memory = quota.host();
         let (projection, schema) = Self::projection(&inputs, &memory)?;
         // Same RU estimate as BatchTopNExecutor::process_batch_input.
         let work_per_row = (keys.len() as u64).saturating_mul(u64::from(limit.max(2).ilog2()));
@@ -354,7 +354,7 @@ impl BlockingPlan {
         native: &[FieldType],
         config: Arc<EvalConfig>,
         settings: &StatementSettings,
-        quota: Arc<MemoryQuota>,
+        quota: crate::tiforth_memory::OperatorMemory,
         tasks: NonZeroUsize,
         id: &str,
     ) -> Result<Binding<Self>> {
@@ -387,7 +387,7 @@ impl BlockingPlan {
             Binding::Bound(inputs) => inputs,
             Binding::Native(reason) => return Ok(Binding::Native(reason)),
         };
-        let memory = crate::tiforth_memory::host_memory(quota.clone());
+        let memory = quota.host();
         let (projection, schema) = Self::projection(&inputs, &memory)?;
         let logical = inputs
             .bound
@@ -516,7 +516,7 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
     // that budget can fire, return the complete result in a single batch.
     async fn finish_page(&mut self, expected: usize) -> Result<LazyBatchColumnVec> {
         let mut result = LazyBatchColumnVec::empty();
-        let mut charge = OwnedAllocated::new(self.plan.quota.clone());
+        let mut charge = OwnedAllocated::new(self.plan.quota.pool().clone());
         let mut count = 0usize;
         loop {
             let page = match self.next().await? {
@@ -551,7 +551,7 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                             .checked_mul(width)
                             .ok_or_else(|| diagnostic("output page too large"))?,
                     )
-                    .map_err(diagnostic)?;
+                    .map_err(|_| crate::tiforth_memory::quota_error())?;
             }
             for col in page.columns() {
                 if let Some(bytes) = col.as_any().downcast_ref::<arrow_array::BinaryArray>() {
@@ -563,7 +563,7 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                                 .checked_mul(2)
                                 .ok_or_else(|| diagnostic("output payload too large"))?,
                         )
-                        .map_err(diagnostic)?;
+                        .map_err(|_| crate::tiforth_memory::quota_error())?;
                 }
             }
             let mut values = crate::tiforth_projection::output_columns(&page, &self.plan.output)?;
