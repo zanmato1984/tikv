@@ -69,14 +69,19 @@ fn execute(
     reply
 }
 
-fn run_page(
+type PageResult = tidb_query_common::Result<(
+    SelectResponse,
+    Option<tidb_query_common::storage::IntervalRange>,
+)>;
+
+fn submit_page(
     request: &DagRequest,
     store: &FixtureStorage,
     range: &KeyRange,
     page: Option<u64>,
     keys: Option<u64>,
     enabled: bool,
-) -> Reply {
+) -> (PageResult, Vec<Value>) {
     let capture = RouteCapture::new("group:1".into(), "dag".into());
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let opts = TiforthOptions {
@@ -99,12 +104,24 @@ fn run_page(
         opts,
     )
     .unwrap();
-    let (response, range) = block_on(runner.handle_request()).unwrap();
+    let result = block_on(runner.handle_request());
     drop(runner);
     assert_eq!(quota.in_use(), 0);
+    (result, capture.take())
+}
+
+fn run_page(
+    request: &DagRequest,
+    store: &FixtureStorage,
+    range: &KeyRange,
+    page: Option<u64>,
+    keys: Option<u64>,
+    enabled: bool,
+) -> Reply {
+    let (result, routes) = submit_page(request, store, range, page, keys, enabled);
+    let (response, range) = result.unwrap();
     assert!(!response.has_error());
     assert_eq!(response.get_warning_count(), 0);
-    let routes = capture.take();
     let last = routes.last().unwrap();
     let last_exec = request.get_executors().last().unwrap();
     assert_eq!(last["operator"], format!("{:?}", last_exec.get_tp()));
@@ -275,6 +292,74 @@ fn distinct_and_key_only() {
             }
             assert_eq!(on.range, off.range);
         }
+    }
+}
+
+#[test]
+fn distinct_decimal_uses_the_live_fraction_at_consumption() {
+    let decimal = |precision, scale| {
+        let mut ty = field(FieldTypeTp::NewDecimal, precision, 0);
+        ty.set_decimal(scale);
+        ty
+    };
+    let fields = [field(FieldTypeTp::LongLong, 20, 0), decimal(17, 16)];
+    let request = |arg| {
+        let mut agg = count(arg);
+        agg.set_has_distinct(true);
+        agg.set_agg_func_mode(tipb::AggFunctionMode::CompleteMode);
+        grouped(&fields, &[0], vec![agg])
+    };
+    let col = column(1, &fields);
+    let mut square = call(ScalarFuncSig::MultiplyDecimal, col.clone(), col.clone());
+    square.set_field_type(decimal(65, 30));
+    let raw = request(col);
+    let product = request(square);
+    let row = |value: &str| vec![Datum::I64(7), Datum::Dec(value.parse().unwrap())];
+    let input = vec![
+        row("0.5000000000000000"),
+        row("0.5000000000000000"),
+        vec![Datum::I64(7), Datum::Null],
+    ];
+    let (store, range) = fixture_storage(&raw, &input);
+    for page in [None, Some(128)] {
+        for request in [&raw, &product] {
+            // Native COUNT ignores the DISTINCT modifier. Go counts one value.
+            let off = execute(request, &store, &range, page, None, false);
+            let on = execute(request, &store, &range, page, None, true);
+            assert_eq!(off.rows, vec![json!([2, 7])]);
+            assert_eq!(on.rows, vec![json!([1, 7])]);
+            assert_eq!(off.range, on.range);
+        }
+    }
+
+    // A nonzero digit in the last live word makes MyDecimal.ToHashKey
+    // fail. The very same plan above succeeds until this row arrives.
+    let input = vec![row("0.0000000000000000"), row("0.0000000000000001")];
+    let (store, range) = fixture_storage(&product, &input);
+    for page in [None, Some(128)] {
+        let off = execute(&product, &store, &range, page, None, false);
+        assert_eq!(off.rows, vec![json!([2, 7])]);
+        let (result, routes) = submit_page(&product, &store, &range, page, None, true);
+        assert_eq!(routes.last().unwrap()["engine"], "tiforth", "{routes:?}");
+        let err = result.unwrap_err();
+        let tidb_query_common::error::ErrorInner::Evaluate(err) = *err.0 else {
+            panic!("expected an evaluation error")
+        };
+        let reply = crate::runner::evaluation_response(&err);
+        println!(
+            "DISTINCT_DECIMAL {}",
+            json!({
+                "dag_hex": json_datum(&Datum::Bytes(product.write_to_bytes().unwrap())),
+                "page": page,
+                "off": {"routes":off.routes,"rows":off.rows},
+                "on": {"routes":routes,"code":err.code(),"message":err.to_string(),
+                       "select_response_hex":json_datum(&Datum::Bytes(reply.write_to_bytes().unwrap()))},
+            })
+        );
+        let mut expected = SelectResponse::default();
+        expected.mut_error().set_code(8029);
+        expected.mut_error().set_msg("Bad Number".into());
+        assert_eq!(reply, expected);
     }
 }
 

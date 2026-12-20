@@ -391,9 +391,18 @@ async fn poll_next(
     let max_rows = NonZeroUsize::new(max_rows.max(1)).unwrap();
     let mut next = std::pin::pin!(pull.next(max_rows));
     poll_fn(|cx| match next.as_mut().poll(cx) {
-        Poll::Ready(page) => Poll::Ready(page.map(Step::Output).map_err(|error| match error {
-            HashAggError::Ordering(error) => other_err!("TiForth TopN: {}", error),
-            error => diagnostic(error),
+        Poll::Ready(page) => Poll::Ready(page.map(Step::Output).map_err(|error| {
+            match error {
+                HashAggError::Ordering(error) => other_err!("TiForth TopN: {}", error),
+                HashAggError::Operator(tiforth_operator::aggregate::AggregateError::Distinct(
+                    tiforth_functions::aggregate::DistinctCountError::BadNumber,
+                )) => tidb_query_datatype::expr::Error::tiforth_sql_condition(
+                    8029,
+                    b"Bad Number".to_vec(),
+                )
+                .into(),
+                error => diagnostic(error),
+            }
         })),
         Poll::Pending => match input.waiter() {
             Some(waiter) => Poll::Ready(Ok(Step::Input(waiter))),
