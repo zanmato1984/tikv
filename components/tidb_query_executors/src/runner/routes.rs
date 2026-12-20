@@ -4,7 +4,10 @@
 //! executor's slot in the execution summary. It exists even when TiDB omits
 //! every executor_id, and survives a new request for the next page.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    borrow::Cow,
+    sync::{Arc, Mutex},
+};
 
 use serde_json::{Value, json};
 use tipb::ExecType;
@@ -44,7 +47,13 @@ pub(crate) struct Routes {
 pub(super) enum Engine {
     Host,
     Tiforth,
-    Native(&'static str),
+    Native(Cow<'static, str>),
+}
+
+impl Engine {
+    pub(super) fn native(reason: &'static str) -> Self {
+        Self::Native(reason.into())
+    }
 }
 
 impl Routes {
@@ -66,7 +75,11 @@ impl Routes {
             }
             Engine::Native(reason) => (
                 "native",
-                Some(if self.enabled { reason } else { "switch_off" }),
+                Some(if self.enabled {
+                    reason
+                } else {
+                    "switch_off".into()
+                }),
             ),
         };
         if let Some(capture) = &self.capture {
@@ -79,15 +92,20 @@ impl Routes {
                 "engine": name,
             });
             if let Some(code) = reason {
-                row["reason"] = json!(code);
+                row["reason"] = Value::String(code.into_owned());
             }
             capture.0.opens.lock().unwrap().push(row);
         } else {
             // A normal storage request has no replay case ID. Keep its
             // observation in the request log without inventing an SQL ID.
-            tikv_util::debug!("DAG executor opened"; "host" => "tikv",
-                "plan_id" => slot, "operator" => ?tp, "switch" => switch,
-                "engine" => name, "reason" => ?reason);
+            if let Some(code) = reason {
+                tikv_util::debug!("DAG executor opened"; "host" => "tikv",
+                    "plan_id" => slot, "operator" => ?tp, "switch" => switch,
+                    "engine" => name, "reason" => %code);
+            } else {
+                tikv_util::debug!("DAG executor opened"; "host" => "tikv",
+                    "plan_id" => slot, "operator" => ?tp, "switch" => switch, "engine" => name);
+            }
         }
     }
 }

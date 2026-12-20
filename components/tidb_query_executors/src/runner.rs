@@ -675,7 +675,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
         executor = match ed.get_tp() {
             ExecType::TypeSelection => {
                 EXECUTOR_COUNT_METRICS.batch_selection.inc();
-                let mut reason = if paged { "K01" } else { "K03" };
+                let mut reason = if paged { "K01" } else { "K03" }.into();
                 let observer_id = ed.get_executor_id();
                 #[cfg(feature = "testexport")]
                 let observer_id = observed_stages
@@ -701,13 +701,13 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     (None, Some((quota, settings))) => {
                         let desc = ed.get_selection();
                         let binding = if desc.has_child() || !desc.get_rpn_conditions().is_empty() {
-                            Binding::Native("K28")
+                            Binding::Native("K28".into())
                         } else if crate::tiforth_projection::resolved::requires_native_typed_value(
                             desc.get_conditions(),
                             executor.schema(),
                             &config,
                         ) {
-                            Binding::Native("K12")
+                            Binding::Native("K12".into())
                         } else {
                             crate::tiforth_selection::typed::Plan::bind_for_runner(
                                 desc,
@@ -785,7 +785,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeProjection => {
                 EXECUTOR_COUNT_METRICS.batch_projection.inc();
-                let mut reason = if paged { "K01" } else { "K03" };
+                let mut reason = if paged { "K01" } else { "K03" }.into();
 
                 let plan = if let (Some(quota), Some(statement)) = (unpaged_quota, &statement) {
                     if let Some(locate) = crate::tiforth_projection::BinaryLocate::inspect(
@@ -824,13 +824,13 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     (None, Some((quota, settings))) => {
                         let desc = ed.get_projection();
                         let binding = if desc.has_child() || !desc.get_rpn_exprs().is_empty() {
-                            Binding::Native("K28")
+                            Binding::Native("K28".into())
                         } else if crate::tiforth_projection::resolved::requires_native_typed_value(
                             desc.get_exprs(),
                             executor.schema(),
                             &config,
                         ) {
-                            Binding::Native("K12")
+                            Binding::Native("K12".into())
                         } else {
                             crate::tiforth_projection::Plan::bind_for_runner(
                                 desc,
@@ -919,7 +919,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     {
                         watch.lock().unwrap().native += 1;
                     }
-                    engine = Engine::Native(if aggregate_input.is_none() {
+                    engine = Engine::native(if aggregate_input.is_none() {
                         "K02"
                     } else {
                         "K23"
@@ -1021,7 +1021,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                 } else if BatchFastHashAggregationExecutor::check_supported(ed.get_aggregation())
                     .is_ok()
                 {
-                    engine = Engine::Native(if paged {
+                    engine = Engine::native(if paged {
                         "K01"
                     } else if !linear {
                         "K03"
@@ -1050,7 +1050,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                         .collect_summary(summary_slot_index),
                     )
                 } else {
-                    engine = Engine::Native(if paged {
+                    engine = Engine::native(if paged {
                         "K01"
                     } else if !linear {
                         "K03"
@@ -1094,7 +1094,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     {
                         watch.lock().unwrap().native += 1;
                     }
-                    engine = Engine::Native(if aggregate_input.is_none() {
+                    engine = Engine::native(if aggregate_input.is_none() {
                         "K02"
                     } else {
                         "K23"
@@ -1131,7 +1131,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
 
                 if partition_by.is_empty() {
                     if !d.get_truncate_key_expr().is_empty() {
-                        engine = Engine::Native("K25");
+                        engine = Engine::native("K25");
                         Box::new(
                             BatchLimitExecutor::new_rank_limit(
                                 executor,
@@ -1143,7 +1143,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                             .collect_summary(summary_slot_index),
                         )
                     } else {
-                        engine = Engine::Native("K24");
+                        engine = Engine::native("K24");
                         Box::new(
                             BatchLimitExecutor::new(
                                 executor,
@@ -1156,7 +1156,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                         )
                     }
                 } else {
-                    engine = Engine::Native("K26");
+                    engine = Engine::native("K26");
                     Box::new(
                         BatchPartitionTopNExecutor::new(
                             config.clone(),
@@ -1188,7 +1188,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     .collect_vec();
 
                 if partition_by.is_empty() {
-                    engine = Engine::Native("K27");
+                    engine = Engine::native("K27");
                     Box::new(
                         BatchTopNExecutor::new(
                             config.clone(),
@@ -1200,7 +1200,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                         .collect_summary(summary_slot_index),
                     )
                 } else {
-                    engine = Engine::Native("K26");
+                    engine = Engine::native("K26");
                     Box::new(
                         BatchPartitionTopNExecutor::new(
                             config.clone(),

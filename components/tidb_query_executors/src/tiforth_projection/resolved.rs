@@ -3,6 +3,7 @@
 //! Lower already-resolved tipb expressions to TiForth. Result fields are the
 //! host's wire declarations and each column refers to the actual child slot.
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::{Arc, Mutex},
 };
@@ -32,7 +33,7 @@ use tiforth_collation::charset::CharsetCondition;
 use tiforth_expression::{BoundExpression, OutputEffectOrder};
 use tiforth_functions::{
     cast::IntegerCondition,
-    scalar::{ConditionLevel, KernelError, Scalar, SessionCapabilities},
+    scalar::{ConditionLevel, KernelError, RegistryError, Scalar, SessionCapabilities},
     statement::{StatementContext, StatementSettings},
 };
 use tiforth_host_binding::{
@@ -438,7 +439,7 @@ fn typed_literal(expr: &Expr, context: &mut EvalContext) -> Result<BoundExpressi
 /// No refusal is counted as a successful native open here.
 pub(crate) enum Binding<T> {
     Bound(T),
-    Native(&'static str),
+    Native(Cow<'static, str>),
 }
 
 impl<T> Binding<T> {
@@ -452,7 +453,7 @@ impl<T> Binding<T> {
 }
 
 enum LowerError {
-    CatalogDeclined(&'static str),
+    CatalogDeclined(Cow<'static, str>),
     Invalid(Error),
 }
 
@@ -505,7 +506,7 @@ fn lower(
     if let Some(sig) = unrenderable_call(expr) {
         attempt(id);
         decline_catalog_call(id, &LocalBindError::Unrenderable(sig));
-        return Err(LowerError::CatalogDeclined("K14"));
+        return Err(LowerError::CatalogDeclined("K14".into()));
     }
     let mut tree = Resolved {
         input,
@@ -523,7 +524,11 @@ fn lower(
     };
     bound.map_err(|error| match error {
         // `on_decline` recorded the reason: the plan stays native.
-        TreeError::Declined(_) => LowerError::CatalogDeclined("K15"),
+        TreeError::Declined(Decline::Catalog(RegistryError::Unregistered(name))) => {
+            LowerError::CatalogDeclined(format!("unregistered:{name}").into())
+        }
+        TreeError::Declined(Decline::Policy) => LowerError::CatalogDeclined("S18".into()),
+        TreeError::Declined(_) => LowerError::CatalogDeclined("K15".into()),
         TreeError::Host(error) => LowerError::Invalid(error),
         // The bound call did not take its operands, or the predicate has no
         // SQL truth.
@@ -1275,7 +1280,7 @@ impl BoundInputs {
     ) -> Result<Binding<Self>> {
         if let Some(decline) = uncarried(exprs, native) {
             record_decline(id, &decline);
-            return Ok(Binding::Native("K11"));
+            return Ok(Binding::Native("K11".into()));
         }
         let statement = Arc::new(
             StatementContext::try_from(settings.clone())
@@ -1378,7 +1383,7 @@ impl BoundInputs {
                 id,
                 &Decline::Unsupported("DECIMAL multiplication with a Working result"),
             );
-            return Ok(Binding::Native("K16"));
+            return Ok(Binding::Native("K16".into()));
         }
         // Native evaluation is faster for these calls, but must not expose
         // diagnostics from a skipped operand anywhere in the fallback unit.
@@ -1392,7 +1397,7 @@ impl BoundInputs {
                 id,
                 &Decline::Unsupported("DECIMAL working-word comparison or branch"),
             );
-            return Ok(Binding::Native("K16"));
+            return Ok(Binding::Native("K16".into()));
         }
         let arrow = (0..lf.len())
             .map(|index| schema.arrow_field(index).map_err(diagnostic))
@@ -1574,7 +1579,7 @@ impl Plan {
                 host_binding().check_output(&wire(field), expression.physical_layout())
             {
                 record_reason(id, || decline.to_string());
-                return Ok(Binding::Native("K11"));
+                return Ok(Binding::Native("K11".into()));
             }
         }
         let memory = crate::tiforth_memory::host_memory(quota);
