@@ -53,7 +53,7 @@ const COUNT_OUTPUT_ROWS: usize = BATCH_MAX_SIZE;
 
 #[path = "tiforth_grouped.rs"]
 mod grouped;
-pub(crate) use grouped::GroupedPlan;
+pub(crate) use grouped::BlockingPlan;
 #[path = "tiforth_prepared_hash_agg.rs"]
 mod prepared;
 #[path = "tiforth_product_hash_agg.rs"]
@@ -304,7 +304,7 @@ impl Input {
 
 impl SourceOperator<HashAggTypes> for Input {
     fn name(&self) -> &str {
-        "TiKV grouped COUNT input"
+        "TiKV blocking input"
     }
 
     fn source(
@@ -391,7 +391,10 @@ async fn poll_next(
     let max_rows = NonZeroUsize::new(max_rows.max(1)).unwrap();
     let mut next = std::pin::pin!(pull.next(max_rows));
     poll_fn(|cx| match next.as_mut().poll(cx) {
-        Poll::Ready(page) => Poll::Ready(page.map(Step::Output).map_err(diagnostic)),
+        Poll::Ready(page) => Poll::Ready(page.map(Step::Output).map_err(|error| match error {
+            HashAggError::Ordering(error) => other_err!("TiForth TopN: {}", error),
+            error => diagnostic(error),
+        })),
         Poll::Pending => match input.waiter() {
             Some(waiter) => Poll::Ready(Ok(Step::Input(waiter))),
             None => Poll::Pending,

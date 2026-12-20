@@ -74,14 +74,25 @@ fn execute(
     assert_eq!(response.get_warning_count(), 0);
     let routes = capture.take();
     let last = routes.last().unwrap();
-    assert_eq!(last["operator"], "TypeAggregation");
+    let last_exec = request.get_executors().last().unwrap();
+    assert_eq!(last["operator"], format!("{:?}", last_exec.get_tp()));
+    let top = last_exec.get_tp() == ExecType::TypeTopN;
+    let bypass = top && page.is_some_and(|size| size < last_exec.get_top_n().get_limit());
     assert_eq!(
         last["engine"],
-        if enabled { "tiforth" } else { "native" },
+        if !enabled {
+            "native"
+        } else if bypass {
+            "host"
+        } else {
+            "tiforth"
+        },
         "{routes:?}"
     );
     let mut rows = decode(&response, request.get_output_offsets().len());
-    rows.sort_by_cached_key(Value::to_string);
+    if !top {
+        rows.sort_by_cached_key(Value::to_string);
+    }
     Reply {
         rows,
         range,
@@ -304,5 +315,109 @@ fn scalar_count_phase() {
             assert_eq!(on.rows, expected);
             assert_eq!(on.scanned, input.len() as i64);
         }
+    }
+}
+
+fn ordered(fields: &[FieldType], keys: &[(usize, bool)], limit: u64) -> DagRequest {
+    let mut exec = Executor::default();
+    exec.set_tp(ExecType::TypeTopN);
+    for &(slot, desc) in keys {
+        let mut by = tipb::ByItem::default();
+        by.set_expr(column(slot, fields));
+        by.set_desc(desc);
+        exec.mut_top_n().mut_order_by().push(by);
+    }
+    exec.mut_top_n().set_limit(limit);
+    let mut request = dag(vec![scan(fields), exec], (0..fields.len() as u32).collect());
+    request.set_flags(482);
+    request
+}
+
+#[test]
+fn top_n_mixed_sort_and_payload() {
+    let mut name = field(FieldTypeTp::VarChar, 20, 0);
+    name.set_collate(-46);
+    name.set_charset("utf8mb4".into());
+    let fields = [
+        field(FieldTypeTp::LongLong, 20, 0),
+        name,
+        field(FieldTypeTp::LongLong, 20, 0),
+    ];
+    let input = vec![
+        vec![Datum::I64(2), Datum::Bytes(b"b".to_vec()), Datum::I64(10)],
+        vec![Datum::I64(3), Datum::Bytes(b"a".to_vec()), Datum::Null],
+        vec![Datum::I64(4), Datum::Null, Datum::I64(10)],
+        vec![Datum::I64(1), Datum::Bytes(b"a".to_vec()), Datum::I64(10)],
+    ];
+    for n in [0, 2, 4, 5] {
+        let request = ordered(&fields, &[(2, true), (1, false)], n);
+        let (store, range) = fixture_storage(&request, &input);
+        for page in [None, Some(128)] {
+            let off = execute(&request, &store, &range, page, None, false);
+            let on = execute(&request, &store, &range, page, None, true);
+            assert_eq!(on.rows, off.rows);
+            assert_eq!(on.scanned, if n == 0 { 0 } else { 4 });
+            let expected = [
+                json!([4, null, 10]),
+                json!([1, "61", 10]),
+                json!([2, "62", 10]),
+                json!([3, "61", null]),
+            ];
+            assert_eq!(on.rows, &expected[..(n as usize).min(input.len())]);
+        }
+    }
+}
+
+#[test]
+fn top_n_scan_and_handoff() {
+    let fields = [field(FieldTypeTp::LongLong, 20, 0)];
+    let input = (0..3073).map(|i| vec![Datum::I64(i)]).collect::<Vec<_>>();
+    for n in [5, 1025] {
+        let request = ordered(&fields, &[(0, true)], n);
+        for data in [&input[..], &input[..0]] {
+            let (store, range) = fixture_storage(&request, data);
+            for page in [None, Some(n), Some(n - 1)] {
+                let off = execute(&request, &store, &range, page, None, false);
+                let on = execute(&request, &store, &range, page, None, true);
+                assert_eq!(on.range, off.range);
+                assert_eq!(on.scanned, off.scanned);
+                assert_eq!(on.rows, off.rows);
+                if page.is_none() && !data.is_empty() {
+                    assert_eq!(on.rows.len(), n as usize);
+                    assert_eq!(on.rows[0], json!([3072]));
+                    assert_eq!(on.rows.last(), Some(&json!([3073 - n])));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn top_n_computed_key_is_not_payload() {
+    let fields = [
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, 0),
+    ];
+    let mut request = ordered(&fields, &[(0, false)], 3);
+    request.mut_executors()[1].mut_top_n().mut_order_by()[0].set_expr(call(
+        PlusInt,
+        column(0, &fields),
+        column(1, &fields),
+    ));
+    let input = vec![
+        vec![Datum::I64(1), Datum::I64(4)],
+        vec![Datum::I64(3), Datum::I64(-1)],
+        vec![Datum::I64(4), Datum::Null],
+        vec![Datum::I64(2), Datum::I64(9)],
+    ];
+    let (store, range) = fixture_storage(&request, &input);
+    for page in [None, Some(128)] {
+        let on = execute(&request, &store, &range, page, None, true);
+        let off = execute(&request, &store, &range, page, None, false);
+        assert_eq!(on.rows, off.rows);
+        assert_eq!(
+            on.rows,
+            vec![json!([4, null]), json!([3, -1]), json!([1, 4])]
+        );
     }
 }

@@ -151,6 +151,11 @@ pub(crate) fn needs_time_zone(ed: &tipb::Executor) -> bool {
     match ed.get_tp() {
         ExecType::TypeSelection => ed.get_selection().get_conditions().iter().any(temporal),
         ExecType::TypeProjection => ed.get_projection().get_exprs().iter().any(temporal),
+        ExecType::TypeTopN => ed
+            .get_top_n()
+            .get_order_by()
+            .iter()
+            .any(|by| temporal(by.get_expr())),
         ExecType::TypeAggregation | ExecType::TypeStreamAgg => {
             let agg = ed.get_aggregation();
             agg.get_group_by()

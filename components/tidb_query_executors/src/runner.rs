@@ -957,7 +957,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                 };
                 let grouped = match aggregate_quota.zip(statement.as_ref()) {
                     Some((quota, settings)) if count.is_none() && prepared.is_none() => {
-                        crate::tiforth_count::GroupedPlan::bind(
+                        crate::tiforth_count::BlockingPlan::bind_aggregate(
                             aggregation,
                             executor.schema(),
                             config.clone(),
@@ -1183,48 +1183,92 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     }
                 }
             }
+            // When a page cannot hold the limit, the TiKV paging protocol
+            // forwards each child batch with unchanged demand and resume key.
+            // Keep the summary slot, but there is no local sort to execute.
+            ExecType::TypeTopN
+                if aggregate_quota.is_some()
+                    && ed.get_top_n().get_partition_by().is_empty()
+                    && config
+                        .paging_size
+                        .is_some_and(|page| ed.get_top_n().get_limit() > page) =>
+            {
+                EXECUTOR_COUNT_METRICS.batch_top_n.inc();
+                engine = Engine::Host;
+                Box::new(executor.collect_summary(summary_slot_index))
+            }
             ExecType::TypeTopN => {
                 EXECUTOR_COUNT_METRICS.batch_top_n.inc();
 
-                let mut d = ed.take_top_n();
-                let order_bys = d.get_order_by().len();
-                let mut order_exprs_def = Vec::with_capacity(order_bys);
-                let mut order_is_desc = Vec::with_capacity(order_bys);
-                for mut item in d.take_order_by().into_iter() {
-                    order_exprs_def.push(item.take_expr());
-                    order_is_desc.push(item.get_desc());
-                }
-                let partition_by = d
-                    .take_partition_by()
-                    .into_iter()
-                    .map(|mut item| item.take_expr())
-                    .collect_vec();
+                let plan = match aggregate_quota.zip(statement.as_ref()) {
+                    Some((quota, settings)) if ed.get_top_n().get_partition_by().is_empty() => {
+                        crate::tiforth_count::BlockingPlan::bind_top_n(
+                            ed.get_top_n(),
+                            executor.schema(),
+                            config.clone(),
+                            settings,
+                            Arc::clone(quota),
+                            tasks,
+                            ed.get_executor_id(),
+                        )?
+                    }
+                    _ => Binding::Native("K26".into()),
+                };
+                match plan {
+                    Binding::Bound(plan) => {
+                        engine = Engine::Tiforth;
+                        #[cfg(feature = "testexport")]
+                        if let Some(watch) =
+                            crate::tiforth_projection_test::lookup(ed.get_executor_id())
+                        {
+                            watch.lock().unwrap().opens.push("top_n".into());
+                        }
+                        Box::new(
+                            plan.build(executor, ed.get_executor_id())
+                                .collect_summary(summary_slot_index),
+                        )
+                    }
+                    Binding::Native(reason) => {
+                        engine = Engine::Native(reason);
+                        let mut d = ed.take_top_n();
+                        let order_bys = d.get_order_by().len();
+                        let mut order_exprs_def = Vec::with_capacity(order_bys);
+                        let mut order_is_desc = Vec::with_capacity(order_bys);
+                        for mut item in d.take_order_by().into_iter() {
+                            order_exprs_def.push(item.take_expr());
+                            order_is_desc.push(item.get_desc());
+                        }
+                        let partition_by = d
+                            .take_partition_by()
+                            .into_iter()
+                            .map(|mut item| item.take_expr())
+                            .collect_vec();
 
-                if partition_by.is_empty() {
-                    engine = Engine::native("K27");
-                    Box::new(
-                        BatchTopNExecutor::new(
-                            config.clone(),
-                            executor,
-                            order_exprs_def,
-                            order_is_desc,
-                            d.get_limit() as usize,
-                        )?
-                        .collect_summary(summary_slot_index),
-                    )
-                } else {
-                    engine = Engine::native("K26");
-                    Box::new(
-                        BatchPartitionTopNExecutor::new(
-                            config.clone(),
-                            executor,
-                            partition_by,
-                            order_exprs_def,
-                            order_is_desc,
-                            d.get_limit() as usize,
-                        )?
-                        .collect_summary(summary_slot_index),
-                    )
+                        if partition_by.is_empty() {
+                            Box::new(
+                                BatchTopNExecutor::new(
+                                    config.clone(),
+                                    executor,
+                                    order_exprs_def,
+                                    order_is_desc,
+                                    d.get_limit() as usize,
+                                )?
+                                .collect_summary(summary_slot_index),
+                            )
+                        } else {
+                            Box::new(
+                                BatchPartitionTopNExecutor::new(
+                                    config.clone(),
+                                    executor,
+                                    partition_by,
+                                    order_exprs_def,
+                                    order_is_desc,
+                                    d.get_limit() as usize,
+                                )?
+                                .collect_summary(summary_slot_index),
+                            )
+                        }
+                    }
                 }
             }
             ExecType::TypeIndexLookUp => {

@@ -1,15 +1,20 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! TiForth grouped aggregation over a TiKV batch source. The scanner owns
-//! ranges and continuation. We stop feeding at a batch boundary and finish
+//! TiForth grouped aggregation and TopN over a TiKV batch source. The scanner
+//! owns ranges and continuation. We stop feeding at a batch boundary and finish
 //! every group in this request before returning that boundary to the runner.
 
+use codec::prelude::NumberEncoder;
 use tidb_query_datatype::{FieldTypeTp, builder::FieldTypeBuilder, expr::EvalConfig};
 use tiforth_functions::statement::StatementSettings;
 use tiforth_host_binding::{AggregateArgument, AggregateBinding, WireAggregate, bind_aggregate};
 use tiforth_operator::{
     expression_program::ExpressionConfig,
     hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggProgress},
+    ordering::{
+        NullPlacement, OrderPlan, OrderScope, SortDirection, SortKey, SortKeyType,
+        topn::{TopN, TopNCount},
+    },
     projection::Projection,
 };
 use tiforth_types::{LogicalField, LogicalSchema};
@@ -18,6 +23,10 @@ use tipb::AggFunctionMode;
 
 use super::*;
 use crate::tiforth_projection::resolved::{Binding, BoundInputs, TypedInputs};
+
+fn diagnostic(error: impl std::fmt::Display) -> Error {
+    other_err!("TiForth blocking executor: {}", error)
+}
 
 #[derive(Default)]
 struct Arguments {
@@ -30,7 +39,7 @@ impl Arguments {
         let next = self.exprs.len();
         if expr.get_tp() == ExprType::ColumnRef {
             let offset = crate::tiforth_bigint::column_offset(expr)
-                .ok_or_else(|| diagnostic("invalid aggregate column offset"))?;
+                .ok_or_else(|| diagnostic("invalid input column offset"))?;
             if let Some((_, slot)) = self.columns.iter().find(|(i, _)| *i == offset) {
                 return Ok(*slot);
             }
@@ -181,20 +190,163 @@ fn descriptor(
     ))
 }
 
-pub(crate) struct GroupedPlan {
+enum Output {
+    Groups(Option<HashAggProgress>),
+    // The native TopN hands all winners back on the final input batch.
+    // Bound the reservation by actual rows even for an enormous LIMIT.
+    TopN {
+        limit: usize,
+        rows: usize,
+        work_per_row: u64,
+    },
+}
+
+pub(crate) struct BlockingPlan {
     output: Vec<FieldType>,
     projection: Projection,
     typed: TypedInputs,
     raw: Arc<Schema>,
     input: Arc<Input>,
-    progress: Option<HashAggProgress>,
+    result: Output,
     pull: tiforth_pipeline::pull::BatchPull<HashAggError>,
     config: Arc<EvalConfig>,
     quota: Arc<MemoryQuota>,
 }
 
-impl GroupedPlan {
-    pub(crate) fn bind(
+impl BlockingPlan {
+    fn projection(inputs: &BoundInputs, memory: &HostMemory) -> Result<(Projection, Arc<Schema>)> {
+        let fields = BoundInputs::fields(&inputs.logical);
+        let outputs = inputs
+            .bound
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (format!("input_{i}"), b.clone()))
+            .collect::<Vec<_>>();
+        let projection: Projection =
+            Projection::build_bound(&outputs, inputs.logical_schema(&fields)?, memory.clone(), 0)
+                .map_err(diagnostic)?
+                .with_output_effect_order(tiforth_expression::OutputEffectOrder::RowMajor)
+                .with_config(
+                    ExpressionConfig::default()
+                        .context(inputs.statement())
+                        .diagnostics(inputs.reporter()),
+                )
+                .map_err(diagnostic)?;
+        let schema = Arc::new(
+            Projection::<broken_pipeline::traits::arrow::ArrowTypes>::bound_output_schema(&outputs)
+                .map_err(diagnostic)?,
+        );
+        Ok((projection, schema))
+    }
+
+    pub(crate) fn bind_top_n(
+        request: &tipb::TopN,
+        native: &[FieldType],
+        config: Arc<EvalConfig>,
+        settings: &StatementSettings,
+        quota: Arc<MemoryQuota>,
+        tasks: NonZeroUsize,
+        id: &str,
+    ) -> Result<Binding<Self>> {
+        let limit = request.get_limit() as usize;
+        let mut arguments = Arguments::default();
+        // Keep the original payload first. A key may reuse one of its slots
+        // or be a computed expression whose value must not escape the sort.
+        for (slot, field) in native.iter().enumerate() {
+            let mut column = Expr::default();
+            column.set_tp(ExprType::ColumnRef);
+            column
+                .mut_val()
+                .write_i64(slot as i64)
+                .map_err(diagnostic)?;
+            column.set_field_type(field.clone());
+            arguments.add(&column)?;
+        }
+        let keys = request
+            .get_order_by()
+            .iter()
+            .map(|item| Ok((arguments.add(item.get_expr())?, item.get_desc())))
+            .collect::<Result<Vec<_>>>()?;
+        if crate::tiforth_projection::resolved::requires_native_typed_value(
+            &arguments.exprs,
+            native,
+            &config,
+        ) {
+            return Ok(Binding::Native("K12".into()));
+        }
+        let inputs = match BoundInputs::bind(
+            &arguments.exprs,
+            native,
+            config.clone(),
+            settings,
+            id,
+            false,
+        )? {
+            Binding::Bound(inputs) => inputs,
+            Binding::Native(code) => return Ok(Binding::Native(code)),
+        };
+        let memory = crate::tiforth_memory::host_memory(quota.clone());
+        let (projection, schema) = Self::projection(&inputs, &memory)?;
+        // Same RU estimate as BatchTopNExecutor::process_batch_input.
+        let work_per_row = (keys.len() as u64).saturating_mul(u64::from(limit.max(2).ilog2()));
+        let order = keys
+            .into_iter()
+            .map(|(slot, desc)| SortKey {
+                slot,
+                value_type: SortKeyType::Sql(inputs.bound[slot].result_type().sql_type),
+                direction: if desc {
+                    SortDirection::Descending
+                } else {
+                    SortDirection::Ascending
+                },
+                nulls: if desc {
+                    NullPlacement::Last
+                } else {
+                    NullPlacement::First
+                },
+            })
+            .collect();
+        let bound = TopN::bind_plan(
+            schema.clone(),
+            OrderPlan {
+                order,
+                output: (0..native.len()).collect(),
+                scope: OrderScope::Global(0),
+            },
+            TopNCount::Limited(limit),
+            NonZeroUsize::new(BATCH_MAX_SIZE).unwrap(),
+            tasks,
+        )
+        .map_err(diagnostic)?;
+        let input = Arc::new(Input::new(
+            bound.input_tasks(),
+            false,
+            memory.clone(),
+            schema,
+        ));
+        let reader = input.clone();
+        let sink = bound.sink::<HashAggTypes>(memory);
+        let pull = tiforth_pipeline::pull::BatchPull::new::<HashAggTypes, _>(move |output| {
+            product::run_breaker_to(sink, reader, output)
+        });
+        Ok(Binding::Bound(Self {
+            output: native.to_vec(),
+            projection,
+            typed: inputs.typed,
+            raw: inputs.arrow,
+            input,
+            result: Output::TopN {
+                limit,
+                rows: 0,
+                work_per_row,
+            },
+            pull,
+            config,
+            quota,
+        }))
+    }
+
+    pub(crate) fn bind_aggregate(
         request: &Aggregation,
         native: &[FieldType],
         config: Arc<EvalConfig>,
@@ -232,41 +384,23 @@ impl GroupedPlan {
             Binding::Bound(inputs) => inputs,
             Binding::Native(_) => return Ok(None),
         };
-        let fields = BoundInputs::fields(&inputs.logical);
-        let outputs = inputs
+        let memory = crate::tiforth_memory::host_memory(quota.clone());
+        let (projection, schema) = Self::projection(&inputs, &memory)?;
+        let logical = inputs
             .bound
             .iter()
             .enumerate()
-            .map(|(i, b)| (format!("input_{i}"), b.clone()))
-            .collect::<Vec<_>>();
-        let memory = crate::tiforth_memory::host_memory(quota.clone());
-        let projection: Projection =
-            Projection::build_bound(&outputs, inputs.logical_schema(&fields)?, memory.clone(), 0)
-                .map_err(diagnostic)?
-                .with_output_effect_order(tiforth_expression::OutputEffectOrder::RowMajor)
-                .with_config(
-                    ExpressionConfig::default()
-                        .context(inputs.statement())
-                        .diagnostics(inputs.reporter()),
-                )
-                .map_err(diagnostic)?;
-        let schema = Arc::new(
-            Projection::<broken_pipeline::traits::arrow::ArrowTypes>::bound_output_schema(&outputs)
-                .map_err(diagnostic)?,
-        );
-        let logical = outputs
-            .iter()
-            .enumerate()
-            .map(|(i, (name, b))| LogicalField {
+            .map(|(i, b)| LogicalField {
                 id: i as u64,
-                name,
+                name: schema.field(i).name(),
                 sql_type: b.result_type().sql_type,
                 nullable: b.result_type().nullable,
             })
             .collect::<Vec<_>>();
-        let layouts = outputs
+        let layouts = inputs
+            .bound
             .iter()
-            .map(|(_, b)| b.physical_layout())
+            .map(|b| b.physical_layout())
             .collect::<Vec<_>>();
         let logical = LogicalSchema::new(&logical)
             .and_then(|s| s.with_layouts(&layouts))
@@ -302,15 +436,15 @@ impl GroupedPlan {
             typed: inputs.typed,
             raw: inputs.arrow,
             input,
-            progress,
+            result: Output::Groups(progress),
             pull,
             config,
             quota,
         }))
     }
 
-    pub(crate) fn build<Src: BatchExecutor>(self, src: Src, _id: &str) -> GroupedExec<Src> {
-        GroupedExec {
+    pub(crate) fn build<Src: BatchExecutor>(self, src: Src, _id: &str) -> BlockingExec<Src> {
+        BlockingExec {
             src,
             plan: self,
             waiter: None,
@@ -336,7 +470,22 @@ impl GroupedPlan {
             let raw =
                 RecordBatch::try_new_with_options(schema, arrays, &options).map_err(diagnostic)?;
             let projected = self.projection.project(&raw).map_err(diagnostic)?;
-            record_executor_work(ExecutorName::batch_fast_hash_aggr, rows.len() as u64);
+            match &mut self.result {
+                Output::Groups(_) => {
+                    record_executor_work(ExecutorName::batch_fast_hash_aggr, rows.len() as u64)
+                }
+                Output::TopN {
+                    limit,
+                    rows: seen,
+                    work_per_row,
+                } => {
+                    *seen = seen.saturating_add(rows.len()).min(*limit);
+                    record_executor_work(
+                        ExecutorName::batch_top_n,
+                        (rows.len() as u64).saturating_mul(*work_per_row),
+                    );
+                }
+            }
             Ok(Some(Arc::new(projected)))
         })();
         self.typed.take_warnings(warnings);
@@ -347,22 +496,22 @@ impl GroupedPlan {
     }
 }
 
-pub(crate) struct GroupedExec<Src: BatchExecutor> {
+pub(crate) struct BlockingExec<Src: BatchExecutor> {
     src: Src,
-    plan: GroupedPlan,
+    plan: BlockingPlan,
     waiter: Option<SharedResumer>,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
 }
 
-impl<Src: BatchExecutor> GroupedExec<Src> {
+impl<Src: BatchExecutor> BlockingExec<Src> {
     async fn next(&mut self) -> Result<Step> {
         poll_next(&mut self.plan.pull, &self.plan.input, BATCH_MAX_SIZE).await
     }
 
     // The runner stops on its own key/row budget even on Remain. Once
-    // that budget can fire, expose all the accumulated groups together.
-    async fn finish_page(&mut self, groups: usize) -> Result<LazyBatchColumnVec> {
+    // that budget can fire, return the complete result in a single batch.
+    async fn finish_page(&mut self, expected: usize) -> Result<LazyBatchColumnVec> {
         let mut result = LazyBatchColumnVec::empty();
         let mut charge = OwnedAllocated::new(self.plan.quota.clone());
         let mut count = 0usize;
@@ -370,12 +519,12 @@ impl<Src: BatchExecutor> GroupedExec<Src> {
             let page = match self.next().await? {
                 Step::Output(Some(page)) => page,
                 Step::Output(None) => break,
-                Step::Input(_) => return Err(diagnostic("aggregate requested input after EOF")),
+                Step::Input(_) => return Err(diagnostic("input requested after EOF")),
             };
             count = count
                 .checked_add(page.num_rows())
-                .filter(|&n| n <= groups)
-                .ok_or_else(|| diagnostic("group count exceeded at page handoff"))?;
+                .filter(|&n| n <= expected)
+                .ok_or_else(|| diagnostic("row count exceeded at page handoff"))?;
             // Pre-admit the row indices, validity and fixed-width columns;
             // Binary payloads are admitted as their pages become available.
             if result.columns_len() == 0 {
@@ -391,13 +540,13 @@ impl<Src: BatchExecutor> GroupedExec<Src> {
                     };
                     width = width
                         .checked_add(bytes + 1)
-                        .ok_or_else(|| diagnostic("group page too wide"))?;
+                        .ok_or_else(|| diagnostic("output page too wide"))?;
                 }
                 charge
                     .alloc(
-                        groups
+                        expected
                             .checked_mul(width)
-                            .ok_or_else(|| diagnostic("group page too large"))?,
+                            .ok_or_else(|| diagnostic("output page too large"))?,
                     )
                     .map_err(diagnostic)?;
             }
@@ -409,17 +558,17 @@ impl<Src: BatchExecutor> GroupedExec<Src> {
                                 .value_data()
                                 .len()
                                 .checked_mul(2)
-                                .ok_or_else(|| diagnostic("group payload too large"))?,
+                                .ok_or_else(|| diagnostic("output payload too large"))?,
                         )
                         .map_err(diagnostic)?;
                 }
             }
             let mut values = crate::tiforth_projection::output_columns(&page, &self.plan.output)?;
             if result.columns_len() == 0 {
-                result = if count == groups {
+                result = if count == expected {
                     values
                 } else {
-                    let mut dest = values.clone_empty(groups);
+                    let mut dest = values.clone_empty(expected);
                     append(&mut dest, &mut values);
                     dest
                 };
@@ -427,8 +576,8 @@ impl<Src: BatchExecutor> GroupedExec<Src> {
                 append(&mut result, &mut values);
             }
         }
-        if count != groups {
-            return Err(diagnostic("aggregate lost rows before page handoff"));
+        if count != expected {
+            return Err(diagnostic("operator lost rows before page handoff"));
         }
         Ok(result)
     }
@@ -437,6 +586,9 @@ impl<Src: BatchExecutor> GroupedExec<Src> {
         &mut self,
         warnings: &mut EvalWarnings,
     ) -> Result<(LazyBatchColumnVec, BatchExecIsDrain)> {
+        if matches!(self.plan.result, Output::TopN { limit: 0, .. }) {
+            return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain));
+        }
         let step = match self.waiter.take() {
             Some(waiter) => Step::Input(waiter),
             None => self.next().await?,
@@ -459,11 +611,15 @@ impl<Src: BatchExecutor> GroupedExec<Src> {
         let page = self
             .plan
             .project(&mut child.physical_columns, &child.logical_rows, warnings)?;
-        let budget = self.plan.progress.is_some();
+        let budget = matches!(self.plan.result, Output::Groups(Some(_)));
         self.plan.input.place(page, !budget && drained.stop());
         waiter.resume();
-        if !budget {
-            return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Remain));
+        match self.plan.result {
+            Output::TopN { rows, .. } if drained.stop() => {
+                return Ok((self.finish_page(rows).await?, BatchExecIsDrain::Drain));
+            }
+            Output::Groups(Some(_)) => {}
+            _ => return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Remain)),
         }
         // In a single-task pipeline, the next source park acknowledges
         // consumption by the sink, even for an empty selection. Never pull
@@ -471,7 +627,10 @@ impl<Src: BatchExecutor> GroupedExec<Src> {
         let Step::Input(next) = self.next().await? else {
             return Err(diagnostic("aggregate output before page close"));
         };
-        let groups = self.plan.progress.as_ref().unwrap().group_count();
+        let Output::Groups(Some(progress)) = &self.plan.result else {
+            return Err(diagnostic("missing aggregate progress"));
+        };
+        let groups = progress.group_count();
         let config = &self.plan.config;
         let end = if drained == BatchExecIsDrain::PagingDrain
             || config
@@ -502,7 +661,7 @@ fn append(dest: &mut LazyBatchColumnVec, src: &mut LazyBatchColumnVec) {
 }
 
 #[async_trait]
-impl<Src: BatchExecutor> BatchExecutor for GroupedExec<Src> {
+impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
     type StorageStats = Src::StorageStats;
 
     fn schema(&self) -> &[FieldType] {
