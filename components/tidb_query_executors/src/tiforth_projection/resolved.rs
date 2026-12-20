@@ -729,15 +729,14 @@ fn render(report: ReportedCondition<'_>) -> Option<CodecError> {
     if report == tiforth_functions::scalar::decimal_overflow() {
         return Some(CodecError::overflow("", ""));
     }
-    // CastIntAsString reports character lengths, including a leading
-    // minus sign. Both signed and unsigned decimal text fit in 20 bytes.
+    // The string cast family reports character lengths. A DATETIME(6)
+    // can take 26 characters, beyond the width of decimal integer text.
     if report.template.mysql_code == 1406 {
         let [field, len] = report.template.signed_args;
         if report.template.template_id != 1406
             || report.template.sqlstate != *b"22001"
             || !report.byte_args.is_empty()
             || !(0..len).contains(&field)
-            || len > 20
         {
             return None;
         }
@@ -1669,9 +1668,9 @@ mod render_codes {
     }
 
     #[test]
-    fn integer_string_width_renders_only_well_formed_reports() {
+    fn string_width_renders_only_well_formed_reports() {
         let mut report = literal(1406, b"22001", 1406, 1, &[]);
-        for (field, len) in [(1, 2), (0, 1), (19, 20)] {
+        for (field, len) in [(1, 2), (0, 1), (19, 20), (20, 21), (21, 26), (23, 26)] {
             report.template.signed_args = [field, len];
             assert_eq!(
                 rendered(report),
@@ -1681,7 +1680,7 @@ mod render_codes {
                 ))
             );
         }
-        for args in [[0, 0], [-1, 2], [2, 2], [5, 2], [20, 21]] {
+        for args in [[0, 0], [-1, 2], [2, 2], [5, 2]] {
             report.template.signed_args = args;
             assert!(render(report).is_none());
         }

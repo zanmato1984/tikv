@@ -129,3 +129,67 @@ fn mixed_fsp_after_time_projection() {
         }
     }
 }
+
+#[test]
+fn datetime_string_warning_width() {
+    use tidb_query_datatype::codec::mysql::Time;
+    let mut ctx = EvalContext::default();
+    let mut time = field(FieldTypeTp::DateTime, 26, 128);
+    time.set_charset("binary".into());
+    time.set_collate(63);
+    time.set_decimal(6);
+    let fields = [time];
+    let packed = Time::parse_datetime(&mut ctx, "2020-01-01 10:20:30", 0, true)
+        .unwrap()
+        .to_packed_u64(&mut ctx)
+        .unwrap();
+    // Go 455ad14a emits 1406 exactly once per truncated value.
+    for (width, expected) in [
+        (21, "2020-01-01 10:20:30.1"),
+        (23, "2020-01-01 10:20:30.123"),
+        (26, "2020-01-01 10:20:30.123456"),
+    ] {
+        let mut target = field(FieldTypeTp::VarString, width, 0);
+        target.set_charset("utf8mb4".into());
+        target.set_collate(-46);
+        target.set_decimal(-1);
+        let mut cast = Expr::default();
+        cast.set_tp(ExprType::ScalarFunc);
+        cast.set_sig(ScalarFuncSig::CastTimeAsString);
+        cast.set_field_type(target);
+        cast.mut_children().push(column(0, &fields));
+        let mut req = dag(vec![scan(&fields), project(vec![cast])], vec![0]);
+        req.set_flags(482);
+        req.set_time_zone_name("UTC".to_string());
+        let rows = vec![vec![Datum::U64(packed + 123456)]];
+        let capture = RouteCapture::new("time:1".into(), "dag".into());
+        let mut runner = fixture_runner(
+            req.clone(),
+            fixture_storage(&req, &rows),
+            TiforthOptions {
+                quota: Some(Arc::new(MemoryQuota::new(64 << 20))),
+                capture: Some(capture.clone()),
+                ..Default::default()
+            },
+        );
+        let (resp, _) = block_on(runner.handle_request()).unwrap();
+        assert!(!resp.has_error(), "{resp:?}");
+        assert_eq!(resp.get_chunks().len(), 1);
+        let mut data = resp.get_chunks()[0].get_rows_data();
+        let values = datum::decode(&mut data).unwrap();
+        assert_eq!(capture.take()[1]["engine"], "tiforth");
+        assert_eq!(values, [Datum::Bytes(expected.as_bytes().to_vec())]);
+        assert_eq!(resp.get_warning_count(), if width < 26 { 1 } else { 0 });
+        assert_eq!(resp.get_warnings().len(), usize::from(width < 26));
+        if width < 26 {
+            let [w] = resp.get_warnings() else {
+                panic!("{resp:?}")
+            };
+            assert_eq!(w.get_code(), 1406);
+            assert_eq!(
+                w.get_msg(),
+                format!("Data Too Long, field len {width}, data len 26")
+            );
+        }
+    }
+}
