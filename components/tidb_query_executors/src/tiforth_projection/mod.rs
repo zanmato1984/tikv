@@ -292,10 +292,9 @@ impl<Src: BatchExecutor> ProjectionExec<Src> {
         drained: BatchExecIsDrain,
         direct: Option<&crate::tiforth_direct::DirectPage>,
     ) -> Result<LazyBatchColumnVec> {
-        if drained == BatchExecIsDrain::PagingDrain {
-            return Err(diagnostic("paged scan in unary projection"));
-        }
-        let last = drained == BatchExecIsDrain::Drain;
+        // PagingDrain ends this fragment, but the runner needs the
+        // original drain kind to return the scanned range for resumption.
+        let last = drained.stop();
         let input: Option<Batch> = if rows.is_empty() {
             None
         } else {

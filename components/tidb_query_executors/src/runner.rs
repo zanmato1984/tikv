@@ -488,17 +488,11 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                 && project.get_tp() == ExecType::TypeProjection
                 && rest.iter().all(|exec| exec.get_tp() == ExecType::TypeLimit));
     let unpaged_quota = aggregate_quota.filter(|_| unpaged);
-    // A completed Selection pull returns physical survivor offsets from the
-    // current child batch and delegates take_scanned_range to that child.
-    // No operator state from this tree is needed to restart the next page.
-    let paged_selection = config.paging_size.is_some_and(|size| size > 0)
-        && config.max_keys_read.is_none()
-        && executor_descriptors.len() > 1
-        && executor_descriptors[1..]
-            .iter()
-            .all(|ed| ed.get_tp() == ExecType::TypeSelection);
-    let selection_quota =
-        aggregate_quota.filter(|_| linear && (!is_scanned_range_aware || paged_selection));
+    // Selection consumes each batch before returning its survivor offsets.
+    // Projection immediately hands back an equal number of materialized rows.
+    // Neither needs the source to be a plain table scan. Only the direct
+    // decoder and the warning optimization above require that narrower tree.
+    let expression_quota = tiforth.quota.as_ref();
     // A paged request resumes from the scanned range of the page it returns;
     // it runs every TiForth pipeline on one task.
     let paged = is_scanned_range_aware || config.paging_size.is_some_and(|size| size > 0);
@@ -673,7 +667,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
         executor = match ed.get_tp() {
             ExecType::TypeSelection => {
                 EXECUTOR_COUNT_METRICS.batch_selection.inc();
-                let mut reason = if paged { "K01" } else { "K03" }.into();
+                let mut reason = "switch_off".into();
                 let observer_id = ed.get_executor_id();
                 #[cfg(feature = "testexport")]
                 let observer_id = observed_stages
@@ -685,7 +679,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                 // One or two ordered integer comparisons first, then the
                 // general typed predicates through the catalog.
                 let integer =
-                    selection_quota
+                    expression_quota
                         .zip(statement.as_ref())
                         .and_then(|(quota, statement)| {
                             crate::tiforth_selection::Plan::bind_request(
@@ -695,7 +689,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                                 statement,
                             )
                         });
-                let typed = match (&integer, selection_quota.zip(statement.as_ref())) {
+                let typed = match (&integer, expression_quota.zip(statement.as_ref())) {
                     (None, Some((quota, settings))) => {
                         let desc = ed.get_selection();
                         let binding = if desc.has_child() || !desc.get_rpn_conditions().is_empty() {
@@ -753,7 +747,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     Box::new(exec.collect_summary(summary_slot_index))
                 } else {
                     // A supported native Selection owns its fallback binding.
-                    if let (Some(_), Some(statement)) = (selection_quota, &statement) {
+                    if let (Some(_), Some(statement)) = (expression_quota, &statement) {
                         if BatchSelectionExecutor::check_supported(ed.get_selection()).is_err() {
                             for expr in ed.get_selection().get_conditions() {
                                 crate::tiforth_bigint::check_integer_call(
@@ -781,9 +775,9 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeProjection => {
                 EXECUTOR_COUNT_METRICS.batch_projection.inc();
-                let mut reason = if paged { "K01" } else { "K03" }.into();
+                let mut reason = "switch_off".into();
 
-                let plan = if let (Some(quota), Some(statement)) = (unpaged_quota, &statement) {
+                let plan = if let (Some(quota), Some(statement)) = (expression_quota, &statement) {
                     if let Some(locate) = crate::tiforth_projection::BinaryLocate::inspect(
                         ed.get_projection(),
                         executor.schema(),
@@ -816,7 +810,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     .and_then(|stages| stages.get(&summary_slot_index))
                     .map(String::as_str)
                     .unwrap_or(observer_id);
-                let plan = match (plan, unpaged_quota.zip(statement.as_ref())) {
+                let plan = match (plan, expression_quota.zip(statement.as_ref())) {
                     (None, Some((quota, settings))) => {
                         let desc = ed.get_projection();
                         let binding = if desc.has_child() || !desc.get_rpn_exprs().is_empty() {
@@ -866,7 +860,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     };
                     Box::new(exec.collect_summary(summary_slot_index))
                 } else {
-                    if let (Some(_), Some(statement)) = (unpaged_quota, &statement) {
+                    if let (Some(_), Some(statement)) = (expression_quota, &statement) {
                         for expr in ed.get_projection().get_exprs() {
                             crate::tiforth_bigint::check_integer_call(
                                 expr,

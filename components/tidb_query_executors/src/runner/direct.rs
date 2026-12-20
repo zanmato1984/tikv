@@ -234,8 +234,14 @@ fn routes_use_summary_slots_and_count_only_successful_opens() {
         let records = capture.take();
         assert_eq!(records.len(), 8);
         assert_eq!(records[..4], records[4..]);
-        for (index, operator) in ["TypeTableScan", "TypeSelection", "TypeProjection", "TypeLimit"]
-            .iter().enumerate()
+        for (index, operator) in [
+            "TypeTableScan",
+            "TypeSelection",
+            "TypeProjection",
+            "TypeLimit",
+        ]
+        .iter()
+        .enumerate()
         {
             let row = &records[index];
             assert_eq!(row["host"], "tikv");
@@ -252,8 +258,7 @@ fn routes_use_summary_slots_and_count_only_successful_opens() {
             }
         }
         let mut invalid = request.clone();
-        invalid.mut_executors()[2].mut_projection().mut_exprs()[0]
-            .set_val(Vec::new());
+        invalid.mut_executors()[2].mut_projection().mut_exprs()[0].set_val(Vec::new());
         assert!(build(invalid).is_err());
         assert_eq!(capture.take(), &records[..2]);
     }
@@ -457,10 +462,8 @@ fn resolved_selection_under_projection_reads_the_runner_batches() {
     );
 }
 
-/// A paged request keeps a TiForth Projection native (runner `unpaged`), so
-/// the scan claims nothing. A root resolved Selection reads the same runner
-/// batches from the native scan columns; under a Projection both stay
-/// native.
+/// Both paged shapes delegate Selection. Under Projection the scan
+/// still supplies ordinary TiKV columns, without the direct decoder.
 #[test]
 fn paged_resolved_selection_reads_the_runner_batches_without_direct_pages() {
     let fields = fields();
@@ -495,7 +498,10 @@ fn paged_resolved_selection_reads_the_runner_batches_without_direct_pages() {
     }
     drop(watch);
     let parent = format!("{id} under a Projection");
-    let request = computed_parent(&fields, &parent, mixed_width_filter(&fields));
+    let mut request = computed_parent(&fields, &parent, mixed_width_filter(&fields));
+    let output_id = format!("{parent}/project");
+    request.mut_executors()[2].set_executor_id(output_id.clone());
+    let output = crate::tiforth_projection_test::observe(&output_id);
     let watch = crate::tiforth_projection_test::observe(&parent);
     let (native, _) = run_with(request.clone(), 1, false, paging);
     let (rows, observation) = run_with(request, 1, true, paging);
@@ -507,11 +513,16 @@ fn paged_resolved_selection_reads_the_runner_batches_without_direct_pages() {
         "{parent}: nothing claimed"
     );
     let trace = watch.trace.lock().unwrap();
-    assert!(
-        trace.child_demands.is_empty() && trace.source_pages.is_empty(),
+    assert_eq!(
+        trace.child_demands,
+        RUNNER_BATCHES,
         "{parent}: {}",
         route(&trace)
     );
+    assert!(!trace.source_pages.is_empty());
+    let projection = output.trace.lock().unwrap();
+    assert_eq!(projection.opens.len(), 1);
+    assert_eq!(projection.finishes, 1);
 }
 
 fn grouped_count_request() -> DagRequest {
@@ -863,8 +874,8 @@ fn corrupt_v1_datum_on_filtered_row_fails_direct_decode() {
 /// and the scan hands `a`, `b` and `id` over as a direct page with empty
 /// native entries; the Selection must not decode those entries for a batch
 /// above 64 rows (it once failed the batch and returned no rows). With paging
-/// the Projection stays native, nothing is claimed, and only a root Selection
-/// runs on TiForth.
+/// the scan decodes ordinary columns. Both Selection and its optional
+/// Projection parent still run on TiForth.
 #[test]
 fn bigint_comparison_under_a_projection_reads_batches_above_64_rows() {
     let pk = 2 | FieldTypeFlag::NOT_NULL.bits();
@@ -922,17 +933,16 @@ fn bigint_comparison_under_a_projection_reads_batches_above_64_rows() {
             native,
             "{id}"
         );
-        // The catalog Selection asks the scan for the runner's batches. A paged
-        // request keeps a Selection under a Projection native.
+        // The disabled and enabled runs share the same Selection probe.
         let trace = watch.trace.lock().unwrap();
-        let tiforth = paging.is_none() || !parent;
+        assert_eq!(trace.native, 1);
+        assert_eq!(trace.opens.len(), 1);
+        assert!(!trace.source_pages.is_empty(), "{id}: {}", route(&trace));
         assert_eq!(
-            !trace.source_pages.is_empty(),
-            tiforth,
+            trace.child_demands,
+            RUNNER_BATCHES,
             "{id}: {}",
             route(&trace)
         );
-        let demands: &[usize] = if tiforth { &RUNNER_BATCHES } else { &[] };
-        assert_eq!(trace.child_demands, demands, "{id}: {}", route(&trace));
     }
 }

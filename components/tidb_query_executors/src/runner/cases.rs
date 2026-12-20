@@ -333,8 +333,8 @@ fn selection_over_two_ranges(case: &Case, split: usize, enabled: bool) -> Value 
 }
 
 // A public streaming request yields an encoded result the caller may retain
-// and then drop. TiKV only admits TiForth on unary requests, so separately
-// stop its actual unary runner after encoding one internal output batch.
+// and then drop. Exercise the same lifetime on the unary runner by
+// stopping after it encodes one internal output batch.
 fn stop_selection(
     case: &Case,
     full_rows: &Value,
@@ -427,9 +427,8 @@ fn stop_selection(
     assert_eq!(retained, rows);
     assert_eq!(quota.in_use(), 0);
     let trace = watch.trace.lock().unwrap();
-    let selected = enabled && !streaming;
-    assert_eq!(trace.native, usize::from(!selected));
-    assert_eq!(trace.opens.len(), usize::from(selected));
+    assert_eq!(trace.native, usize::from(!enabled));
+    assert_eq!(trace.opens.len(), usize::from(enabled));
     json!({"rows":rows, "rows_after_close":retained, "error":terminal,
         "native":trace.native, "opens":trace.opens,
         "fields":trace.encoded_schema.iter().map(describe).collect::<Vec<_>>(),

@@ -456,7 +456,7 @@ fn select_pages(
     child: &mut BatchExecuteResult,
     mut select: impl FnMut(&mut BatchExecuteResult, bool) -> Result<()>,
 ) -> Result<()> {
-    let eof = matches!(child.is_drained, Ok(BatchExecIsDrain::Drain));
+    let eof = child.is_drained.as_ref().is_ok_and(BatchExecIsDrain::stop);
     if child.logical_rows.len() <= SELECTION_BATCH_ROWS {
         return select(child, eof);
     }
@@ -639,7 +639,7 @@ impl<Src: BatchExecutor> SelectionExec<Src> {
     fn select_batch(&mut self, child: &mut BatchExecuteResult) -> Result<()> {
         let HostInput::Single(contexts) = &mut self.input else {
             // The ordered pair owns a whole native page for both predicates.
-            let eof = matches!(child.is_drained, Ok(BatchExecIsDrain::Drain));
+            let eof = child.is_drained.as_ref().is_ok_and(BatchExecIsDrain::stop);
             return self.select(child, eof);
         };
         if child.logical_rows.len() > SELECTION_BATCH_ROWS {
