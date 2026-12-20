@@ -660,6 +660,13 @@ struct Conditions {
 }
 
 fn render(report: ReportedCondition<'_>) -> Option<CodecError> {
+    use tiforth_functions::cast::{DoubleOperator, double_arithmetic_operands};
+
+    // RealPlus::calc prints the two evaluated operands without truncation.
+    // MultiplyReal keeps the Go storage expression rendered below.
+    if let Some((DoubleOperator::Plus, [lhs, rhs])) = double_arithmetic_operands(report) {
+        return Some(CodecError::overflow("DOUBLE", format!("({lhs} + {rhs})")));
+    }
     if report == tiforth_functions::scalar::decimal_overflow() {
         return Some(CodecError::overflow("", ""));
     }
