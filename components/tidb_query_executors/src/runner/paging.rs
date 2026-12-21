@@ -1,0 +1,330 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+use super::*;
+
+#[derive(Debug, PartialEq)]
+struct Page {
+    resume: Option<tidb_query_common::storage::IntervalRange>,
+    chunks: Vec<Vec<u8>>,
+    summaries: Vec<(u64, u64)>,
+    warnings: Vec<(i32, String)>,
+}
+
+fn build(
+    request: DagRequest,
+    store: FixtureStorage,
+    range: KeyRange,
+    paging: Option<u64>,
+    max_keys_read: Option<u64>,
+    quota: Option<Arc<MemoryQuota>>,
+) -> BatchExecutorsRunner<()> {
+    BatchExecutorsRunner::from_request::<_, ApiV1>(
+        request,
+        vec![range],
+        store,
+        StubAccessor::none(),
+        Deadline::from_now(Duration::from_secs(300)),
+        1024,
+        false,
+        paging,
+        max_keys_read,
+        None,
+        Arc::new(QuotaLimiter::default()),
+        TiforthOptions {
+            selection: quota.clone(),
+            projection: quota,
+            task_count: NonZeroUsize::new(4).unwrap(),
+            ..TiforthOptions::default()
+        },
+    )
+    .unwrap()
+}
+
+fn pages(
+    request: &DagRequest,
+    input: &[Vec<Datum>],
+    enabled: bool,
+    limit: u64,
+) -> (Vec<Page>, Vec<Value>, Vec<usize>) {
+    let id = request.get_executors()[1].get_executor_id();
+    let (store, mut range) = fixture_storage(request, input);
+    let quota = Arc::new(MemoryQuota::new(64 << 20));
+    let mut pages = Vec::new();
+    let mut output = Vec::new();
+    let mut sizes = Vec::new();
+    let mut size = limit;
+    loop {
+        let watch = observe(id);
+        let mut runner = build(
+            request.clone(),
+            store.clone(),
+            range.clone(),
+            Some(size),
+            None,
+            enabled.then(|| quota.clone()),
+        );
+        let (response, resume) = block_on(runner.handle_request()).unwrap();
+        drop(runner);
+        assert_eq!(quota.in_use(), 0);
+        let trace = watch.trace.lock().unwrap();
+        assert_eq!(!trace.opens.is_empty(), enabled, "{id}");
+        if enabled {
+            assert!(!trace.source_pages.is_empty());
+            assert!(trace.source_pages.iter().all(|p| p.0 <= 64));
+        }
+        assert!(!response.has_error());
+        assert_eq!(
+            response.get_warning_count() as usize,
+            response.get_warnings().len()
+        );
+        let rows = decode(&response, 1);
+        sizes.push(rows.len());
+        output.extend(rows);
+        assert_eq!(response.get_execution_summaries().len(), 2);
+        pages.push(Page {
+            resume: resume.clone(),
+            warnings: response
+                .get_warnings()
+                .iter()
+                .map(|w| {
+                    assert!(!w.has_mysql_message());
+                    (w.get_code(), w.get_msg().to_owned())
+                })
+                .collect(),
+            chunks: response
+                .get_chunks()
+                .iter()
+                .map(|c| c.get_rows_data().to_vec())
+                .collect(),
+            summaries: response
+                .get_execution_summaries()
+                .iter()
+                .map(|s| (s.get_num_iterations(), s.get_num_produced_rows()))
+                .collect(),
+        });
+        let Some(scanned) = resume else { break };
+        assert!(scanned.upper_exclusive.as_slice() > range.get_start());
+        range.set_start(scanned.upper_exclusive);
+        size *= 2;
+    }
+    (pages, output, sizes)
+}
+
+#[test]
+fn paged_selection_matches_native_batches_and_resume_keys() {
+    let integer = field(FieldTypeTp::LongLong, 20, 0);
+    let fs = [integer.clone(), integer.clone()];
+    let unary = |sig, child| {
+        let mut expr = Expr::default();
+        expr.set_tp(ExprType::ScalarFunc);
+        expr.set_sig(sig);
+        expr.set_field_type(field(
+            FieldTypeTp::LongLong,
+            1,
+            FieldTypeFlag::BINARY.bits(),
+        ));
+        expr.mut_children().push(child);
+        expr
+    };
+    let present = unary(
+        ScalarFuncSig::UnaryNotInt,
+        unary(ScalarFuncSig::IntIsNull, column(1, &fs)),
+    );
+    let less = call(LtInt, column(0, &fs), column(1, &fs));
+    // A lazy, non-integer input must still decode the second and later
+    // predicate pages from each native batch.
+    let real = [integer, field(FieldTypeTp::Double, 22, 0)];
+    let real_present = unary(
+        ScalarFuncSig::UnaryNotInt,
+        unary(ScalarFuncSig::RealIsNull, column(1, &real)),
+    );
+    for (condition, fields) in [(present, &fs), (less, &fs), (real_present, &real)] {
+        let real_input = fields[1].get_tp() == FieldTypeTp::Double as i32;
+        let mut filter = selection(vec![condition]);
+        filter.set_executor_id("paged-selection".to_owned());
+        let request = dag(vec![scan(fields), filter], vec![0]);
+        // 128 is 32 rows into the third input batch. At low selectivity
+        // the last survivor need not be the last scanned key.
+        for (n, stride, limit) in [(200, 1, 128), (400, 1, 128), (3301, 5, 131)] {
+            let input: Vec<_> = (0..n)
+                .map(|i| {
+                    let k = if i % stride != 0 {
+                        Datum::Null
+                    } else if real_input {
+                        Datum::F64(i as f64)
+                    } else {
+                        Datum::I64(i + 1)
+                    };
+                    vec![Datum::I64(i), k]
+                })
+                .collect();
+            let expected: Vec<_> = (0..n)
+                .filter(|i| i % stride == 0)
+                .map(|i| json!([i]))
+                .collect();
+            let (native, off, sizes) = pages(&request, &input, false, limit);
+            let (selected, on, actual) = pages(&request, &input, true, limit);
+            assert!(native.iter().all(|p| p.warnings.is_empty()));
+            assert_eq!(off, expected);
+            assert_eq!(on, expected);
+            if n == 200 {
+                assert_eq!(sizes, [200]);
+            }
+            if n == 400 {
+                assert_eq!(sizes, [224, 176]);
+            }
+            assert_eq!(actual, sizes, "{n} rows");
+            assert_eq!(selected, native, "{n} rows");
+        }
+    }
+}
+
+fn cast_request(id: &str, project_cast: bool) -> DagRequest {
+    let mut text = field(FieldTypeTp::VarString, 16, FieldTypeFlag::BINARY.bits());
+    text.set_collate(63);
+    text.set_charset("binary".to_owned());
+    let fields = [field(FieldTypeTp::LongLong, 20, 0), text];
+    let mut cast = Expr::default();
+    cast.set_tp(ExprType::ScalarFunc);
+    cast.set_sig(ScalarFuncSig::CastStringAsInt);
+    cast.set_field_type(field(
+        FieldTypeTp::LongLong,
+        20,
+        FieldTypeFlag::BINARY.bits(),
+    ));
+    cast.mut_children().push(column(1, &fields));
+    let mut filter = selection(vec![cast.clone()]);
+    filter.set_executor_id(id.to_owned());
+    let mut nodes = vec![scan(&fields), filter];
+    if project_cast {
+        let mut output = project(vec![cast]);
+        output.set_executor_id(format!("{id}-output"));
+        nodes.push(output);
+    }
+    let mut request = dag(nodes, vec![0]);
+    request.set_flags(
+        (Flag::IN_SELECT_STMT | Flag::TRUNCATE_AS_WARNING | Flag::OVERFLOW_AS_WARNING).bits(),
+    );
+    request
+}
+
+fn cast_rows() -> Vec<Vec<Datum>> {
+    (0..400)
+        .map(|i| vec![Datum::I64(i), Datum::Bytes(b"1".to_vec())])
+        .collect()
+}
+
+#[test]
+fn paged_pair_never_buffers_warning_rows() {
+    let id = "paged-warning-pair";
+    let request = cast_request(id, true);
+    let mut input = cast_rows();
+    input[170][1] = Datum::Bytes(b"1x".to_vec());
+    let (store, range) = fixture_storage(&request, &input);
+    for (paging, max_keys_read) in [(None, None), (Some(128), None), (None, Some(128))] {
+        let watch = observe(id);
+        let output = observe(&format!("{id}-output"));
+        let mut runner = build(
+            request.clone(),
+            store.clone(),
+            range.clone(),
+            paging,
+            max_keys_read,
+            Some(Arc::new(MemoryQuota::new(64 << 20))),
+        );
+        let (response, resume) = block_on(runner.handle_request()).unwrap();
+        let selection = watch.trace.lock().unwrap();
+        let projection = output.trace.lock().unwrap();
+        assert_eq!(response.get_warning_count(), 2);
+        if paging.is_some() || max_keys_read.is_some() {
+            assert!(resume.is_some());
+            assert!(selection.opens.is_empty() && projection.opens.is_empty());
+            assert_eq!(decode(&response, 1).len(), 224);
+        } else {
+            assert!(resume.is_none());
+            // Positive control. Without warning batching the ordered pair
+            // must request single rows from the scan.
+            assert!(!selection.opens.is_empty() && !projection.opens.is_empty());
+            assert_eq!(selection.child_demands[0], 32);
+            assert_eq!(decode(&response, 1).len(), 400);
+        }
+    }
+}
+
+#[test]
+fn paged_selection_preserves_cross_slice_diagnostics() {
+    let id = "paged-cast";
+    let mut request = cast_request(id, false);
+    let mut input = cast_rows();
+    // The third native batch spans [96, 224), split at row 160.
+    input[110][1] = Datum::Bytes(b"1first".to_vec());
+    input[170][1] = Datum::Bytes(b"2second".to_vec());
+    let mut native = pages(&request, &input, false, 128);
+    let selected = pages(&request, &input, true, 128);
+    assert_eq!(native.2, [224, 176]);
+    assert_eq!(
+        selected.0[0].warnings,
+        [
+            (
+                1292,
+                "Truncated incorrect INTEGER value: '1first'".to_owned()
+            ),
+            (
+                1292,
+                "Truncated incorrect INTEGER value: '2second'".to_owned()
+            ),
+        ]
+    );
+    assert!(native.0[1].warnings.is_empty());
+    // TiForth tests/host-parity/host-tests/tikv/diagnostics/README.md:9.
+    // Only native warnings carry the display prefix. The enabled packet
+    // must match the Go statement verbatim.
+    for (_, message) in &mut native.0[0].warnings {
+        *message = message
+            .strip_prefix("evaluation failed: ")
+            .unwrap()
+            .to_owned();
+    }
+    assert_eq!(selected, native);
+
+    request.set_flags(0);
+    input[110][1] = Datum::Bytes(b"1".to_vec());
+    for enabled in [false, true] {
+        let watch = observe(id);
+        let (store, range) = fixture_storage(&request, &input);
+        let quota = Arc::new(MemoryQuota::new(64 << 20));
+        let mut runner = build(
+            request.clone(),
+            store,
+            range,
+            Some(128),
+            None,
+            enabled.then(|| quota.clone()),
+        );
+        let error = block_on(runner.handle_request()).unwrap_err();
+        drop(runner);
+        assert_eq!(quota.in_use(), 0);
+        let trace = watch.trace.lock().unwrap();
+        assert_eq!(!trace.opens.is_empty(), enabled);
+        if enabled {
+            // Only the second slice of the third pull failed.
+            assert_eq!(trace.child_demands, [32, 64, 128]);
+            assert_eq!(
+                trace
+                    .source_pages
+                    .iter()
+                    .map(|page| page.0)
+                    .collect::<Vec<_>>(),
+                [32, 64, 64]
+            );
+        }
+        let tidb_query_common::error::ErrorInner::Evaluate(e) = *error.0 else {
+            panic!("expected a truncation error");
+        };
+        assert_eq!(e.code(), 1292);
+        assert_eq!(
+            e.to_string(),
+            "Truncated incorrect INTEGER value: '2second'"
+        );
+    }
+}
