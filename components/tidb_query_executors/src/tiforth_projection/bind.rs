@@ -9,7 +9,6 @@ use tiforth_host_binding::{CallMetadata, HostTree, NodeBinding, NodeKind, WireFi
 use tiforth_memory::HostMemory;
 use tiforth_operator::projection::Projection as ProjectionOperator;
 use tiforth_types::{LogicalField, LogicalSchema, SqlKind};
-use tikv_util::memory::MemoryQuota;
 use tipb::{Expr, ExprType, FieldType, Projection};
 
 use crate::{
@@ -114,7 +113,7 @@ impl Plan {
     pub(crate) fn bind(
         desc: &Projection,
         input: &[FieldType],
-        quota: Arc<MemoryQuota>,
+        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
         statement: &StatementSettings,
     ) -> Option<Self> {
         if desc.get_exprs().is_empty() || desc.has_child() || !desc.get_rpn_exprs().is_empty() {
@@ -174,7 +173,7 @@ impl Plan {
             .collect::<Option<Vec<_>>>()?
             .into_iter()
             .unzip();
-        let memory = crate::tiforth_memory::host_memory(quota);
+        let memory = quota.into().host();
         let pipe = ProjectionOperator::build_bound(&outputs, logical, memory.clone(), 0).ok()?;
         let arrow = fields
             .iter()

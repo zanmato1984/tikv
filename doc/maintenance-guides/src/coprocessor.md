@@ -22,21 +22,22 @@ It is a read-heavy hot path and directly impacts query latency.
 - execute in read pool
 - collect stats and emit response
 
-### Experimental grouped COUNT memory
+### TiForth DAG execution
 
-The experimental `server.end-point-enable-tiforth-projection` option enables
-the signed BIGINT column, less-than and Boolean AND bindings in an unpaged
-unary TableScan → Projection DAG. The endpoint supplies its memory quota for
-Arrow buffers. Unsupported complete projections run on the native executor.
-The default is off.
+Set `server.end-point-enable-tiforth` when constructing the endpoint.
+The single switch replaces the independent COUNT, Selection and Projection
+settings. It applies to the entire DAG, including nested operators. The
+transitional default is off. The endpoint passes the same memory account
+to each enabled stage. `server.end-point-tiforth-task-count` controls
+parallelism independently. Scans and index lookup remain host operations.
 
-The independent, default-off `server.end-point-enable-tiforth-selection`
-option accepts a unary TableScan → Selection with one bound signed BIGINT
-less-than between columns. The native scan and result encoder retain their
-physical columns. One BP task filters the scan’s logical rows, borrows its
-survivor runs and returns their physical offsets in scan order. Its Arrow
-input and predicate buffers use the same endpoint memory quota. Unsupported
-bindings, composed DAGs and paging use native execution.
+When a non-partitioned TopN has a limit larger than this page's row
+budget, the DAG builder keeps only the summary wrapper in both arms.
+The child sees the same demand and supplies the scanned range. Record
+the host open with the slot suffix `/page-forward`, limit and page size.
+On resume, check the new page size again. An unpaged request or a page
+at least as wide as the limit opens the actual sort under the original
+slot ID. Exercise both paths in `runner/grouped.rs`.
 
 A resolved TiForth projection also checks each final field and physical
 layout against `TIKV_CARRIERS` before opening. A type allowed as an operand
@@ -52,22 +53,66 @@ adapter delivers warnings from a warning-only scan, Selection and Projection
 as batches, with Selection before Projection for each row. Reads with possible
 terminal errors keep their delivery boundary.
 
-With `server.end-point-enable-tiforth-count` (off by default), an unpaged
-unary DAG consisting of a table scan followed by hash aggregation can run
-`COUNT(k) GROUP BY k` with TiForth. The key must be a non-null signed BIGINT
-column; DISTINCT, other aggregate functions, and intermediate output channels
-stay on the native path.
+For grouped `TypeAggregation`, the runner checks `CountPlan::one_word`
+in `tiforth_resolved_count.rs`. An unpaged linear table scan with a single
+signed integer or YEAR key can use the dedicated path when one COUNT
+subtotal suffices. The general path in `tiforth_grouped.rs` handles other
+supported shapes, including multiple keys, grouping without aggregate
+calls, COUNT DISTINCT and paged execution. It projects grouping keys
+first, charges grouped work after the keys succeed, then projects any
+remaining arguments. Repeated references to one input column reuse a
+slot. A declined input retains its binding reason in the native executor's
+route record. The prepared plan is for ungrouped or ordered stream
+aggregation.
 
-The endpoint passes its existing shared `MemoryQuota` into the DAG; this is not
-the CPU/I/O limiter or a new account per request. The ordinary admission guard
-still covers the request estimate. Separately, each TiForth backing block
-reserves its bytes before physical allocation with the TiKV allocator. The
-block keeps its reservation until its final owner drops, even on another
-thread after the request completes. A refusal terminates this execution;
-only plans rejected *before selection* use the native executor. This accounts
-for TiForth's input keys, group table and Arrow output, not all TiKV scan or
-response-encoding memory.
-`tikv_coprocessor_executor_count{type="batch_tiforth_count"}` counts selections.
+For the dedicated grouped COUNT path, `run_to` in
+`tiforth_product_hash_agg.rs` opens the sink and prepares the input
+pipeline before requesting the first batch. Only lane zero waits for
+that initial batch when the CPU group matches the input lanes and has
+no continuation. Resume with the current waker and run every task in
+the group after the first delivery. An empty batch that leaves the scan
+open keeps the same lane. Check cancellation, quota refunds and upstream
+errors in `tiforth_count.rs` when changing this sequence.
+
+For a grouped AVG over raw rows, preserve the coprocessor's two output
+fields in order, unsigned count followed by sum. This applies to Partial1,
+Complete and an omitted mode. Using one final average would shift every
+subsequent output offset, including the grouping keys. See
+`AggrFnDefinitionParserAvg` and Go mockcopr's `GetPartialResult`.
+
+With paging or a scan key budget, the general path checks progress after
+the sink consumes each whole scan batch. It closes the page at the group
+or key limit, drains every group in that page, and hands the runner one
+batch and the child's scan boundary. Dropping a suffix of the results
+would lose groups because the next request resumes after all consumed
+keys. DISTINCT has request scope. For a global distinct count across
+requests, group by the distinct arguments as well and deduplicate above
+the scan. Summing page counts can double-count a value.
+
+The endpoint has two shared quotas. The read-pool guard reserves the
+request estimate and future size against `server.end-point-memory-quota`
+for both routes. Only admission failure returns region busy. TiForth
+operators share `server.end-point-tiforth-memory-quota` across DAGs,
+defaulting independently to 12.5% of available memory (minimum 500 MiB).
+Plan for both limits to be in use concurrently. The operator quota covers
+direct input values and lazy validity, gathered rows, aggregate state,
+Arrow output and buffered result reservations. Native scan storage and
+response encoding retain their own accounting.
+Each TiForth backing block reserves its bytes before physical allocation
+with the TiKV allocator. The block keeps its reservation until its final
+owner drops, even on another thread after the request completes.
+An operator quota refusal ends execution. TiKV returns code 8001 in
+`SelectResponse.Error` with the message
+`TiForth operator memory exceeded server.end-point-tiforth-memory-quota`.
+In Go TiDB at `455ad14a`, DistSQL wraps this error as `tikv:8001`. The
+MySQL protocol conversion returns 1105 with SQLSTATE HY000 and the
+original message because `ClassTiKV` has no registration for 8001.
+TiKV does not retry the request or reopen the native executor.
+These DAGs do not install a spill service.
+
+In `tikv_coprocessor_executor_count` the type
+`batch_tiforth_count` counts the dedicated path and
+`batch_tiforth_hash_agg` counts general grouped plans.
 
 ### Batched unary result merging
 
@@ -166,8 +211,11 @@ collection and finalization are in `src/coprocessor/batch.rs`.
   `IoType::ForegroundRead`. Any change that moves blocking work into or out of
   this path should be reviewed against foreground IO expectations.
 - Online config is limited but real: `Endpoint::config_manager()` exposes
-  `CopConfigManager`, which currently updates memory quota. If config scope
-  expands, update lifecycle and operational sections in this guide together.
+  `CopConfigManager`. Resizing either quota affects new reservations
+  without revoking outstanding blocks, even when the new limit is zero.
+  Inspect `tikv_coprocessor_memory_quota` for read-pool admission and
+  `tikv_coprocessor_tiforth_memory_quota` for operator allocation. Both
+  expose `capacity` and `in_use` in bytes.
 
 ## Data Model And Metadata Contracts
 

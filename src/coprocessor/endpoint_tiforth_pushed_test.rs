@@ -194,10 +194,8 @@ fn tiforth_sql_storage_requests() {
             });
             for (arm, enabled) in [("off", false), ("on", true)] {
                 let config = Config {
-                    end_point_enable_tiforth_count: enabled,
-                    end_point_enable_tiforth_projection: enabled,
+                    end_point_enable_tiforth: enabled,
                     end_point_tiforth_task_count: tiforth_test_task_count(),
-                    end_point_enable_tiforth_selection: enabled,
                     ..Config::default()
                 };
                 let endpoint = Endpoint::<RocksEngine>::new(

@@ -216,18 +216,15 @@ pub struct Config {
     #[serde(with = "perf_level_serde")]
     #[online_config(skip)]
     pub end_point_perf_level: PerfLevel,
+    /// Coprocessor request and read-pool future admission.
     pub end_point_memory_quota: ReadableSize,
-    /// Use the experimental TiForth executor for compatible unary grouped
-    /// COUNTs.
+    /// Shared across TiForth operators on this endpoint. Independent of
+    /// admission, including when either capacity is changed online.
+    pub end_point_tiforth_memory_quota: ReadableSize,
+    /// Use TiForth for DAG execution. Keep the default off until the
+    /// remaining grouped-aggregation errors are resolved.
     #[online_config(skip)]
-    pub end_point_enable_tiforth_count: bool,
-    /// Use the TiForth streaming pipe for eligible unary BIGINT projections.
-    #[online_config(skip)]
-    pub end_point_enable_tiforth_projection: bool,
-    /// Use the TiForth streaming pipe for eligible unary signed BIGINT
-    /// selections.
-    #[online_config(skip)]
-    pub end_point_enable_tiforth_selection: bool,
+    pub end_point_enable_tiforth: bool,
     /// Number of TiForth tasks one coprocessor request compiles its
     /// pipelines with. All tasks are polled inline in the request's own
     /// future; a paged request always uses one task.
@@ -365,9 +362,8 @@ impl Default for Config {
             end_point_max_bg_concurrency: None,
             end_point_perf_level: PerfLevel::Uninitialized,
             end_point_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
-            end_point_enable_tiforth_count: false,
-            end_point_enable_tiforth_projection: false,
-            end_point_enable_tiforth_selection: false,
+            end_point_tiforth_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
+            end_point_enable_tiforth: false,
             end_point_tiforth_task_count: 1,
             snap_io_max_bytes_per_sec: ReadableSize(DEFAULT_SNAP_MAX_BYTES_PER_SEC),
             snap_max_total_size: ReadableSize(0),
@@ -738,6 +734,10 @@ mod tests {
         invalid_cfg.validate().unwrap_err();
 
         assert_eq!(cfg.end_point_tiforth_task_count, 1);
+        assert_eq!(
+            cfg.end_point_tiforth_memory_quota,
+            *DEFAULT_ENDPOINT_MEMORY_QUOTA
+        );
         for count in [1, 4, tidb_query_executors::runner::MAX_TIFORTH_TASKS] {
             let mut valid_cfg = cfg.clone();
             valid_cfg.end_point_tiforth_task_count = count;

@@ -40,10 +40,9 @@ pub(super) fn pull(
         .collect();
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
-        projection: enabled.then(|| quota.clone()),
-        selection: enabled.then(|| quota.clone()),
-        count: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone()),
         task_count: crate::runner::harness_task_count(),
+        ..TiforthOptions::default()
     };
     let mut runner = try_fixture_ranges(request.clone(), store, ranges, options).unwrap();
     let mut ctx = EvalContext::new(runner.config.clone());

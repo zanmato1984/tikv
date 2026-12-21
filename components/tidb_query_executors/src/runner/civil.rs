@@ -76,14 +76,13 @@ fn mixed_fsp_after_time_projection() {
         req.set_flags(482);
         req.set_time_zone_name("UTC".into());
         for enabled in [false, true] {
-            let id = format!("mixed-fsp-{name}-{enabled}");
-            req.mut_executors()[2].set_executor_id(id.clone());
-            let watch = observe(&id);
+            let capture = RouteCapture::new(format!("{name}:1"), name.into());
             let mut runner = fixture_runner(
                 req.clone(),
                 fixture_storage(&req, &input),
                 TiforthOptions {
-                    projection: enabled.then(|| Arc::new(MemoryQuota::new(64 << 20))),
+                    quota: enabled.then(|| Arc::new(MemoryQuota::new(64 << 20))),
+                    capture: Some(capture.clone()),
                     ..Default::default()
                 },
             );
@@ -92,7 +91,8 @@ fn mixed_fsp_after_time_projection() {
             assert_eq!(resp.get_encode_type(), encoding);
             assert_eq!(resp.get_chunks().len(), 1);
             let wire = resp.get_chunks()[0].get_rows_data();
-
+            let routes = capture.take();
+            assert_eq!(routes.len(), 3);
             assert_eq!(resp.get_warning_count(), 0);
             match name {
                 "chunk" => {
@@ -113,9 +113,10 @@ fn mixed_fsp_after_time_projection() {
                     );
                 }
                 "cast" => {
-                    let trace = watch.trace.lock().unwrap();
-                    assert_eq!(trace.opens.len(), usize::from(enabled));
-                    assert_eq!(trace.native, usize::from(!enabled));
+                    assert_eq!(
+                        routes[2]["engine"],
+                        if enabled { "tiforth" } else { "native" }
+                    );
                     let mut bytes = wire;
                     let actual = datum::decode(&mut bytes).unwrap();
                     assert_eq!(
@@ -161,14 +162,13 @@ fn datetime_string_warning_width() {
         req.set_flags(482);
         req.set_time_zone_name("UTC".to_string());
         let rows = vec![vec![Datum::U64(packed + 123456)]];
-        let id = format!("datetime-width-{width}");
-        req.mut_executors()[1].set_executor_id(id.clone());
-        let watch = observe(&id);
+        let capture = RouteCapture::new("time:1".into(), "dag".into());
         let mut runner = fixture_runner(
             req.clone(),
             fixture_storage(&req, &rows),
             TiforthOptions {
-                projection: Some(Arc::new(MemoryQuota::new(64 << 20))),
+                quota: Some(Arc::new(MemoryQuota::new(64 << 20))),
+                capture: Some(capture.clone()),
                 ..Default::default()
             },
         );
@@ -177,9 +177,7 @@ fn datetime_string_warning_width() {
         assert_eq!(resp.get_chunks().len(), 1);
         let mut data = resp.get_chunks()[0].get_rows_data();
         let values = datum::decode(&mut data).unwrap();
-        let trace = watch.trace.lock().unwrap();
-        assert_eq!(trace.opens.len(), 1);
-        assert_eq!(trace.native, 0);
+        assert_eq!(capture.take()[1]["engine"], "tiforth");
         assert_eq!(values, [Datum::Bytes(expected.as_bytes().to_vec())]);
         assert_eq!(resp.get_warning_count(), if width < 26 { 1 } else { 0 });
         assert_eq!(resp.get_warnings().len(), usize::from(width < 26));

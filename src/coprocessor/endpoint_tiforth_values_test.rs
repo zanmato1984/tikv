@@ -188,11 +188,9 @@ fn tiforth_decimal_json_through_endpoint() {
     let endpoint = |enabled, quota| {
         Endpoint::<RocksEngine>::new(
             &Config {
-                end_point_enable_tiforth_projection: enabled,
+                end_point_enable_tiforth: enabled,
                 end_point_tiforth_task_count: tiforth_test_task_count(),
-                end_point_enable_tiforth_count: enabled,
-                end_point_enable_tiforth_selection: enabled,
-                end_point_memory_quota: ReadableSize(quota),
+                end_point_tiforth_memory_quota: ReadableSize(quota),
                 ..Config::default()
             },
             read_pool.handle(),
@@ -209,6 +207,7 @@ fn tiforth_decimal_json_through_endpoint() {
         let inner: SelectResponse = protobuf::parse_from_bytes(outer.get_data()).unwrap();
         assert!(!inner.has_error(), "{inner:?}");
         assert_eq!(inner.get_warning_count(), 0);
+        assert!(inner.get_warnings().is_empty());
         inner
     };
     let row_bytes = |res: &SelectResponse| {
@@ -222,8 +221,12 @@ fn tiforth_decimal_json_through_endpoint() {
     aggregate.mut_executors().pop();
     let mut stage = Executor::default();
     stage.set_tp(ExecType::TypeAggregation);
+    // Keep the old wire ID even though the enabled arm now runs HashAgg.
     stage.set_executor_id("decimal-sum-avg-native".into());
-    stage.mut_aggregation().mut_group_by().push(slot(0, &fields[0]));
+    stage
+        .mut_aggregation()
+        .mut_group_by()
+        .push(slot(0, &fields[0]));
     for kind in [ExprType::Sum, ExprType::Avg] {
         let mut call = Expr::default();
         call.set_tp(kind);
@@ -240,10 +243,11 @@ fn tiforth_decimal_json_through_endpoint() {
         let output = response(&copr, request(71, &aggregate));
         let raw = row_bytes(&output);
         let values = tidb_query_datatype::codec::datum::decode(&mut raw.as_slice()).unwrap();
+        assert_eq!(values.len(), rows.len() * 4);
         let mut groups = std::collections::BTreeMap::new();
         for output in values.chunks_exact(4) {
             let Datum::I64(key) = output[3] else {
-                panic!("expected native grouping key");
+                panic!("expected integer grouping key");
             };
             groups.insert(key, &output[..3]);
         }
@@ -254,9 +258,23 @@ fn tiforth_decimal_json_through_endpoint() {
             assert_eq!(groups[&(index as i64 + 1)], &[sum.clone(), count, sum.clone()]);
         }
         let trace = observer.trace.lock().unwrap();
-        assert!(trace.opens.is_empty());
-        assert_eq!(trace.count_native, 1);
+        if enabled {
+            assert_eq!(trace.opens, ["hash_agg"]);
+            assert_eq!(trace.finishes, 1);
+        } else {
+            assert!(trace.opens.is_empty());
+        }
+        assert_eq!(trace.native, usize::from(!enabled));
+        assert_eq!(trace.count_native, usize::from(!enabled));
         assert_eq!(trace.count_bind_attempts, 0);
+        println!(
+            "decimal-sum-avg enabled={enabled} opens={:?} native={} finishes={} groups={} wire={}",
+            trace.opens,
+            trace.native,
+            trace.finishes,
+            groups.len(),
+            hex::encode(&raw)
+        );
         assert_eq!(copr.settled_memory_quota_in_use_for_test(), 0);
     }
 
@@ -302,6 +320,7 @@ fn tiforth_decimal_json_through_endpoint() {
                 .collect();
             expected_wire.extend(encode_key(&mut EvalContext::default(), &encoded).unwrap());
         }
+        let mut native_counts = None;
         for enabled in [false, true] {
             let stages = native_selections::observe_with_projection(dag.get_executors());
             let encoder = observe(dag.get_executors().last().unwrap().get_executor_id());
@@ -342,9 +361,36 @@ fn tiforth_decimal_json_through_endpoint() {
                         "Binary"
                     ]
                 );
-                if has_predicate {
-                    assert!(projection_trace.child_demands.iter().all(|&d| d <= 2));
-                    assert!(res.get_execution_summaries()[0].get_num_produced_rows() < 6);
+            }
+            if has_predicate {
+                // Only a LIMIT directly above a scan reduces the child batch.
+                // Here each parent reads the previous stage's output.
+                let counts = res
+                    .get_execution_summaries()
+                    .iter()
+                    .map(|s| s.get_num_produced_rows())
+                    .collect::<Vec<_>>();
+                let kept = if label == "decimal_where" { 3 } else { 2 };
+                let limit_trace = encoder.trace.lock().unwrap();
+                println!(
+                    "{label}/{enabled} outputs={counts:?} scanned={:?} demands={:?} limit={:?} native={} warnings=0 errors=0",
+                    res.get_output_counts(),
+                    projection_trace.child_demands,
+                    limit_trace.opens,
+                    limit_trace.native
+                );
+                assert_eq!(res.get_output_counts(), &[6]);
+                assert_eq!(counts, [6, kept, kept, 2], "{label}/{enabled}");
+                if enabled {
+                    assert_eq!(Some(&counts), native_counts.as_ref());
+                    assert_eq!(projection_trace.child_demands, [32]);
+                    assert_eq!(limit_trace.native, 0);
+                    assert_eq!(limit_trace.opens, ["limit"]);
+                    assert_eq!(limit_trace.source_pages, [(kept as usize, true, vec![2])]);
+                } else {
+                    assert_eq!(limit_trace.native, 1);
+                    assert!(limit_trace.opens.is_empty());
+                    native_counts = Some(counts);
                 }
             }
             drop(projection_trace);
@@ -403,10 +449,16 @@ fn tiforth_decimal_json_through_endpoint() {
     assert_eq!(copr.settled_memory_quota_in_use_for_test(), 0);
 
     let quota = endpoint(true, 1 << 20);
-    let watch = observe_first_page(quota.memory_quota_for_test());
+    let watch = observe_first_page(quota.tiforth_memory_quota_for_test());
     let large = dag(72, None, None);
     let error = block_on(quota.parse_and_handle_unary_request(request(72, &large), None));
-    assert!(error_message(&error).contains("Denied"), "{error:?}");
+    assert!(!error.has_region_error() && error.get_other_error().is_empty());
+    let inner: SelectResponse = protobuf::parse_from_bytes(error.get_data()).unwrap();
+    assert_eq!(inner.get_error().get_code(), 8001);
+    assert_eq!(
+        inner.get_error().get_msg(),
+        "TiForth operator memory exceeded server.end-point-tiforth-memory-quota"
+    );
     let denial = watch.denial().expect("denial at the host Arrow allocation");
     assert_eq!((denial.site.version(), denial.site.site()), (0x8000, 0x4b11));
     assert_eq!(denial.attempts, 1);
@@ -627,8 +679,7 @@ fn tiforth_working_decimal_across_endpoint_projections() {
     let make_endpoint = |enabled| {
         Endpoint::<RocksEngine>::new(
             &Config {
-                end_point_enable_tiforth_projection: enabled,
-                end_point_enable_tiforth_selection: enabled,
+                end_point_enable_tiforth: enabled,
                 end_point_tiforth_task_count: tiforth_test_task_count(),
                 ..Config::default()
             },
@@ -1274,7 +1325,7 @@ fn tiforth_type_representatives_through_endpoint() {
             let stages = native_selections::observe_with_projection(dag.get_executors());
             let endpoint = Endpoint::<RocksEngine>::new(
                 &Config {
-                    end_point_enable_tiforth_projection: enabled,
+                    end_point_enable_tiforth: enabled,
                     end_point_tiforth_task_count: tiforth_test_task_count(),
                     end_point_memory_quota: ReadableSize(64 << 20),
                     ..Config::default()

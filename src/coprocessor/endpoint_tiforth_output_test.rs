@@ -150,7 +150,12 @@ fn tiforth_projection_outputs_through_endpoint() {
     .into_iter()
     .enumerate()
     {
-        cases.push((name, vec![slot(i + 2)], name == "double"));
+        // Keep the positive list explicit. VectorFloat32 is still input-only.
+        let writable = matches!(
+            name,
+            "datetime" | "timestamp" | "duration" | "float" | "double"
+        );
+        cases.push((name, vec![slot(i + 2)], writable));
     }
     for (label, exprs, writable) in cases {
         let expected_fields: Vec<_> = exprs
@@ -189,7 +194,7 @@ fn tiforth_projection_outputs_through_endpoint() {
             let stages = native_selections::observe_with_projection(dag.get_executors());
             let endpoint = Endpoint::<RocksEngine>::new(
                 &Config {
-                    end_point_enable_tiforth_projection: enabled,
+                    end_point_enable_tiforth: enabled,
                     end_point_tiforth_task_count: tiforth_test_task_count(),
                     end_point_memory_quota: ReadableSize(64 << 20),
                     ..Config::default()
@@ -215,7 +220,10 @@ fn tiforth_projection_outputs_through_endpoint() {
                 .flat_map(|c| c.get_rows_data().iter().copied())
                 .collect::<Vec<_>>();
             assert!(!data.is_empty(), "{label}");
-            let forwards_date = matches!(label, "date" | "mixed");
+            let flattened = matches!(
+                label,
+                "date" | "mixed" | "datetime" | "timestamp" | "duration"
+            );
             if writable {
                 let date = [
                     Datum::U64(LEAP),
@@ -254,7 +262,23 @@ fn tiforth_projection_outputs_through_endpoint() {
                         expected
                     }
                     "cast" => double(-41.0).to_vec(),
+                    "float" => double(-0.5).to_vec(),
                     "double" => double(2.75).to_vec(),
+                    "datetime" | "timestamp" => {
+                        let mut expected = vec![Datum::Null; 5];
+                        expected[0] = Datum::U64(clock);
+                        expected
+                    }
+                    "duration" => {
+                        let duration = Duration::parse(&mut ctx, "-31:30:45.001234", 6).unwrap();
+                        let mut expected = vec![Datum::Null; 5];
+                        expected[0] = if enabled {
+                            Datum::Dur(duration)
+                        } else {
+                            Datum::I64(duration.to_nanos())
+                        };
+                        expected
+                    }
                     "multiply-real" => double(7.5625).to_vec(),
                     "mixed" => date
                         .into_iter()
@@ -268,9 +292,10 @@ fn tiforth_projection_outputs_through_endpoint() {
                     expected,
                     "{label}"
                 );
-                // Native direct projection forwards the compact stored DATE.
-                // Materialized columns encode the same packed DATE as a key.
-                let wire = if forwards_date && !enabled {
+                // The native direct path forwards compact table values. A
+                // materialized time uses a packed key and a duration has its
+                // own tag instead of the table's signed nanosecond count.
+                let wire = if flattened && !enabled {
                     datum::encode_value(&mut ctx, &expected)
                 } else {
                     datum::encode_key(&mut ctx, &expected)
@@ -287,7 +312,7 @@ fn tiforth_projection_outputs_through_endpoint() {
                 expected_fields,
                 "{label}"
             );
-            if enabled && !forwards_date && label != "from_days" {
+            if enabled && !flattened && label != "from_days" {
                 assert_eq!(native.as_ref(), Some(&data), "{label}");
             } else if !enabled {
                 native = Some(data);
@@ -297,7 +322,11 @@ fn tiforth_projection_outputs_through_endpoint() {
             };
             let trace = stage.trace.lock().unwrap();
             let routed = enabled && writable;
-            assert_eq!(trace.opens.len(), usize::from(routed), "{label}: {trace:?}");
+            if routed {
+                assert_eq!(trace.opens, ["projection"], "{label}: {trace:?}");
+            } else {
+                assert!(trace.opens.is_empty(), "{label}: {trace:?}");
+            }
             assert_eq!(trace.native, usize::from(!routed), "{label}: {trace:?}");
             if enabled && !writable {
                 assert_eq!(

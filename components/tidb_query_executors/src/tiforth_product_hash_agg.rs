@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Native unary COUNT demand over the compiled product HashAgg.
+//! Native unary demand over compiled HashAgg and global TopN pipelines.
 
 use std::{num::NonZeroUsize, sync::Arc};
 
@@ -22,6 +22,7 @@ use tiforth_memory::{BitmapLayout, HostMemory, ScalarLayout, SiteId};
 use tiforth_operator::{
     aggregate::AggregateError,
     hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan},
+    ordering::OrderingError,
 };
 use tiforth_pipeline::{
     SinkProducer, SinkProducerError, SourceStageError,
@@ -35,6 +36,7 @@ use super::{Input, diagnostic};
 #[derive(Debug)]
 pub(super) enum Error {
     Operator(AggregateError),
+    Ordering(OrderingError),
     Protocol(&'static str),
     /// An operator output broke the BP protocol
     /// (`PipelineTypes::protocol_error`).
@@ -47,12 +49,19 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Operator(error) => error.fmt(f),
+            Self::Ordering(error) => error.fmt(f),
             Self::Protocol(error) => f.write_str(error),
             Self::ProtocolViolation(message) => {
                 write!(f, "operator protocol violation: {message}")
             }
             Self::Compile(error) => write!(f, "BP rejected the pipeline: {error}"),
         }
+    }
+}
+
+impl From<OrderingError> for Error {
+    fn from(error: OrderingError) -> Self {
+        Self::Ordering(error)
     }
 }
 
@@ -73,7 +82,7 @@ impl From<SinkProducerError> for Error {
 
 impl From<SourceStageError> for Error {
     fn from(_: SourceStageError) -> Self {
-        Self::Protocol("unexpected aggregate source preparation")
+        Self::Protocol("unsupported source preparation")
     }
 }
 
@@ -243,7 +252,58 @@ pub(super) async fn run_to(
     downstream: SharedSinkOp<Types>,
 ) -> Result<(), Error> {
     let sink = bound.sink::<Types>(memory)?;
-    run_breaker_to(sink, input, downstream).await
+    // The host supplies the first scan page to lane zero. Compile the feed,
+    // validate source preparation and check task shape before asking for it.
+    // After supply every input task still runs, even on a one-page request.
+    let mut first = Some(input.clone());
+    run_breaker_with(sink, input, downstream, move |group| {
+        let reader = first.take();
+        async move {
+            if let Some(reader) = reader.filter(|reader| {
+                group.num_tasks() == reader.tasks()
+                    && group.num_tasks() <= crate::tiforth_stream::MAX_TASKS
+                    && group.task().hint().kind == broken_pipeline::TaskHintType::Cpu
+                    && group.continuation().is_none()
+            }) {
+                first_demand(&reader).await?;
+            }
+            run(group).await
+        }
+    })
+    .await
+}
+
+async fn first_demand(input: &Input) -> Result<(), Error> {
+    use std::{future::poll_fn, task::Poll};
+
+    use broken_pipeline::Resumer;
+    use futures::task::AtomicWaker;
+
+    let ready = Arc::new(AtomicWaker::new());
+    let weak = Arc::downgrade(&ready);
+    let signal = Arc::new(SingleThreadResumer::default());
+    signal.add_callback(move || {
+        if let Some(ready) = weak.upgrade() {
+            ready.wake();
+        }
+    });
+    {
+        let turn = input.turn.lock().unwrap();
+        let mut slot = input.slots[*turn].lock().unwrap();
+        if *turn != 0 || !matches!(*slot, super::Slot::Empty) {
+            return Err(Error::Protocol("unexpected initial aggregate input"));
+        }
+        *slot = super::Slot::Waiting(signal.clone());
+    }
+    poll_fn(|cx| {
+        ready.register(cx.waker());
+        if signal.is_resumed() {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 pub(super) async fn run_breaker_to(
@@ -251,9 +311,21 @@ pub(super) async fn run_breaker_to(
     input: Arc<Input>,
     downstream: SharedSinkOp<Types>,
 ) -> Result<(), Error> {
+    run_breaker_with(sink, input, downstream, run).await
+}
+
+async fn run_breaker_with<F>(
+    sink: SharedSinkOp<Types>,
+    input: Arc<Input>,
+    downstream: SharedSinkOp<Types>,
+    feed_group: impl FnMut(TaskGroup<Types>) -> F,
+) -> Result<(), Error>
+where
+    F: std::future::Future<Output = Result<(), Error>>,
+{
     let tasks = input.tasks();
     let feed = Pipeline::new(
-        "TiKV HashAgg input",
+        "TiKV blocking input",
         vec![PipelineChannel::new(input, vec![])],
         sink,
     );
@@ -269,16 +341,16 @@ pub(super) async fn run_breaker_to(
                     Err(Error::Protocol("unexpected native source frontend"))
                 }
             },
-            run,
+            feed_group,
         )
         .await?;
     let output = fed
         .complete(run)
         .await?
         .into_source()
-        .ok_or(Error::Protocol("bound HashAgg has no result"))?;
+        .ok_or(Error::Protocol("bound operator has no result"))?;
     let pipeline = Pipeline::new(
-        "TiKV HashAgg result",
+        "TiKV blocking result",
         vec![PipelineChannel::new(output, vec![])],
         downstream,
     );
@@ -287,8 +359,6 @@ pub(super) async fn run_breaker_to(
 
 pub(super) async fn run_pipeline(pipeline: &Pipeline<Types>) -> Result<(), Error> {
     let compiled = compile(pipeline, 1).map_err(Error::Compile)?;
-    let [stage] = compiled.pipelinexes() else {
-        return Err(Error::Protocol("unexpected HashAgg result stage"));
-    };
-    run(stage.pipe_exec().task_group()).await
+    // TopN merges the prepared runs before its global source can emit.
+    tiforth_pipeline::feed_compiled_stages(&compiled, run).await
 }

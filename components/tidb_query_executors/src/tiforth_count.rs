@@ -36,6 +36,7 @@ use tidb_query_datatype::{
 use tidb_query_datatype::{FieldTypeTp, builder::FieldTypeBuilder};
 use tiforth_functions::aggregate::{CountArgument, CountMode};
 use tiforth_memory::HostMemory;
+#[cfg(any(test, feature = "testexport"))]
 use tikv_util::memory::MemoryQuota;
 #[cfg(test)]
 use tipb::AggFunctionMode;
@@ -51,16 +52,16 @@ const PAGE_ROWS: usize = 32;
 /// of at most this many rows.
 const COUNT_OUTPUT_ROWS: usize = BATCH_MAX_SIZE;
 
+#[path = "tiforth_grouped.rs"]
+mod grouped;
+pub(crate) use grouped::BlockingPlan;
 #[path = "tiforth_prepared_hash_agg.rs"]
 mod prepared;
 #[path = "tiforth_product_hash_agg.rs"]
 mod product;
 #[path = "tiforth_resolved_count.rs"]
 mod resolved;
-pub(crate) use prepared::{
-    PreparedHashAggPlan,
-    simple::{PreparedSimpleAggPlan, ordered_index_prefix},
-};
+pub(crate) use prepared::simple::{PreparedSimpleAggPlan, ordered_index_prefix};
 
 pub(crate) struct CountPlan {
     time_zone: tiforth_functions::cast::CivilTimeZone,
@@ -102,10 +103,11 @@ impl CountPlan {
     pub(crate) fn build<Src: BatchExecutor>(
         self,
         src: Src,
-        quota: Arc<MemoryQuota>,
+        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
         tasks: NonZeroUsize,
     ) -> Result<CountExec<Src>> {
-        let memory = crate::tiforth_memory::host_memory(quota.clone());
+        let quota = quota.into();
+        let memory = quota.host();
         let input = Arc::new(Input::new(
             tasks,
             true,
@@ -139,7 +141,7 @@ impl CountPlan {
             pull,
             direct: Default::default(),
             #[cfg(feature = "testexport")]
-            quota,
+            quota: quota.pool().clone(),
         })
     }
 }
@@ -301,7 +303,7 @@ impl Input {
 
 impl SourceOperator<HashAggTypes> for Input {
     fn name(&self) -> &str {
-        "TiKV grouped COUNT input"
+        "TiKV blocking input"
     }
 
     fn source(
@@ -388,7 +390,19 @@ async fn poll_next(
     let max_rows = NonZeroUsize::new(max_rows.max(1)).unwrap();
     let mut next = std::pin::pin!(pull.next(max_rows));
     poll_fn(|cx| match next.as_mut().poll(cx) {
-        Poll::Ready(page) => Poll::Ready(page.map(Step::Output).map_err(diagnostic)),
+        Poll::Ready(page) => Poll::Ready(page.map(Step::Output).map_err(|error| {
+            match error {
+                HashAggError::Ordering(error) => other_err!("TiForth TopN: {}", error),
+                HashAggError::Operator(tiforth_operator::aggregate::AggregateError::Distinct(
+                    tiforth_functions::aggregate::DistinctCountError::BadNumber,
+                )) => tidb_query_datatype::expr::Error::tiforth_sql_condition(
+                    8029,
+                    b"Bad Number".to_vec(),
+                )
+                .into(),
+                error => diagnostic(error),
+            }
+        })),
         Poll::Pending => match input.waiter() {
             Some(waiter) => Poll::Ready(Ok(Step::Input(waiter))),
             None => Poll::Pending,
@@ -543,6 +557,145 @@ mod tests {
                 .build(),
         );
         agg
+    }
+
+    #[test]
+    fn count_first_demand_is_single_and_uses_the_current_waker() {
+        use std::{
+            future::Future,
+            sync::atomic::{AtomicUsize, Ordering},
+            task::{Context, Wake, Waker},
+        };
+
+        #[derive(Default)]
+        struct Calls(AtomicUsize);
+        impl Wake for Calls {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        for width in [1, 4] {
+            for cancelled in [true, false] {
+                let src = MockExecutor::new(vec![key()], vec![
+                    batch(&[3, 9, 9], &[0, 1, 2], BatchExecIsDrain::Remain),
+                    batch(&[3, 9], &[0, 1], BatchExecIsDrain::Drain),
+                ]);
+                let quota = Arc::new(MemoryQuota::new(1024 * 1024));
+                let mut exec = CountPlan::bind(&agg(), src.schema())
+                    .unwrap()
+                    .build(src, quota.clone(), NonZeroUsize::new(width).unwrap())
+                    .unwrap();
+                let old = Arc::new(Calls::default());
+                let new = Arc::new(Calls::default());
+                for calls in [&old, &new] {
+                    let waker = Waker::from(calls.clone());
+                    let mut cx = Context::from_waker(&waker);
+                    let mut pull = std::pin::pin!(exec.pull.next(NonZeroUsize::MIN));
+                    assert!(pull.as_mut().poll(&mut cx).is_pending());
+                    assert!(quota.in_use() > 0);
+                    let slots = &exec.input.slots;
+                    assert_eq!(slots.len(), width);
+                    assert!(matches!(*slots[0].lock().unwrap(), Slot::Waiting(_)));
+                    assert!(slots[1..].iter().all(|s| matches!(*s.lock().unwrap(), Slot::Empty)));
+                }
+                let signal = exec.input.waiter().unwrap();
+                if cancelled {
+                    drop(exec);
+                    assert_eq!(quota.in_use(), 0);
+                    signal.resume();
+                    assert_eq!(new.0.load(Ordering::Relaxed), 0);
+                } else {
+                    // Empty and not drained. The first task will ask again.
+                    exec.input.place(None, false);
+                    signal.resume();
+                    assert_eq!(new.0.load(Ordering::Relaxed), 1);
+                    let (mut rows, _) = drain_counts(&mut exec, 32);
+                    rows.sort_unstable();
+                    assert_eq!(rows, [(3, 2), (9, 3)]);
+                    drop(exec);
+                    assert_eq!(quota.in_use(), 0);
+                }
+                assert_eq!(old.0.load(Ordering::Relaxed), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn count_first_page_error_precedes_payload_and_releases_lanes() {
+        for width in [1, 4] {
+            let mut input = batch(&[3], &[0], BatchExecIsDrain::Drain);
+            input.is_drained = Err(diagnostic("first page failure"));
+            input.physical_columns = LazyBatchColumnVec::empty();
+            let src = MockExecutor::new(vec![key()], vec![input]);
+            let quota = Arc::new(MemoryQuota::new(1024 * 1024));
+            let mut exec = CountPlan::bind(&agg(), src.schema())
+                .unwrap()
+                .build(src, quota.clone(), NonZeroUsize::new(width).unwrap())
+                .unwrap();
+            let failed = block_on(exec.next_batch(32));
+            assert!(failed.logical_rows.is_empty());
+            assert!(failed.is_drained.unwrap_err().to_string().contains("first page failure"));
+            drop(exec);
+            assert_eq!(quota.in_use(), 0);
+        }
+    }
+
+    #[test]
+    fn count_first_quota_failure_never_reads_the_source() {
+        for width in [1, 4] {
+            let mut page = batch(&[1], &[0], BatchExecIsDrain::Drain);
+            page.is_drained = Err(diagnostic("source must not be polled"));
+            let src = MockExecutor::new(vec![key()], vec![page]);
+            let quota = Arc::new(MemoryQuota::new(1));
+            let mut exec = CountPlan::bind(&agg(), src.schema())
+                .unwrap()
+                .build(src, quota.clone(), NonZeroUsize::new(width).unwrap())
+                .unwrap();
+            let failed = block_on(exec.next_batch(32));
+            assert!(failed.logical_rows.is_empty());
+            let error = failed.is_drained.unwrap_err().to_string();
+            assert!(error.contains("Denied"), "{error}");
+            assert_eq!(exec.src.results.len(), 1);
+            assert!(exec.input.waiter().is_none());
+            drop(exec);
+            assert_eq!(quota.in_use(), 0);
+        }
+    }
+
+    #[test]
+    fn count_first_empty_batches_do_not_advance_the_lane() {
+        for width in [1, 4] {
+            let mut pages = Vec::new();
+            for key in 0..=width {
+                pages.push(batch(&[], &[], BatchExecIsDrain::Remain));
+                pages.push(batch(&[key as i64], &[0], BatchExecIsDrain::Remain));
+            }
+            pages.push(batch(&[], &[], BatchExecIsDrain::Drain));
+            let src = MockExecutor::new(vec![key()], pages);
+            let quota = Arc::new(MemoryQuota::new(1024 * 1024));
+            let mut exec = CountPlan::bind(&agg(), src.schema())
+                .unwrap()
+                .build(src, quota.clone(), NonZeroUsize::new(width).unwrap())
+                .unwrap();
+            for i in 0..=width {
+                for turn in [i % width, (i + 1) % width] {
+                    let before = exec.src.results.len();
+                    let output = block_on(exec.next_batch(32));
+                    assert_eq!(exec.src.results.len(), before - 1);
+                    assert!(output.is_drained.unwrap().is_remain());
+                    assert!(output.logical_rows.is_empty());
+                    assert_eq!(*exec.input.turn.lock().unwrap(), turn);
+                }
+            }
+            let (mut rows, _) = drain_counts(&mut exec, 32);
+            rows.sort_unstable();
+            let expected: Vec<_> = (0..=width).map(|k| (k as i64, 1)).collect();
+            assert_eq!(rows, expected);
+            assert_eq!(exec.src.results.len(), 0);
+            drop(exec);
+            assert_eq!(quota.in_use(), 0);
+        }
     }
 
     #[test]

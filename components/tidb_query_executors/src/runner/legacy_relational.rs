@@ -36,10 +36,9 @@ fn execute(
         .collect();
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
-        count: None,
-        selection: enabled.then(|| quota.clone()),
-        projection: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone()),
         task_count: crate::runner::harness_task_count(),
+        ..TiforthOptions::default()
     };
     let mut runner = fixture_runner(request, fixture_storage(layout, input), options);
     let (response, resume) = block_on(runner.handle_request()).unwrap();

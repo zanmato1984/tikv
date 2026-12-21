@@ -68,7 +68,7 @@ fn dense_pages(case: &Case, quota: &Arc<MemoryQuota>, enabled: bool, stop: Dense
     let mut runner = case.runner(
         request,
         TiforthOptions {
-            projection: enabled.then(|| quota.clone()),
+            quota: enabled.then(|| quota.clone()),
             ..TiforthOptions::default()
         },
     );
@@ -150,11 +150,10 @@ fn dense_resources(case: &Case, full: &Value) -> Value {
             // The first allocation of the next batch is refused: the scan's
             // row-format decode of a claimed integer column (tiforth_direct),
             // or the projection's input copy when it claims none.
-            let message = result["error"]["message"].as_str().unwrap();
-            assert!(
-                message.contains("TiForth direct integer input: Denied")
-                    || message.contains("TiForth projection: Denied"),
-                "{message}"
+            assert_eq!(result["error"]["code"], 8001);
+            assert_eq!(
+                result["error"]["message"],
+                crate::tiforth_memory::QUOTA_MESSAGE
             );
         } else {
             assert_eq!(result["rows"], full["rows"]);
@@ -231,7 +230,7 @@ fn execute(spec: &Value) -> Value {
             let watch = observe(&id);
             let quota = Arc::new(MemoryQuota::new(64 << 20));
             let mut runner = fixture_runner(request, storage.clone(), TiforthOptions {
-                projection: enabled.then(|| quota.clone()), ..Default::default()
+                quota: enabled.then(|| quota.clone()), ..Default::default()
             });
             let (response, range) = block_on(runner.handle_request()).unwrap();
             assert!(!response.has_error() && range.is_none());

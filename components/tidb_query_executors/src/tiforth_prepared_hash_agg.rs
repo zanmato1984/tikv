@@ -19,7 +19,7 @@ use tiforth_functions::aggregate::{
 };
 use tiforth_host_binding::{AggregateArgument, AggregateBinding, WireAggregate, bind_aggregate};
 use tiforth_memory::{BitmapLayout, ScalarLayout, SiteId};
-use tiforth_operator::hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan};
+use tiforth_operator::hash_agg::{HashAggColumn, HashAggOutput};
 use tiforth_types::{
     DecimalIntermediate, DecimalIntermediateLayout, LogicalField, LogicalSchema, SqlKind, SqlType,
     mysql::FieldPurpose,
@@ -35,14 +35,12 @@ pub(super) mod simple;
 const DECIMAL_INPUT: SiteId = SiteId::host(0x4b08);
 
 pub(super) enum PreparedAggregate {
-    Hash(HashAgg),
     Scalar(tiforth_operator::scalar_agg::ScalarAgg, usize),
     Ordered(tiforth_operator::ordered_agg::OrderedAgg),
 }
 
 #[derive(Clone, Copy)]
 enum Work {
-    Hash,
     Scalar(usize),
     Ordered,
 }
@@ -50,7 +48,6 @@ enum Work {
 impl PreparedAggregate {
     fn work(&self) -> Work {
         match self {
-            Self::Hash(_) => Work::Hash,
             Self::Scalar(_, calls) => Work::Scalar(*calls),
             Self::Ordered(_) => Work::Ordered,
         }
@@ -67,8 +64,6 @@ pub(super) struct PreparedOutput {
 }
 
 const REAL_INPUT: SiteId = SiteId::host(0x4b07);
-
-pub(crate) struct PreparedHashAggPlan(PreparedOutput);
 
 pub(super) fn input_type(field: &FieldType) -> Option<SqlType> {
     let accessor = field.as_accessor();
@@ -110,179 +105,20 @@ pub(super) fn bind_descriptor(
     }
 }
 
-impl PreparedHashAggPlan {
-    pub(crate) fn bind(
-        request: &Aggregation,
-        input: &[FieldType],
-        config: Arc<EvalConfig>,
-        settings: &tiforth_functions::statement::StatementSettings,
-        tasks: NonZeroUsize,
-    ) -> Option<Self> {
-        if request.get_streamed()
-            || request.has_child()
-            || !request.get_rpn_group_by().is_empty()
-            || !request.get_rpn_agg_func().is_empty()
-            || config.paging_size.is_some()
-        {
-            return None;
-        }
-        let [key] = request.get_group_by() else {
-            return None;
-        };
-        if request.get_agg_func().is_empty() {
-            return None;
-        }
-
-        let div_precision_increment = settings.div_precision_increment;
-        let mut ctx = EvalContext::new(config);
-        let group =
-            RpnExpressionBuilder::build_from_expr_tree(key.clone(), &mut ctx, input.len()).ok()?;
-        let group_field = group.ret_field_type(input).clone();
-        input_type(&group_field)?;
-        let mut projection = vec![group];
-        let mut schema = Vec::new();
-        let mut calls = Vec::new();
-        let mut outputs = Vec::new();
-        for definition in request.get_agg_func() {
-            let function = definition.get_tp();
-            if !matches!(function, ExprType::Count | ExprType::Avg)
-                || definition.get_agg_func_mode() != AggFunctionMode::Partial1Mode
-                || definition.get_has_distinct()
-                || !definition.get_order_by().is_empty()
-                || definition.get_children().len() != 1
-            {
-                return None;
-            }
-
-            let mut fields = Vec::new();
-            let mut expressions = Vec::new();
-            AllAggrDefinitionParser.check_supported(definition).ok()?;
-            AllAggrDefinitionParser
-                .parse(
-                    definition.clone(),
-                    &mut ctx,
-                    input,
-                    &mut fields,
-                    &mut expressions,
-                )
-                .ok()?;
-            let [expression] = <[RpnExpression; 1]>::try_from(expressions).ok()?;
-            let argument_type = input_type(expression.ret_field_type(input))?;
-            let argument = projection.len();
-            let call = calls.len();
-            let aggregate = match (function, fields.as_slice()) {
-                (ExprType::Count, [count]) if count.as_accessor().tp() == FieldTypeTp::LongLong => {
-                    // The group key is input column 0.
-                    bind_descriptor(definition, argument, &[0], div_precision_increment)?
-                }
-                // The shared binding also takes AVG's Partial1 sum subtotal
-                // (`bind_aggregate`); this adapter still builds that subtotal
-                // itself and emits the count beside it.
-                (ExprType::Avg, [count, sum])
-                    if count.as_accessor().tp() == FieldTypeTp::LongLong
-                        && sum.as_accessor().tp() == FieldTypeTp::Double
-                        && argument_type.kind == SqlKind::Float64 =>
-                {
-                    outputs.push(HashAggOutput {
-                        name: format!("avg_count_{call}"),
-                        column: HashAggColumn::PartialCount(call),
-                    });
-                    AggregateCall::Real(RealAggregate {
-                        input: RealAggregateInput::Values(argument),
-                        output: RealAggregateOutput::Partial,
-                        declaration: argument_type,
-                    })
-                }
-                _ => return None,
-            };
-            projection.push(expression);
-            calls.push(aggregate);
-            outputs.push(HashAggOutput {
-                name: format!("aggregate_{call}"),
-                column: HashAggColumn::Aggregate(call),
-            });
-            schema.extend(fields);
-        }
-        schema.push(group_field);
-        outputs.push(HashAggOutput {
-            name: "key".into(),
-            column: HashAggColumn::Group(0),
-        });
-
-        let names = (0..projection.len())
-            .map(|i| format!("input_{i}"))
-            .collect::<Vec<_>>();
-        let fields = projection
-            .iter()
-            .zip(&names)
-            .enumerate()
-            .map(|(i, (expr, name))| {
-                let field = expr.ret_field_type(input);
-                Some(LogicalField {
-                    id: i as u64,
-                    name,
-                    sql_type: input_type(field)?,
-                    nullable: !field.as_accessor().flag().contains(FieldTypeFlag::NOT_NULL),
-                })
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let logical = LogicalSchema::new(&fields).ok()?;
-        let arrow_fields = (0..fields.len())
-            .map(|i| logical.arrow_field(i))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .ok()?;
-        let input = Arc::new(Schema::new(arrow_fields));
-        let aggregate = HashAgg::bind(
-            input.clone(),
-            logical,
-            HashAggPlan {
-                groups: vec![0],
-                calls,
-                outputs,
-            },
-            settings.time_zone,
-            tasks,
-            NonZeroUsize::new(PAGE_ROWS).unwrap(),
-        )
-        .ok()?;
-        Some(Self(PreparedOutput {
-            schema,
-            input,
-            projection,
-            aggregate: PreparedAggregate::Hash(aggregate),
-            tasks,
-        }))
-    }
-
-    pub(crate) fn build<Src: BatchExecutor>(
-        self,
-        config: Arc<EvalConfig>,
-        src: Src,
-        quota: Arc<MemoryQuota>,
-        _id: &str,
-    ) -> PreparedAggregateExec<Src> {
-        self.0.build(config, src, quota, _id)
-    }
-}
-
 impl PreparedOutput {
     pub(super) fn build<Src: BatchExecutor>(
         self,
         config: Arc<EvalConfig>,
         src: Src,
-        quota: Arc<MemoryQuota>,
+        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
         _id: &str,
     ) -> PreparedAggregateExec<Src> {
         let work = self.aggregate.work();
-        let memory = crate::tiforth_memory::host_memory(quota);
-        // The prepared projection charges grouped work after key evaluation.
+        let memory = quota.into().host();
         let input = Arc::new(Input::new(self.tasks, false, memory.clone(), self.input));
         let reader = input.clone();
         let pull = tiforth_pipeline::pull::BatchPull::new::<HashAggTypes, _>(|sink| async move {
             match self.aggregate {
-                PreparedAggregate::Hash(bound) => {
-                    product::run_to(bound, reader, memory, sink).await
-                }
                 PreparedAggregate::Scalar(bound, _) => {
                     let scalar = bound.sink::<HashAggTypes>(memory)?;
                     product::run_breaker_to(scalar, reader, sink).await
@@ -532,18 +368,6 @@ impl<Src: BatchExecutor> PreparedAggregateExec<Src> {
         match poll_next(pull, &self.input, scan_rows).await? {
             Step::Input(waiter) => {
                 let result = match self.work {
-                    Work::Hash => {
-                        self.src
-                            .next_batch_with_first_projected_column(BATCH_MAX_SIZE, |rows| {
-                                // Native FastHashAgg records grouped work after the key
-                                // and before evaluating aggregate arguments.
-                                record_executor_work(
-                                    ExecutorName::batch_fast_hash_aggr,
-                                    rows as u64,
-                                );
-                            })
-                            .await
-                    }
                     Work::Scalar(calls) => {
                         self.src
                             .next_batch_with_input_rows(scan_rows, |rows| {

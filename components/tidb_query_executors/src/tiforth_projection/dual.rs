@@ -20,7 +20,6 @@ use tiforth_types::{
     BatchView, LogicalField, LogicalSchema, OccurrenceSelection, RecordBatchLayout, SqlType,
     mysql::FieldPurpose,
 };
-use tikv_util::memory::MemoryQuota;
 use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
 
 use super::{
@@ -80,7 +79,7 @@ fn bind_locate(
 pub(crate) fn bind_dual_locate(
     desc: &Projection,
     input: &[FieldType],
-    quota: Arc<MemoryQuota>,
+    quota: impl Into<crate::tiforth_memory::OperatorMemory>,
     config: Arc<EvalConfig>,
     statement: &StatementSettings,
 ) -> Option<Plan> {
@@ -168,7 +167,7 @@ pub(crate) fn bind_dual_locate(
         nullable: arguments[i].nullable,
     });
     let logical = LogicalSchema::new(&fields).ok()?;
-    let memory = crate::tiforth_memory::host_memory(quota);
+    let memory = quota.into().host();
     let output = Arc::new(Schema::new(
         outputs
             .into_iter()

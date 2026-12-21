@@ -127,7 +127,7 @@ fn tiforth_json_unquote_declines_to_native() {
                 let stages = native_selections::observe_with_projection(dag.get_executors());
                 let endpoint = Endpoint::<RocksEngine>::new(
                     &Config {
-                        end_point_enable_tiforth_projection: enabled,
+                        end_point_enable_tiforth: enabled,
                         end_point_tiforth_task_count: tiforth_test_task_count(),
                         end_point_memory_quota: ReadableSize(64 << 20),
                         ..Config::default()

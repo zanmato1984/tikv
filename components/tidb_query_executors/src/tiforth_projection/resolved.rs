@@ -2,7 +2,10 @@
 
 //! Lower already-resolved tipb expressions to TiForth. Result fields are the
 //! host's wire declarations and each column refers to the actual child slot.
-use std::sync::{Arc, Mutex};
+use std::{
+    borrow::Cow,
+    sync::{Arc, Mutex},
+};
 
 use arrow_array::{
     ArrayRef, DurationNanosecondArray, Float64Array, PrimitiveArray, StructArray, UInt8Array,
@@ -29,7 +32,7 @@ use tiforth_collation::charset::CharsetCondition;
 use tiforth_expression::{BoundExpression, OutputEffectOrder};
 use tiforth_functions::{
     cast::IntegerCondition,
-    scalar::{ConditionLevel, KernelError, Scalar, SessionCapabilities},
+    scalar::{ConditionLevel, KernelError, RegistryError, Scalar, SessionCapabilities},
     statement::{StatementContext, StatementSettings},
 };
 use tiforth_host_binding::{
@@ -46,6 +49,7 @@ use tiforth_types::{
     mysql::{FieldMetadata, FieldPurpose},
     statement::ReportedCondition,
 };
+#[cfg(test)]
 use tikv_util::memory::MemoryQuota;
 use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
 
@@ -73,24 +77,44 @@ fn field_metadata(f: &FieldType, purpose: FieldPurpose) -> Result<FieldMetadata>
     declared.metadata(purpose).map_err(diagnostic)
 }
 
+/// ColumnRef is an offset. Both TiKV RPN ret_field_type and Go PBToExpr
+/// read its type from the child schema, even if a producer attached a
+/// placeholder type (e.g. Long on the name column of an index lookup).
+/// Preserve an existing expression's collation mode when its ID matches
+/// the scan column: a TableReader can carry the other framework sign.
+fn input_field<'a>(expr: &'a Expr, native: &'a [FieldType]) -> &'a FieldType {
+    let hint = expr.get_field_type();
+    if expr.get_tp() != ExprType::ColumnRef {
+        return hint;
+    }
+    let Some(field) = expr
+        .get_val()
+        .read_i64()
+        .ok()
+        .and_then(|slot| usize::try_from(slot).ok())
+        .and_then(|slot| native.get(slot))
+    else {
+        // referenced() reports malformed offsets and out-of-range slots.
+        return hint;
+    };
+    if hint.get_collate() != field.get_collate()
+        && hint.get_collate().unsigned_abs() == field.get_collate().unsigned_abs()
+        && matches!((field_type(field), field_type(hint)), (Ok(a), Ok(b))
+           if matches!((a.kind,b.kind), (SqlKind::Binary(x),SqlKind::Binary(y))
+               if x.charset_id == y.charset_id && x.collation_id == y.collation_id))
+    {
+        return hint;
+    }
+    field
+}
+
 /// The first declaration, in the expressions or the scan columns they read,
 /// that TiKV's data path does not carry.
 fn uncarried(exprs: &[Expr], native: &[FieldType]) -> Option<Decline> {
     let mut pending: Vec<&Expr> = exprs.iter().collect();
     while let Some(expr) = pending.pop() {
-        if let Err(decline) = TIKV_CARRIERS.check(&wire(expr.get_field_type())) {
+        if let Err(decline) = TIKV_CARRIERS.check(&wire(input_field(expr, native))) {
             return Some(decline);
-        }
-        if expr.get_tp() == ExprType::ColumnRef {
-            let source = expr
-                .get_val()
-                .read_i64()
-                .ok()
-                .and_then(|slot| usize::try_from(slot).ok())
-                .and_then(|slot| native.get(slot));
-            if let Some(Err(decline)) = source.map(|f| TIKV_CARRIERS.check(&wire(f))) {
-                return Some(decline);
-            }
         }
         pending.extend(expr.get_children());
     }
@@ -113,11 +137,11 @@ fn result_type(f: &FieldType) -> Result<SqlType> {
 }
 
 /// A scalar function produces its values; a column or literal supplies them.
-fn declared_type(expr: &Expr) -> Result<SqlType> {
+fn declared_type(expr: &Expr, native: &[FieldType]) -> Result<SqlType> {
     if expr.get_tp() == ExprType::ScalarFunc {
         result_type(expr.get_field_type())
     } else {
-        field_type(expr.get_field_type())
+        field_type(input_field(expr, native))
     }
 }
 
@@ -294,6 +318,35 @@ mod tests {
     }
 
     #[test]
+    fn resolve_reference_from_child_and_omitted_string_collation_from_go() {
+        let mut name = FieldType::from(FieldTypeTp::VarString);
+        name.set_flen(32);
+        let mut id = FieldType::from(FieldTypeTp::LongLong);
+        id.set_flen(20);
+        let child = [id.clone(), name.clone()];
+        let hint = FieldType::from(FieldTypeTp::Long);
+        let config = Arc::new(EvalConfig::default());
+        let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+        let mut literal = Expr::default();
+        literal.set_tp(ExprType::String);
+        literal.set_field_type(name.clone());
+        literal.set_val(b"2".to_vec());
+        let cast = call(ScalarFuncSig::CastStringAsInt, id.clone(), vec![literal]);
+        let exprs = [column(0, hint.clone()), column(1, hint), cast];
+        let bound =
+            super::BoundInputs::new(&exprs, &child, config, &settings, "placeholder", false)
+                .unwrap()
+                .unwrap();
+        assert_eq!(bound.logical[0].1, field_type(&id).unwrap());
+        name.set_collate(46);
+        assert_eq!(bound.logical[1].1, field_type(&name).unwrap());
+        name.set_collate(-46);
+        assert_ne!(bound.logical[1].1, field_type(&name).unwrap());
+        name.set_collate(-9999);
+        assert!(field_type(&name).is_err());
+    }
+
+    #[test]
     fn temporal_field_precision_matches_tikv() {
         use FieldTypeTp::{Date, DateTime, Duration, Timestamp};
 
@@ -433,8 +486,25 @@ fn typed_literal(expr: &Expr, context: &mut EvalContext) -> Result<BoundExpressi
     BoundExpression::literal(ty, scalar).map_err(|error| diagnostic(format!("{error:?}")))
 }
 
+/// Carry the first decisive binding refusal through to executor construction.
+/// No refusal is counted as a successful native open here.
+pub(crate) enum Binding<T> {
+    Bound(T),
+    Native(Cow<'static, str>),
+}
+
+impl<T> Binding<T> {
+    #[cfg(test)]
+    pub(crate) fn into_option(self) -> Option<T> {
+        match self {
+            Self::Bound(value) => Some(value),
+            Self::Native(_) => None,
+        }
+    }
+}
+
 enum LowerError {
-    CatalogDeclined,
+    CatalogDeclined(Cow<'static, str>),
     Invalid(Error),
 }
 
@@ -446,6 +516,11 @@ impl From<Error> for LowerError {
 
 type LowerResult<T> = std::result::Result<T, LowerError>;
 
+struct Lowering<'a> {
+    native: &'a [FieldType],
+    context: EvalContext,
+}
+
 /// Bind one resolved expression with the shared tree walk; a Selection
 /// condition (`predicate`) also takes the SQL truth rule.
 fn lower(
@@ -455,19 +530,19 @@ fn lower(
     id: &str,
     predicate: bool,
     statement: &StatementSettings,
-    context: &mut EvalContext,
+    lowering: &mut Lowering<'_>,
 ) -> LowerResult<BoundExpression> {
     call_declarations(expr)?;
     if let Some(sig) = unrenderable_call(expr) {
         attempt(id);
         decline_catalog_call(id, &LocalBindError::Unrenderable(sig));
-        return Err(LowerError::CatalogDeclined);
+        return Err(LowerError::CatalogDeclined("K14".into()));
     }
     let mut tree = Resolved {
         input,
         columns,
         id,
-        context,
+        lowering,
     };
     // TiKV offers no session services in a coprocessor batch.
     let services = SessionCapabilities::default();
@@ -478,7 +553,10 @@ fn lower(
     };
     bound.map_err(|error| match error {
         // `on_decline` recorded the reason: the plan stays native.
-        TreeError::Declined(_) => LowerError::CatalogDeclined,
+        TreeError::Declined(Decline::Catalog(RegistryError::Unregistered(name))) => {
+            LowerError::CatalogDeclined(format!("unregistered:{name}").into())
+        }
+        TreeError::Declined(_) => LowerError::CatalogDeclined("K15".into()),
         TreeError::Host(error) => LowerError::Invalid(error),
         // The bound call did not take its operands, or the predicate has no
         // SQL truth.
@@ -491,21 +569,21 @@ fn lower(
 /// its declaration as it converts.
 fn call_declarations(expr: &Expr) -> Result<()> {
     if expr.get_tp() == ExprType::ScalarFunc {
-        declared_type(expr)?;
+        result_type(expr.get_field_type())?;
     }
     expr.get_children().iter().try_for_each(call_declarations)
 }
 
 /// One resolved expression as the shared walk reads it: columns and literals
 /// are TiKV's leaves, and each call binds as the plan states it.
-struct Resolved<'a> {
+struct Resolved<'a, 'schema> {
     input: LogicalSchema<'a>,
     columns: &'a [(usize, SqlType)],
     id: &'a str,
-    context: &'a mut EvalContext,
+    lowering: &'a mut Lowering<'schema>,
 }
 
-impl<'a> HostTree for Resolved<'a> {
+impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
     type Node = &'a Expr;
     type Error = Error;
 
@@ -522,7 +600,7 @@ impl<'a> HostTree for Resolved<'a> {
     }
 
     fn declared(&self, expr: &'a Expr) -> WireField<'_> {
-        wire(expr.get_field_type())
+        wire(input_field(expr, self.lowering.native))
     }
 
     fn metadata(&self, expr: &'a Expr) -> CallMetadata<'_> {
@@ -530,7 +608,13 @@ impl<'a> HostTree for Resolved<'a> {
     }
 
     fn leaf(&mut self, expr: &'a Expr) -> Result<BoundExpression> {
-        leaf(expr, self.input, self.columns, self.context)
+        leaf(
+            expr,
+            self.input,
+            self.columns,
+            self.lowering.native,
+            &mut self.lowering.context,
+        )
     }
 
     fn constant_value(&self, expr: &'a Expr) -> Option<ConstantValue> {
@@ -575,9 +659,10 @@ fn leaf(
     expr: &Expr,
     input: LogicalSchema<'_>,
     columns: &[(usize, SqlType)],
+    native: &[FieldType],
     context: &mut EvalContext,
 ) -> Result<BoundExpression> {
-    let ty = declared_type(expr)?;
+    let ty = field_type(input_field(expr, native))?;
     let mut v = expr.get_val();
     match expr.get_tp() {
         ExprType::ColumnRef => {
@@ -1077,17 +1162,21 @@ fn integer_input<T: IntegerWord>(
     Ok(Arc::new(PrimitiveArray::<T>::new(values.freeze(), nulls)))
 }
 
-fn referenced(expr: &Expr, columns: &mut Vec<(usize, SqlType)>) -> Result<()> {
+fn referenced(
+    expr: &Expr,
+    native: &[FieldType],
+    columns: &mut Vec<(usize, SqlType)>,
+) -> Result<()> {
     if expr.get_tp() == ExprType::ColumnRef {
         let slot =
             usize::try_from(expr.get_val().read_i64().map_err(diagnostic)?).map_err(diagnostic)?;
-        let declared = (slot, field_type(expr.get_field_type())?);
+        let declared = (slot, field_type(input_field(expr, native))?);
         if !columns.contains(&declared) {
             columns.push(declared);
         }
     }
     for child in expr.get_children() {
-        referenced(child, columns)?;
+        referenced(child, native, columns)?;
     }
     Ok(())
 }
@@ -1209,6 +1298,7 @@ fn invalid_temporal_precision(f: &FieldType) -> bool {
 }
 
 impl BoundInputs {
+    #[cfg(test)]
     pub(crate) fn new(
         exprs: &[Expr],
         native: &[FieldType],
@@ -1217,24 +1307,28 @@ impl BoundInputs {
         id: &str,
         anchor: bool,
     ) -> Result<Option<Self>> {
-        // A declaration TiKV does not carry or a statement value TiForth
-        // cannot represent keeps the plan native.
+        Self::bind(exprs, native, config, settings, id, anchor).map(Binding::into_option)
+    }
+
+    pub(crate) fn bind(
+        exprs: &[Expr],
+        native: &[FieldType],
+        config: Arc<EvalConfig>,
+        settings: &StatementSettings,
+        id: &str,
+        anchor: bool,
+    ) -> Result<Binding<Self>> {
         if let Some(decline) = uncarried(exprs, native) {
             record_decline(id, &decline);
-            return Ok(None);
+            return Ok(Binding::Native("K11".into()));
         }
-        let statement = match StatementContext::try_from(settings.clone())
-            .map_err(|_| Decline::Statement("statement settings"))
-        {
-            Ok(context) => Arc::new(context),
-            Err(decline) => {
-                record_decline(id, &decline);
-                return Ok(None);
-            }
-        };
+        let statement = Arc::new(
+            StatementContext::try_from(settings.clone())
+                .map_err(|error| diagnostic(format!("{error:?}")))?,
+        );
         let mut columns = Vec::new();
         for expr in exprs {
-            referenced(expr, &mut columns)?;
+            referenced(expr, native, &mut columns)?;
         }
         columns.sort_by_key(|(slot, _)| *slot);
         let slots: Vec<_> = columns.iter().map(|(slot, _)| *slot).collect();
@@ -1247,19 +1341,18 @@ impl BoundInputs {
                     .ok_or_else(|| diagnostic("unknown source slot"))
             })
             .collect::<Result<_>>()?;
-        let mut logical: Vec<_> = columns.iter().zip(&fields).enumerate().map(|(i, ((slot, declared), field))| {
-            let stored = field_type(field)?;
-            // A SQL-bound expression may use a legacy collation declaration on
-            // the same byte column a newer TableReader encodes with a negative
-            // collation ID. Preserve the expression's exact registry identity
-            // while decoding the physical value with the actual child type.
-            let same_byte_column = matches!((stored.kind, declared.kind),
-                (SqlKind::Binary(a), SqlKind::Binary(b)) if a.charset_id == b.charset_id && a.collation_id == b.collation_id);
-            if stored != *declared && !same_byte_column {
-                return Err(diagnostic("column reference and scan types disagree"));
-            }
-            Ok((format!("col_{slot}_{i}"), *declared, wire(field).declared_nullable()))
-        }).collect::<Result<_>>()?;
+        let mut logical: Vec<_> = columns
+            .iter()
+            .zip(&fields)
+            .enumerate()
+            .map(|(i, ((slot, declared), field))| {
+                (
+                    format!("col_{slot}_{i}"),
+                    *declared,
+                    wire(field).declared_nullable(),
+                )
+            })
+            .collect();
         if anchor {
             // Only the row positions of the source slice cross this boundary.
             let ty = SqlType::new(SqlKind::Signed {
@@ -1285,13 +1378,16 @@ impl BoundInputs {
         let schema = LogicalSchema::new(&lf)
             .and_then(|schema| schema.with_layouts(&layouts))
             .map_err(diagnostic)?;
-        let mut context = EvalContext::new(Arc::clone(&config));
+        let mut lowering = Lowering {
+            native,
+            context: EvalContext::new(Arc::clone(&config)),
+        };
         let bound = exprs
             .iter()
             .map(|e| -> LowerResult<_> {
                 // Native TiKV separates scalar JSON truth from vector JSON
                 // truth. The common predicate has only one truth contract.
-                if anchor && matches!(declared_type(e)?.kind, SqlKind::Json(_)) {
+                if anchor && matches!(declared_type(e, native)?.kind, SqlKind::Json(_)) {
                     attempt(id);
                     return Err(diagnostic(
                         "bare JSON predicates have distinct native scalar and vector truth rules",
@@ -1305,16 +1401,16 @@ impl BoundInputs {
                     id,
                     anchor,
                     statement.settings(),
-                    &mut context,
+                    &mut lowering,
                 )
             })
             .collect::<LowerResult<Vec<_>>>();
         let bound = match bound {
             Ok(bound) => bound,
-            Err(LowerError::CatalogDeclined) => return Ok(None),
+            Err(LowerError::CatalogDeclined(reason)) => return Ok(Binding::Native(reason)),
             Err(LowerError::Invalid(error)) => return Err(error),
         };
-        if context.warnings.warning_cnt != 0 {
+        if lowering.context.warnings.warning_cnt != 0 {
             return Err(diagnostic("literal decoding requires native diagnostics"));
         }
         let arrow = (0..lf.len())
@@ -1345,12 +1441,12 @@ impl BoundInputs {
             ordered_with_child: false,
             slots,
             native: fields,
-            context,
+            context: lowering.context,
             conditions,
             #[cfg(feature = "testexport")]
             observer: crate::tiforth_projection_test::lookup(id),
         };
-        Ok(Some(Self {
+        Ok(Binding::Bound(Self {
             typed,
             arrow: Arc::new(Schema::new(arrow)),
             bound,
@@ -1442,6 +1538,7 @@ impl Plan {
             .ok_or_else(|| diagnostic("catalog declined the projection"))
     }
 
+    #[cfg(test)]
     pub(crate) fn try_bind_resolved(
         desc: &Projection,
         native: &[FieldType],
@@ -1450,9 +1547,21 @@ impl Plan {
         settings: &StatementSettings,
         id: &str,
     ) -> Result<Option<Self>> {
-        let Some(inputs) = BoundInputs::new(desc.get_exprs(), native, config, settings, id, false)?
-        else {
-            return Ok(None);
+        Self::bind_for_runner(desc, native, quota, config, settings, id).map(Binding::into_option)
+    }
+
+    pub(crate) fn bind_for_runner(
+        desc: &Projection,
+        native: &[FieldType],
+        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
+        config: Arc<EvalConfig>,
+        settings: &StatementSettings,
+        id: &str,
+    ) -> Result<Binding<Self>> {
+        let inputs = match BoundInputs::bind(desc.get_exprs(), native, config, settings, id, false)?
+        {
+            Binding::Bound(inputs) => inputs,
+            Binding::Native(reason) => return Ok(Binding::Native(reason)),
         };
         let lf = BoundInputs::fields(&inputs.logical);
         let schema = inputs.logical_schema(&lf)?;
@@ -1485,10 +1594,10 @@ impl Plan {
                 host_binding().check_output(&wire(field), expression.physical_layout())
             {
                 record_reason(id, || decline.to_string());
-                return Ok(None);
+                return Ok(Binding::Native("K11".into()));
             }
         }
-        let memory = crate::tiforth_memory::host_memory(quota);
+        let memory = quota.into().host();
         attempt(id);
         let pipe = ProjectionOperator::build_bound(&outputs, schema, memory.clone(), 0)
             .map_err(diagnostic)?
@@ -1499,7 +1608,7 @@ impl Plan {
                     .diagnostics(inputs.reporter()),
             )
             .map_err(diagnostic)?;
-        Ok(Some(Self {
+        Ok(Binding::Bound(Self {
             input: inputs.arrow,
             slots: inputs.typed.slots.clone(),
             result,

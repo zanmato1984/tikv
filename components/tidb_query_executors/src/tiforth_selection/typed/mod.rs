@@ -30,9 +30,11 @@ use tiforth_operator::{
     expression_program::ExpressionConfig,
     selection::{SelectionPipe, SelectionPlan},
 };
+#[cfg(test)]
 use tikv_util::memory::MemoryQuota;
 use tipb::{FieldType, Selection};
 
+use crate::tiforth_projection::resolved::Binding;
 use super::SELECTION_BATCH_ROWS;
 use crate::{interface::*, tiforth_stream::Fragment};
 
@@ -59,6 +61,7 @@ impl Plan {
             .ok_or_else(|| diagnostic("catalog declined the selection"))
     }
 
+    #[cfg(test)]
     pub(crate) fn try_bind_resolved(
         desc: &Selection,
         native: &[FieldType],
@@ -67,16 +70,26 @@ impl Plan {
         settings: &tiforth_functions::statement::StatementSettings,
         id: &str,
     ) -> Result<Option<Self>> {
+        Self::bind_for_runner(desc, native, quota, config, settings, id).map(Binding::into_option)
+    }
+
+    pub(crate) fn bind_for_runner(
+        desc: &Selection,
+        native: &[FieldType],
+        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
+        config: Arc<EvalConfig>,
+        settings: &tiforth_functions::statement::StatementSettings,
+        id: &str,
+    ) -> Result<Binding<Self>> {
         use crate::tiforth_projection::resolved::BoundInputs;
-        let Some(inputs) =
-            BoundInputs::new(desc.get_conditions(), native, config, settings, id, true)?
-        else {
-            return Ok(None);
+        let inputs = match BoundInputs::bind(desc.get_conditions(), native, config, settings, id, true)? {
+            Binding::Bound(inputs) => inputs,
+            Binding::Native(reason) => return Ok(Binding::Native(reason)),
         };
         let fields = BoundInputs::fields(&inputs.logical);
         let logical = inputs.logical_schema(&fields)?;
         crate::tiforth_resolved::attempt(id);
-        let memory = crate::tiforth_memory::host_memory(quota);
+        let memory = quota.into().host();
         // A page can relax a NOT NULL field that stores a NULL. Selection then
         // binds that page's physical validity.
         // A local program uses no invocation services, so it runs on any
@@ -85,7 +98,7 @@ impl Plan {
         let expression = ExpressionConfig::default()
             .context(inputs.statement())
             .diagnostics(inputs.reporter());
-        Ok(Some(Self {
+        Ok(Binding::Bound(Self {
             input: inputs.arrow,
             typed: inputs.typed,
             memory,

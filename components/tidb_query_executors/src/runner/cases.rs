@@ -16,6 +16,8 @@ use crate::tiforth_projection_test::Trace;
 mod civil;
 #[path = "count.rs"]
 mod count;
+#[path = "grouped.rs"]
+mod grouped;
 #[path = "paging.rs"]
 mod paging;
 #[path = "projection_controls.rs"]
@@ -299,7 +301,7 @@ fn selection_over_two_ranges(case: &Case, split: usize, enabled: bool) -> Value 
     right.set_start(boundary);
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
-        selection: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone()),
         ..TiforthOptions::default()
     };
     let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
@@ -335,8 +337,8 @@ fn selection_over_two_ranges(case: &Case, split: usize, enabled: bool) -> Value 
 }
 
 // A public streaming request yields an encoded result the caller may retain
-// and then drop. TiKV only admits TiForth on unary requests, so separately
-// stop its actual unary runner after encoding one internal output batch.
+// and then drop. Exercise the same lifetime on the unary runner by
+// stopping after it encodes one internal output batch.
 fn stop_selection(
     case: &Case,
     full_rows: &Value,
@@ -352,7 +354,7 @@ fn stop_selection(
     let (store, range) = fixture_storage(&request, &case.input);
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
-        selection: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone()),
         ..TiforthOptions::default()
     };
     let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
@@ -429,9 +431,8 @@ fn stop_selection(
     assert_eq!(retained, rows);
     assert_eq!(quota.in_use(), 0);
     let trace = watch.trace.lock().unwrap();
-    let selected = enabled && !streaming;
-    assert_eq!(trace.native, usize::from(!selected));
-    assert_eq!(trace.opens.len(), usize::from(selected));
+    assert_eq!(trace.native, usize::from(!enabled));
+    assert_eq!(trace.opens.len(), usize::from(enabled));
     json!({"rows":rows, "rows_after_close":retained, "error":terminal,
         "native":trace.native, "opens":trace.opens,
         "fields":trace.encoded_schema.iter().map(describe).collect::<Vec<_>>(),
@@ -463,10 +464,9 @@ fn physical_bare_scan(
     let bytes = |raw| json_datum(&Datum::Bytes(raw));
     let parsed = bytes(request.write_to_bytes().unwrap());
     let options = TiforthOptions {
-        count: enabled.then(|| quota.clone()),
-        projection: enabled.then(|| quota.clone()),
-        selection: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone()),
         task_count: crate::runner::harness_task_count(),
+        ..TiforthOptions::default()
     };
     let mut runner = fixture_runner(request, (store, range.clone()), options);
     let fields: Vec<_> = runner.out_most_executor.schema().iter().map(describe).collect();
@@ -825,7 +825,7 @@ fn paged_request_runs_one_task() {
             None,
             Arc::new(QuotaLimiter::default()),
             TiforthOptions {
-                selection: Some(quota.clone()),
+                quota: Some(quota.clone()),
                 task_count: NonZeroUsize::new(4).unwrap(),
                 ..TiforthOptions::default()
             },
@@ -882,8 +882,7 @@ fn deadline_is_checked_before_every_source_page() {
                 None,
                 Arc::new(QuotaLimiter::default()),
                 TiforthOptions {
-                    selection: enabled.then(|| quota.clone()),
-                    projection: enabled.then(|| quota.clone()),
+                    quota: enabled.then(|| quota.clone()),
                     task_count: NonZeroUsize::new(tasks).unwrap(),
                     ..TiforthOptions::default()
                 },
@@ -984,7 +983,7 @@ fn projection_imports_only_referenced_columns() {
             None,
             Arc::new(QuotaLimiter::default()),
             TiforthOptions {
-                projection: Some(quota.clone()),
+                quota: Some(quota.clone()),
                 task_count: crate::runner::harness_task_count(),
                 ..TiforthOptions::default()
             },

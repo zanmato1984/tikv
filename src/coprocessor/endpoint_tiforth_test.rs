@@ -34,7 +34,7 @@ fn tiforth_resolved_calls_through_endpoint() {
         let diagnostic = |arm: &Value| {
             !arm["error"].is_null() || !arm["warnings"].as_array().unwrap().is_empty()
         };
-        // Keep the individually switched Selection and its composed SQL control
+        // Keep the Selection and its composed SQL control
         // after the shared NEInt implementation produces normal rows.
         let parent_control = matches!(
             id,
@@ -59,12 +59,6 @@ fn tiforth_resolved_calls_through_endpoint() {
         {
             continue;
         }
-        let (count, projection, selection) = match id {
-            _ if count_control => (true, id == "count/reordered", false),
-            "locate/native_hex_result" => (false, true, false),
-            "selection/where_partial_pushdown" => (false, false, true),
-            _ => (true, true, true),
-        };
         let paired = count_control
             || child
             || catalog_fallback
@@ -99,12 +93,15 @@ fn tiforth_resolved_calls_through_endpoint() {
                 continue;
             }
             let config = Config {
-                end_point_enable_tiforth_count: enabled && count,
-                end_point_enable_tiforth_projection: enabled && projection,
+                end_point_enable_tiforth: enabled,
                 end_point_tiforth_task_count: tiforth_test_task_count(),
-                end_point_enable_tiforth_selection: enabled && selection,
                 ..Config::default()
             };
+            let sql = spec["sql_case"].as_str().unwrap_or(id);
+            let capture = tidb_query_executors::runner::RouteCapture::new(
+                format!("{sql}:1"),
+                id.to_owned(),
+            );
             let copr = Endpoint::<RocksEngine>::new(
                 &config,
                 read_pool.handle(),
@@ -112,7 +109,8 @@ fn tiforth_resolved_calls_through_endpoint() {
                 ResourceTagFactory::new_for_test(),
                 Arc::new(QuotaLimiter::default()),
                 None,
-            );
+            )
+            .with_route_capture(capture.clone());
             let mut request = coppb::Request::default();
             request
                 .mut_context()
@@ -142,6 +140,8 @@ fn tiforth_resolved_calls_through_endpoint() {
                 outer.get_region_error()
             );
             let expected = &runner[mode];
+            let routes = json!(capture.take());
+            assert_eq!(routes, expected["executor_routes"], "{id}/{mode}");
             if id == "locate/native_convert_using" && expected["phase"] == "planning_error" {
                 // The Go planner keeps CONVERT at the SQL root. This synthetic
                 // request checks that native TiKV rejects it with either setting.
@@ -150,9 +150,7 @@ fn tiforth_resolved_calls_through_endpoint() {
                 receipts.push(json!({
                     "id":format!("{id}/{mode}"), "table_id":table_id, "records":records.len(),
                     "dag_hex":spec["dag_hex"], "ranges":ranges,
-                    "config":{"count":config.end_point_enable_tiforth_count,
-                        "projection":config.end_point_enable_tiforth_projection,
-                        "selection":config.end_point_enable_tiforth_selection},
+                    "config":{"enabled":config.end_point_enable_tiforth}, "executor_routes":routes,
                     "outer_response_hex":hex::encode(outer.write_to_bytes().unwrap()),
                     "other_error":outer.get_other_error(), "packet_hex":"", "terminal":true,
                 }));
@@ -222,9 +220,7 @@ fn tiforth_resolved_calls_through_endpoint() {
             let mut receipt = json!({
                 "id":format!("{id}/{mode}"), "table_id":table_id, "records":records.len(),
                 "dag_hex":spec["dag_hex"], "ranges":ranges,
-                "config":{"count":config.end_point_enable_tiforth_count,
-                    "projection":config.end_point_enable_tiforth_projection,
-                    "selection":config.end_point_enable_tiforth_selection},
+                "config":{"enabled":config.end_point_enable_tiforth}, "executor_routes":routes,
                 "outer_response_hex":hex::encode(outer.write_to_bytes().unwrap()),
                 "packet_hex":hex::encode(outer.get_data()), "terminal":actual.has_error(),
             });
@@ -241,7 +237,11 @@ fn tiforth_resolved_calls_through_endpoint() {
                     usize::from(enabled),
                     "{id}/{mode}"
                 );
-                assert_eq!(copr.memory_quota.in_use(), 0, "{id}/{mode}");
+                assert_eq!(
+                    copr.settled_memory_quota_in_use_for_test(),
+                    0,
+                    "{id}/{mode}"
+                );
                 let original = aggregate.unwrap().get_aggregation();
                 receipt["hash_agg"] = json!({
                     "id":aggregate.unwrap().get_executor_id(),

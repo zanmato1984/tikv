@@ -16,7 +16,7 @@ use tidb_query_common::{
 use tidb_query_datatype::{
     EvalType, FieldTypeAccessor,
     codec::table::{CommonHandle, IntHandle},
-    expr::{EvalConfig, EvalContext, EvalWarnings, Flag},
+    expr::{EvalConfig, EvalContext, EvalWarnings},
 };
 use tikv_util::{
     deadline::Deadline,
@@ -62,12 +62,18 @@ struct IntermediateOutputChannel {
 /// them are polled inline in the request's own future.
 pub const MAX_TIFORTH_TASKS: usize = crate::tiforth_stream::MAX_TASKS;
 
-/// Independent opt-ins. An existing COUNT-only caller can continue to pass
-/// its optional endpoint quota to the DAG constructors.
+pub(crate) mod routes;
+pub use routes::RouteCapture;
+use routes::{Engine, Routes};
+
+use crate::{tiforth_memory::OperatorMemory, tiforth_projection::resolved::Binding};
+
+/// One endpoint decision for the entire request, including nested operators.
 pub struct TiforthOptions {
-    pub count: Option<Arc<MemoryQuota>>,
-    pub projection: Option<Arc<MemoryQuota>>,
-    pub selection: Option<Arc<MemoryQuota>>,
+    /// The shared operator quota when enabled. None selects native execution.
+    pub quota: Option<Arc<MemoryQuota>>,
+    /// Request-local replay sink. Does not affect the routing decision.
+    pub capture: Option<RouteCapture>,
     /// `server.end-point-tiforth-task-count`. A paged request, an ordered
     /// (stream) aggregation and a program that needs TiForth's ordered lane
     /// use one task.
@@ -93,18 +99,17 @@ pub(crate) fn harness_task_count() -> NonZeroUsize {
 impl Default for TiforthOptions {
     fn default() -> Self {
         Self {
-            count: None,
-            projection: None,
-            selection: None,
+            quota: None,
+            capture: None,
             task_count: NonZeroUsize::MIN,
         }
     }
 }
 
 impl From<Option<Arc<MemoryQuota>>> for TiforthOptions {
-    fn from(count: Option<Arc<MemoryQuota>>) -> Self {
+    fn from(quota: Option<Arc<MemoryQuota>>) -> Self {
         Self {
-            count,
+            quota,
             ..Self::default()
         }
     }
@@ -118,6 +123,7 @@ pub struct BatchExecutorsRunner<SS> {
     deadline: Deadline,
 
     out_most_executor: Box<dyn BatchExecutor<StorageStats = SS>>,
+    operator_memory: Option<OperatorMemory>,
 
     /// The offset of the columns need to be outputted. For example, TiDB may
     /// only needs a subset of the columns in the result so that unrelated
@@ -369,7 +375,9 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     is_scanned_range_aware: bool,
     tiforth: impl Into<TiforthOptions>,
 ) -> Result<Box<dyn BatchExecutor<StorageStats = S::Statistics>>> {
-    build_executors_with_warning_batches::<S, F>(
+    let tiforth = tiforth.into();
+    let memory = tiforth.quota.map(OperatorMemory::from);
+    let tree = build_executors_with_warning_batches::<S, F>(
         executor_descriptors,
         intermediate_output_descriptors,
         storage,
@@ -377,10 +385,13 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
         ranges,
         config,
         is_scanned_range_aware,
-        tiforth,
+        memory.as_ref(),
+        tiforth.capture,
+        tiforth.task_count,
         false,
         None,
-    )
+    );
+    OperatorMemory::finish(memory.as_ref(), tree)
 }
 
 #[allow(clippy::explicit_counter_loop)]
@@ -392,11 +403,13 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     ranges: Vec<KeyRange>,
     config: Arc<EvalConfig>,
     is_scanned_range_aware: bool,
-    tiforth: impl Into<TiforthOptions>,
+    operator_memory: Option<&OperatorMemory>,
+    capture: Option<RouteCapture>,
+    task_count: NonZeroUsize,
     allow_warning_batches: bool,
     dag_zone: Option<(&str, i64)>,
 ) -> Result<Box<dyn BatchExecutor<StorageStats = S::Statistics>>> {
-    let mut tiforth = tiforth.into();
+    let routes = Routes::new(operator_memory.is_some(), capture);
     // Keep the original HashAgg flags. Native no-key/ordered aggregation
     // has its own scan-domain proof, including forward index scans.
     let aggregate_input = executor_descriptors
@@ -441,7 +454,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     // Resolve once before enabling direct decoding. Each stage, including
     // ordered aggregation, must see the same request snapshot.
     let statement =
-        if tiforth.selection.is_some() || tiforth.projection.is_some() || tiforth.count.is_some() {
+        if operator_memory.is_some() {
             use crate::tiforth_resolved::{needs_time_zone, request_settings, statement_settings};
             let settings = if executor_descriptors.iter().any(needs_time_zone) {
                 match dag_zone {
@@ -458,7 +471,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
         } else {
             None
         };
-    let aggregate_quota = tiforth.count.clone();
+    let aggregate_quota = operator_memory;
     let linear_table = executor_descriptors.first().is_some_and(|scan| {
         scan.get_tp() == ExecType::TypeTableScan
             && scan.get_tbl_scan().get_primary_column_ids().is_empty()
@@ -481,28 +494,16 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             if select.get_tp() == ExecType::TypeSelection
                 && project.get_tp() == ExecType::TypeProjection
                 && rest.iter().all(|exec| exec.get_tp() == ExecType::TypeLimit));
-    tiforth.projection = tiforth.projection.filter(|_| unpaged);
-    tiforth.count = tiforth.count.filter(|_| unpaged);
-    // A completed Selection pull returns physical survivor offsets from the
-    // current child batch and delegates take_scanned_range to that child.
-    // No operator state from this tree is needed to restart the next page.
-    let paged_selection = config.paging_size.is_some_and(|size| size > 0)
-        && config.max_keys_read.is_none()
-        && executor_descriptors.len() > 1
-        && executor_descriptors[1..]
-            .iter()
-            .all(|ed| ed.get_tp() == ExecType::TypeSelection);
-    tiforth.selection = tiforth
-        .selection
-        .filter(|_| linear && (!is_scanned_range_aware || paged_selection));
+    let unpaged_quota = aggregate_quota.filter(|_| unpaged);
+    // Selection consumes each batch before returning its survivor offsets.
+    // Projection immediately hands back an equal number of materialized rows.
+    // Neither needs the source to be a plain table scan. Only the direct
+    // decoder and the warning optimization above require that narrower tree.
+    let expression_quota = operator_memory;
     // A paged request resumes from the scanned range of the page it returns;
     // it runs every TiForth pipeline on one task.
     let paged = is_scanned_range_aware || config.paging_size.is_some_and(|size| size > 0);
-    let tasks = if paged {
-        NonZeroUsize::MIN
-    } else {
-        tiforth.task_count
-    };
+    let tasks = if paged { NonZeroUsize::MIN } else { task_count };
     #[cfg(feature = "testexport")]
     let observed_stages =
         crate::tiforth_projection_test::native_selections::lookup(&executor_descriptors);
@@ -510,10 +511,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     // The scan decodes the integer columns of an all-TiForth chain straight
     // from the row format (tiforth_direct). Only a TiForth Projection or
     // grouped COUNT ends such a chain.
-    let direct = tiforth
-        .projection
-        .as_ref()
-        .or(tiforth.count.as_ref())
+    let direct = unpaged_quota
         .filter(|_| linear_table && statement.is_some())
         .map(|quota| {
             (
@@ -530,7 +528,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     // Limit executor use this flag to check if its src is table/index scan.
     // Performance enhancement for plan like: limit 1 -> table/index scan.
     let mut is_src_scan_executor = true;
-    let mut bounded_tiforth_child = false;
     let mut upstream_reports = false;
     let mut selection_warnings = None;
 
@@ -561,7 +558,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                         descriptor.get_desc(),
                         is_scanned_range_aware,
                         primary_prefix_column_ids,
-                        handle.sink(crate::tiforth_memory::host_memory(quota.clone())),
+                        handle.sink(quota.host()),
                     )?
                     .collect_summary(summary_slot_index),
                 )
@@ -621,6 +618,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
         }
     };
 
+    routes.scan(summary_slot_index, first_ed.get_tp());
     let scan_schema = direct.as_ref().map(|_| executor.schema().to_vec());
     let mut chain = direct.map(|(handle, _)| crate::tiforth_direct::DirectChain::new(handle));
 
@@ -646,7 +644,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             if summary_slot_index + 1 != executors_len || aggregate_input != Some(ordered) {
                 return None;
             }
-            let quota = aggregate_quota.as_ref()?.clone();
+            let quota = aggregate_quota?.clone();
             let plan = crate::tiforth_count::PreparedSimpleAggPlan::bind(
                 ed.get_aggregation(),
                 executor.schema(),
@@ -658,7 +656,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             Some((quota, plan))
         };
 
-        let mut bounded_tiforth_output = false;
         // Whether this stage was offered to the direct integer chain.
         let mut direct_stage = false;
         let stage_tp = ed.get_tp();
@@ -669,9 +666,11 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             // Blocking operators finish their input before downstream evaluation.
             upstream_reports = false;
         }
+        let engine;
         executor = match ed.get_tp() {
             ExecType::TypeSelection => {
                 EXECUTOR_COUNT_METRICS.batch_selection.inc();
+                let mut reason = "switch_off".into();
                 let observer_id = ed.get_executor_id();
                 #[cfg(feature = "testexport")]
                 let observer_id = observed_stages
@@ -682,39 +681,50 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
 
                 // One or two ordered integer comparisons first, then the
                 // general typed predicates through the catalog.
-                let integer = tiforth.selection.as_ref().zip(statement.as_ref()).and_then(
-                    |(quota, statement)| {
-                        crate::tiforth_selection::Plan::bind_request(
-                            ed.get_selection(),
-                            executor.schema(),
-                            quota.clone(),
-                            statement,
-                        )
-                    },
-                );
-                let typed = match (&integer, tiforth.selection.as_ref().zip(statement.as_ref())) {
-                    (None, Some((quota, settings)))
-                        if !ed.get_selection().has_child()
-                            && ed.get_selection().get_rpn_conditions().is_empty()
-                            && !crate::tiforth_projection::resolved::requires_native_typed_value(
-                                ed.get_selection().get_conditions(),
+                let integer =
+                    expression_quota
+                        .zip(statement.as_ref())
+                        .and_then(|(quota, statement)| {
+                            crate::tiforth_selection::Plan::bind_request(
+                                ed.get_selection(),
                                 executor.schema(),
-                                &config,
-                            ) =>
-                    {
-                        crate::tiforth_selection::typed::Plan::try_bind_resolved(
-                            ed.get_selection(),
+                                quota.clone(),
+                                statement,
+                            )
+                        });
+                let typed = match (&integer, expression_quota.zip(statement.as_ref())) {
+                    (None, Some((quota, settings))) => {
+                        let desc = ed.get_selection();
+                        let binding = if desc.has_child() || !desc.get_rpn_conditions().is_empty() {
+                            Binding::Native("K28".into())
+                        } else if crate::tiforth_projection::resolved::requires_native_typed_value(
+                            desc.get_conditions(),
                             executor.schema(),
-                            quota.clone(),
-                            config.clone(),
-                            settings,
-                            observer_id,
-                        )?
+                            &config,
+                        ) {
+                            Binding::Native("K12".into())
+                        } else {
+                            crate::tiforth_selection::typed::Plan::bind_for_runner(
+                                desc,
+                                executor.schema(),
+                                quota.clone(),
+                                config.clone(),
+                                settings,
+                                observer_id,
+                            )?
+                        };
+                        match binding {
+                            Binding::Bound(plan) => Some(plan),
+                            Binding::Native(code) => {
+                                reason = code;
+                                None
+                            }
+                        }
                     }
                     _ => None,
                 };
                 if let Some(plan) = integer {
-                    bounded_tiforth_output = is_src_scan_executor || bounded_tiforth_child;
+                    engine = Engine::Tiforth;
                     let exec = plan.build(executor, config.clone(), observer_id, tasks)?;
                     direct_stage = true;
                     let exec = match chain.as_mut().and_then(|c| c.pass(exec.direct_needs())) {
@@ -727,7 +737,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     if batch_warning_pair {
                         selection_warnings = plan.typed.warning_batch_source();
                     }
-                    bounded_tiforth_output = is_src_scan_executor || bounded_tiforth_child;
+                    engine = Engine::Tiforth;
                     let exec = plan.build(executor, config.clone(), observer_id, tasks)?;
                     direct_stage = true;
                     let exec = match chain
@@ -740,7 +750,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     Box::new(exec.collect_summary(summary_slot_index))
                 } else {
                     // A supported native Selection owns its fallback binding.
-                    if let (Some(_), Some(statement)) = (&tiforth.selection, &statement) {
+                    if let (Some(_), Some(statement)) = (expression_quota, &statement) {
                         if BatchSelectionExecutor::check_supported(ed.get_selection()).is_err() {
                             for expr in ed.get_selection().get_conditions() {
                                 crate::tiforth_bigint::check_integer_call(
@@ -755,6 +765,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     if let Some(observer) = crate::tiforth_projection_test::lookup(observer_id) {
                         observer.lock().unwrap().native += 1;
                     }
+                    engine = Engine::Native(reason);
                     Box::new(
                         BatchSelectionExecutor::new(
                             config.clone(),
@@ -767,9 +778,9 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeProjection => {
                 EXECUTOR_COUNT_METRICS.batch_projection.inc();
+                let mut reason = "switch_off".into();
 
-                let plan = if let (Some(quota), Some(statement)) = (&tiforth.projection, &statement)
-                {
+                let plan = if let (Some(quota), Some(statement)) = (expression_quota, &statement) {
                     if let Some(locate) = crate::tiforth_projection::BinaryLocate::inspect(
                         ed.get_projection(),
                         executor.schema(),
@@ -802,24 +813,34 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     .and_then(|stages| stages.get(&summary_slot_index))
                     .map(String::as_str)
                     .unwrap_or(observer_id);
-                let plan = match (plan, tiforth.projection.as_ref().zip(statement.as_ref())) {
-                    (None, Some((quota, settings)))
-                        if !ed.get_projection().has_child()
-                            && ed.get_projection().get_rpn_exprs().is_empty()
-                            && !crate::tiforth_projection::resolved::requires_native_typed_value(
-                                ed.get_projection().get_exprs(),
-                                executor.schema(),
-                                &config,
-                            ) =>
-                    {
-                        crate::tiforth_projection::Plan::try_bind_resolved(
-                            ed.get_projection(),
+                let plan = match (plan, expression_quota.zip(statement.as_ref())) {
+                    (None, Some((quota, settings))) => {
+                        let desc = ed.get_projection();
+                        let binding = if desc.has_child() || !desc.get_rpn_exprs().is_empty() {
+                            Binding::Native("K28".into())
+                        } else if crate::tiforth_projection::resolved::requires_native_typed_value(
+                            desc.get_exprs(),
                             executor.schema(),
-                            quota.clone(),
-                            config.clone(),
-                            settings,
-                            observer_id,
-                        )?
+                            &config,
+                        ) {
+                            Binding::Native("K12".into())
+                        } else {
+                            crate::tiforth_projection::Plan::bind_for_runner(
+                                desc,
+                                executor.schema(),
+                                quota.clone(),
+                                config.clone(),
+                                settings,
+                                observer_id,
+                            )?
+                        };
+                        match binding {
+                            Binding::Bound(plan) => Some(plan),
+                            Binding::Native(code) => {
+                                reason = code;
+                                None
+                            }
+                        }
                     }
                     (plan, _) => plan,
                 };
@@ -830,7 +851,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                             bound.allow_warning_batches_with(selection);
                         }
                     }
-                    bounded_tiforth_output = is_src_scan_executor || bounded_tiforth_child;
+                    engine = Engine::Tiforth;
                     let exec = plan.build(executor, observer_id, tasks)?;
                     direct_stage = true;
                     let exec = match chain
@@ -842,7 +863,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     };
                     Box::new(exec.collect_summary(summary_slot_index))
                 } else {
-                    if let (Some(_), Some(statement)) = (&tiforth.projection, &statement) {
+                    if let (Some(_), Some(statement)) = (expression_quota, &statement) {
                         for expr in ed.get_projection().get_exprs() {
                             crate::tiforth_bigint::check_integer_call(
                                 expr,
@@ -855,6 +876,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     if let Some(observer) = crate::tiforth_projection_test::lookup(observer_id) {
                         observer.lock().unwrap().native += 1;
                     }
+                    engine = Engine::Native(reason);
                     Box::new(
                         BatchProjectionExecutor::new(
                             config.clone(),
@@ -871,6 +893,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                 EXECUTOR_COUNT_METRICS.batch_simple_aggr.inc();
 
                 if let Some((quota, plan)) = prepared_aggregate(false) {
+                    engine = Engine::Tiforth;
                     #[cfg(feature = "testexport")]
                     if let Some(watch) =
                         crate::tiforth_projection_test::lookup(ed.get_executor_id())
@@ -888,6 +911,11 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     {
                         watch.lock().unwrap().native += 1;
                     }
+                    engine = Engine::native(if aggregate_input.is_none() {
+                        "K02"
+                    } else {
+                        "K23"
+                    });
                     Box::new(
                         BatchSimpleAggregationExecutor::new(
                             config.clone(),
@@ -900,25 +928,11 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeAggregation => {
                 let aggregation = ed.get_aggregation();
-                // The grouped COUNT route owns COUNT calls plus FIRST of its
-                // single group key (the key TiDB re-emits beside the count).
-                // Any other mix is bound atomically by the prepared adapter.
-                let count_shape = {
-                    use crate::tiforth_bigint::column_offset;
-                    let key = match aggregation.get_group_by() {
-                        [key] => column_offset(key),
-                        _ => None,
-                    };
-                    let calls = aggregation.get_agg_func();
-                    calls.iter().any(|call| call.get_tp() == tipb::ExprType::Count)
-                        && calls.iter().all(|call| match call.get_tp() {
-                            tipb::ExprType::Count => true,
-                            tipb::ExprType::First => key.is_some()
-                                && matches!(call.get_children(), [arg] if column_offset(arg) == key),
-                            _ => false,
-                        })
-                };
-                let count = match tiforth.count.as_ref().zip(statement.as_ref()) {
+                // The one-word fast path is an optimization. Other supported
+                // shapes (including paged COUNT) use the general HashAgg.
+                let count_shape =
+                    crate::tiforth_count::CountPlan::one_word(aggregation, executor.schema());
+                let count = match unpaged_quota.zip(statement.as_ref()) {
                     Some((quota, settings)) if count_shape => {
                         crate::tiforth_count::CountPlan::bind_request(
                             aggregation,
@@ -930,22 +944,8 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     }
                     _ => None,
                 };
-                let prepared = if count.is_none() {
-                    tiforth.count.as_ref().and_then(|quota| {
-                        crate::tiforth_count::PreparedHashAggPlan::bind(
-                            ed.get_aggregation(),
-                            executor.schema(),
-                            config.clone(),
-                            statement.as_ref()?,
-                            tasks,
-                        )
-                        .map(|plan| (quota, plan))
-                    })
-                } else {
-                    None
-                };
                 if let Some((quota, plan)) = count {
-                    bounded_tiforth_output = true;
+                    engine = Engine::Tiforth;
                     EXECUTOR_COUNT_METRICS.batch_tiforth_count.inc();
                     #[cfg(feature = "testexport")]
                     if let Some(watch) =
@@ -953,7 +953,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     {
                         watch.lock().unwrap().opens.push("grouped_count".into());
                     }
-                    let exec = plan.build(executor, Arc::clone(quota), tasks)?;
+                    let exec = plan.build(executor, quota.clone(), tasks)?;
                     direct_stage = true;
                     let exec = match chain
                         .as_mut()
@@ -963,63 +963,84 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                         None => exec,
                     };
                     Box::new(exec.collect_summary(summary_slot_index))
-                } else if let Some((quota, plan)) = prepared {
-                    EXECUTOR_COUNT_METRICS.batch_tiforth_hash_agg.inc();
-                    #[cfg(feature = "testexport")]
-                    if let Some(watch) =
-                        crate::tiforth_projection_test::lookup(ed.get_executor_id())
-                    {
-                        watch.lock().unwrap().opens.push("hash_agg".into());
-                    }
-                    Box::new(
-                        plan.build(
-                            config.clone(),
-                            executor,
-                            Arc::clone(quota),
-                            ed.get_executor_id(),
-                        )
-                        .collect_summary(summary_slot_index),
-                    )
-                } else if BatchFastHashAggregationExecutor::check_supported(ed.get_aggregation())
-                    .is_ok()
-                {
-                    EXECUTOR_COUNT_METRICS.batch_fast_hash_aggr.inc();
-                    #[cfg(feature = "testexport")]
-                    if let Some(watch) =
-                        crate::tiforth_projection_test::lookup(ed.get_executor_id())
-                    {
-                        let mut trace = watch.lock().unwrap();
-                        trace.native += 1;
-                        trace.count_native += 1;
-                    }
-
-                    Box::new(
-                        BatchFastHashAggregationExecutor::new(
-                            config.clone(),
-                            executor,
-                            ed.mut_aggregation().take_group_by().into(),
-                            ed.mut_aggregation().take_agg_func().into(),
-                        )?
-                        .collect_summary(summary_slot_index),
-                    )
                 } else {
-                    EXECUTOR_COUNT_METRICS.batch_slow_hash_aggr.inc();
+                    let grouped = match aggregate_quota.zip(statement.as_ref()) {
+                        Some((quota, settings)) => {
+                            crate::tiforth_count::BlockingPlan::bind_aggregate(
+                                aggregation,
+                                executor.schema(),
+                                config.clone(),
+                                settings,
+                                quota.clone(),
+                                tasks,
+                                ed.get_executor_id(),
+                            )?
+                        }
+                        None => Binding::Native("switch_off".into()),
+                    };
+                    match grouped {
+                        Binding::Bound(plan) => {
+                            engine = Engine::Tiforth;
+                            EXECUTOR_COUNT_METRICS.batch_tiforth_hash_agg.inc();
+                            #[cfg(feature = "testexport")]
+                            if let Some(watch) =
+                                crate::tiforth_projection_test::lookup(ed.get_executor_id())
+                            {
+                                watch.lock().unwrap().opens.push("hash_agg".into());
+                            }
+                            Box::new(
+                                plan.build(executor, ed.get_executor_id())
+                                    .collect_summary(summary_slot_index),
+                            )
+                        }
+                        Binding::Native(reason) => {
+                            engine = Engine::Native(reason);
+                            if BatchFastHashAggregationExecutor::check_supported(
+                                ed.get_aggregation(),
+                            )
+                            .is_ok()
+                            {
+                                EXECUTOR_COUNT_METRICS.batch_fast_hash_aggr.inc();
+                                #[cfg(feature = "testexport")]
+                                if let Some(watch) =
+                                    crate::tiforth_projection_test::lookup(ed.get_executor_id())
+                                {
+                                    let mut trace = watch.lock().unwrap();
+                                    trace.native += 1;
+                                    trace.count_native += 1;
+                                }
 
-                    Box::new(
-                        BatchSlowHashAggregationExecutor::new(
-                            config.clone(),
-                            executor,
-                            ed.mut_aggregation().take_group_by().into(),
-                            ed.mut_aggregation().take_agg_func().into(),
-                        )?
-                        .collect_summary(summary_slot_index),
-                    )
+                                Box::new(
+                                    BatchFastHashAggregationExecutor::new(
+                                        config.clone(),
+                                        executor,
+                                        ed.mut_aggregation().take_group_by().into(),
+                                        ed.mut_aggregation().take_agg_func().into(),
+                                    )?
+                                    .collect_summary(summary_slot_index),
+                                )
+                            } else {
+                                EXECUTOR_COUNT_METRICS.batch_slow_hash_aggr.inc();
+
+                                Box::new(
+                                    BatchSlowHashAggregationExecutor::new(
+                                        config.clone(),
+                                        executor,
+                                        ed.mut_aggregation().take_group_by().into(),
+                                        ed.mut_aggregation().take_agg_func().into(),
+                                    )?
+                                    .collect_summary(summary_slot_index),
+                                )
+                            }
+                        }
+                    }
                 }
             }
             ExecType::TypeStreamAgg => {
                 EXECUTOR_COUNT_METRICS.batch_stream_aggr.inc();
 
                 if let Some((quota, plan)) = prepared_aggregate(true) {
+                    engine = Engine::Tiforth;
                     #[cfg(feature = "testexport")]
                     if let Some(watch) =
                         crate::tiforth_projection_test::lookup(ed.get_executor_id())
@@ -1037,6 +1058,11 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     {
                         watch.lock().unwrap().native += 1;
                     }
+                    engine = Engine::native(if aggregate_input.is_none() {
+                        "K02"
+                    } else {
+                        "K23"
+                    });
                     Box::new(
                         BatchStreamAggregationExecutor::new(
                             config.clone(),
@@ -1050,12 +1076,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeLimit => {
                 EXECUTOR_COUNT_METRICS.batch_limit.inc();
-                #[cfg(feature = "testexport")]
-                if let Some(observer) = crate::tiforth_projection_test::lookup(ed.get_executor_id())
-                {
-                    observer.lock().unwrap().native += 1;
-                }
-
                 let mut d = ed.take_limit();
 
                 // If there is partition_by field in Limit, we treat it as a
@@ -1067,84 +1087,157 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     .map(|mut item| item.take_expr())
                     .collect_vec();
 
-                if partition_by.is_empty() {
-                    if !d.get_truncate_key_expr().is_empty() {
-                        Box::new(
-                            BatchLimitExecutor::new_rank_limit(
-                                executor,
-                                d.get_limit() as usize,
-                                is_src_scan_executor,
-                                config.clone(),
-                                d.get_truncate_key_expr().into(),
-                            )?
-                            .collect_summary(summary_slot_index),
-                        )
+                let ordinary = partition_by.is_empty() && d.get_truncate_key_expr().is_empty();
+                #[cfg(feature = "testexport")]
+                let observer = crate::tiforth_projection_test::lookup(ed.get_executor_id());
+                if ordinary && operator_memory.is_some() {
+                    let exec = crate::tiforth_limit::LimitExec::new(
+                        executor,
+                        d.get_limit(),
+                        is_src_scan_executor,
+                        tasks,
+                    )?;
+                    engine = Engine::Tiforth;
+                    #[cfg(feature = "testexport")]
+                    let exec = exec.observe(observer);
+                    Box::new(exec.collect_summary(summary_slot_index))
+                } else {
+                    #[cfg(feature = "testexport")]
+                    if let Some(watch) = observer {
+                        watch.lock().unwrap().native += 1;
+                    }
+                    if partition_by.is_empty() {
+                        if !d.get_truncate_key_expr().is_empty() {
+                            engine = Engine::native("K25");
+                            Box::new(
+                                BatchLimitExecutor::new_rank_limit(
+                                    executor,
+                                    d.get_limit() as usize,
+                                    is_src_scan_executor,
+                                    config.clone(),
+                                    d.get_truncate_key_expr().into(),
+                                )?
+                                .collect_summary(summary_slot_index),
+                            )
+                        } else {
+                            engine = Engine::native("switch_off");
+                            Box::new(
+                                BatchLimitExecutor::new(
+                                    executor,
+                                    d.get_limit() as usize,
+                                    is_src_scan_executor,
+                                )?
+                                .collect_summary(summary_slot_index),
+                            )
+                        }
                     } else {
+                        engine = Engine::native("K26");
                         Box::new(
-                            BatchLimitExecutor::new(
+                            BatchPartitionTopNExecutor::new(
+                                config.clone(),
                                 executor,
+                                partition_by,
+                                vec![],
+                                vec![],
                                 d.get_limit() as usize,
-                                // The delegated stateless child can honor SQL LIMIT
-                                // demand directly, including warning-producing filters.
-                                is_src_scan_executor || bounded_tiforth_child,
                             )?
                             .collect_summary(summary_slot_index),
                         )
                     }
-                } else {
-                    Box::new(
-                        BatchPartitionTopNExecutor::new(
-                            config.clone(),
-                            executor,
-                            partition_by,
-                            vec![],
-                            vec![],
-                            d.get_limit() as usize,
-                        )?
-                        .collect_summary(summary_slot_index),
-                    )
                 }
+            }
+            // When a page cannot hold the limit, the TiKV paging protocol
+            // forwards each child batch with unchanged demand and resume key.
+            // Keep the summary slot, but there is no local sort to execute.
+            ExecType::TypeTopN
+                if ed.get_top_n().get_partition_by().is_empty()
+                    && config
+                        .paging_size
+                        .is_some_and(|page| ed.get_top_n().get_limit() > page) =>
+            {
+                EXECUTOR_COUNT_METRICS.batch_top_n.inc();
+                engine = Engine::PageForward {
+                    limit: ed.get_top_n().get_limit(),
+                    paging_size: config.paging_size.unwrap(),
+                };
+                Box::new(executor.collect_summary(summary_slot_index))
             }
             ExecType::TypeTopN => {
                 EXECUTOR_COUNT_METRICS.batch_top_n.inc();
 
-                let mut d = ed.take_top_n();
-                let order_bys = d.get_order_by().len();
-                let mut order_exprs_def = Vec::with_capacity(order_bys);
-                let mut order_is_desc = Vec::with_capacity(order_bys);
-                for mut item in d.take_order_by().into_iter() {
-                    order_exprs_def.push(item.take_expr());
-                    order_is_desc.push(item.get_desc());
-                }
-                let partition_by = d
-                    .take_partition_by()
-                    .into_iter()
-                    .map(|mut item| item.take_expr())
-                    .collect_vec();
+                let plan = match aggregate_quota.zip(statement.as_ref()) {
+                    Some((quota, settings)) if ed.get_top_n().get_partition_by().is_empty() => {
+                        crate::tiforth_count::BlockingPlan::bind_top_n(
+                            ed.get_top_n(),
+                            executor.schema(),
+                            config.clone(),
+                            settings,
+                            quota.clone(),
+                            tasks,
+                            ed.get_executor_id(),
+                        )?
+                    }
+                    _ => Binding::Native("K26".into()),
+                };
+                match plan {
+                    Binding::Bound(plan) => {
+                        engine = Engine::Tiforth;
+                        #[cfg(feature = "testexport")]
+                        if let Some(watch) =
+                            crate::tiforth_projection_test::lookup(ed.get_executor_id())
+                        {
+                            watch.lock().unwrap().opens.push("top_n".into());
+                        }
+                        Box::new(
+                            plan.build(executor, ed.get_executor_id())
+                                .collect_summary(summary_slot_index),
+                        )
+                    }
+                    Binding::Native(reason) => {
+                        engine = Engine::Native(reason);
+                        let mut d = ed.take_top_n();
+                        let order_bys = d.get_order_by().len();
+                        let mut order_exprs_def = Vec::with_capacity(order_bys);
+                        let mut order_is_desc = Vec::with_capacity(order_bys);
+                        for mut item in d.take_order_by().into_iter() {
+                            order_exprs_def.push(item.take_expr());
+                            order_is_desc.push(item.get_desc());
+                        }
+                        let partition_by = d
+                            .take_partition_by()
+                            .into_iter()
+                            .map(|mut item| item.take_expr())
+                            .collect_vec();
 
-                if partition_by.is_empty() {
-                    Box::new(
-                        BatchTopNExecutor::new(
-                            config.clone(),
-                            executor,
-                            order_exprs_def,
-                            order_is_desc,
-                            d.get_limit() as usize,
-                        )?
-                        .collect_summary(summary_slot_index),
-                    )
-                } else {
-                    Box::new(
-                        BatchPartitionTopNExecutor::new(
-                            config.clone(),
-                            executor,
-                            partition_by,
-                            order_exprs_def,
-                            order_is_desc,
-                            d.get_limit() as usize,
-                        )?
-                        .collect_summary(summary_slot_index),
-                    )
+                        if partition_by.is_empty() {
+                            let native = BatchTopNExecutor::new(
+                                config.clone(),
+                                executor,
+                                order_exprs_def,
+                                order_is_desc,
+                                d.get_limit() as usize,
+                            )?;
+                            #[cfg(feature = "testexport")]
+                            if let Some(watch) =
+                                crate::tiforth_projection_test::lookup(ed.get_executor_id())
+                            {
+                                watch.lock().unwrap().native += 1;
+                            }
+                            Box::new(native.collect_summary(summary_slot_index))
+                        } else {
+                            Box::new(
+                                BatchPartitionTopNExecutor::new(
+                                    config.clone(),
+                                    executor,
+                                    partition_by,
+                                    order_exprs_def,
+                                    order_is_desc,
+                                    d.get_limit() as usize,
+                                )?
+                                .collect_summary(summary_slot_index),
+                            )
+                        }
+                    }
                 }
             }
             ExecType::TypeIndexLookUp => {
@@ -1180,6 +1273,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     ));
                 }
 
+                engine = Engine::Host;
                 let tbl_scan = child.take_tbl_scan();
                 let is_common_handle = !tbl_scan.get_primary_column_ids().is_empty();
                 let options = BuildIndexLookUpExecutorOptions {
@@ -1190,6 +1284,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     accessor: extra_storage_accessor.clone(),
                     intermediate_channel_index: channel_ids[0],
                     table_scan_child_index: summary_slot_index - 1,
+                    routes: routes.clone(),
                 };
 
                 if is_common_handle {
@@ -1210,6 +1305,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             }
         };
 
+        routes.open(summary_slot_index, stage_tp, engine);
         if !direct_stage {
             if let Some(chain) = &mut chain {
                 chain.other(stage_tp == ExecType::TypeLimit);
@@ -1239,7 +1335,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             }
         };
 
-        bounded_tiforth_child = bounded_tiforth_output;
         is_src_scan_executor = false;
     }
 
@@ -1267,37 +1362,16 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
     ) -> Result<Self> {
         let executors_len = req.get_executors().len();
         let collect_exec_summary = req.get_collect_execution_summaries();
-        let mut tiforth = tiforth.into();
-        let unary = !is_streaming
+        let tiforth = tiforth.into();
+        // The shared expression proof checks the actual statement flags
+        // and whether a child can report an error. Neither the SQL statement
+        // kind nor the alternate wire representations change that proof.
+        // A scan batch with undelivered rows cannot cross a range boundary.
+        let batch_unary_warnings = !is_streaming
+            && paging_size.is_none()
             && max_keys_read.is_none()
             && paging_size_bytes.is_none()
             && req.get_intermediate_output_channels().is_empty();
-        let unpaged = unary && paging_size.is_none();
-        // SQL modes affect expression evaluation, not batch size. TiKV's
-        // SqlMode only names a subset of the modes in a normal Go request.
-        // Keep the raw request for EvalConfig and the statement snapshot.
-        use tiforth_types::statement::pushdown_flags::{
-            FLAG_IGNORE_ZERO_IN_DATE, PUSHDOWN_FLAGS_DECLARED_MASK,
-        };
-        let flags = req.get_flags() & PUSHDOWN_FLAGS_DECLARED_MASK;
-        // Go also sends IGNORE_ZERO_IN_DATE, which EvalConfig omits.
-        const READ_FLAGS: u64 = Flag::IGNORE_TRUNCATE.bits()
-            | Flag::TRUNCATE_AS_WARNING.bits()
-            | Flag::PAD_CHAR_TO_FULL_LENGTH.bits()
-            | Flag::IN_SELECT_STMT.bits()
-            | Flag::OVERFLOW_AS_WARNING.bits()
-            | FLAG_IGNORE_ZERO_IN_DATE
-            | Flag::DIVIDED_BY_ZERO_AS_WARNING.bits();
-        let batch_unary_warnings = unpaged
-            && flags & Flag::IN_SELECT_STMT.bits() != 0
-            && flags & !READ_FLAGS == 0
-            && !req.has_root_executor()
-            && !req.get_is_rpn_expr();
-        // Gate before an unsupported native budget can be discarded.
-        tiforth.count = tiforth.count.filter(|_| unpaged);
-        tiforth.projection = tiforth.projection.filter(|_| unpaged);
-        // The builder checks the full physical tree before admitting row paging.
-        tiforth.selection = tiforth.selection.filter(|_| unary);
         #[cfg(feature = "testexport")]
         let encoder_observer = req
             .get_executors()
@@ -1327,7 +1401,8 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         config.max_keys_read = max_keys_read;
         let config = Arc::new(config);
         let intermediate_output_descriptors = req.take_intermediate_output_channels();
-        let out_most_executor = build_executors_with_warning_batches::<_, F>(
+        let operator_memory = tiforth.quota.map(OperatorMemory::from);
+        let tree = build_executors_with_warning_batches::<_, F>(
             req.take_executors().into(),
             &intermediate_output_descriptors,
             storage,
@@ -1346,10 +1421,13 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 || paging_size.is_some()
                 || max_keys_read.is_some()
                 || paging_size_bytes.is_some(),
-            tiforth,
+            operator_memory.as_ref(),
+            tiforth.capture,
+            tiforth.task_count,
             batch_unary_warnings,
             Some((req.get_time_zone_name(), req.get_time_zone_offset())),
-        )?;
+        );
+        let out_most_executor = OperatorMemory::finish(operator_memory.as_ref(), tree)?;
 
         let req_encode_type = req.get_encode_type();
         let get_encode_type_with_check =
@@ -1418,6 +1496,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         Ok(Self {
             deadline,
             out_most_executor,
+            operator_memory,
             output_offsets,
             config,
             collect_exec_summary,
@@ -1739,6 +1818,8 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         self.deadline.check()?;
 
         let mut result = self.out_most_executor.next_batch(batch_size).await;
+        result.is_drained =
+            OperatorMemory::finish(self.operator_memory.as_ref(), result.is_drained);
         let is_drained = match result.is_drained {
             Err(err) => return Err(err),
             Ok(is_drained) => is_drained,

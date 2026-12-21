@@ -67,7 +67,8 @@ enum Case {
     AvgOnly,
     FirstError,
     EmptySelection,
-    NativePhase,
+    Complete,
+    Implicit,
 }
 
 fn request(table: &Table, id: &str, constant: bool, case: Case) -> kvproto::coprocessor::Request {
@@ -112,14 +113,18 @@ fn request(table: &Table, id: &str, constant: bool, case: Case) -> kvproto::copr
         5.0
     };
     let count_arg = real_add(col(b, Double), ExprDefBuilder::constant_real(count_addend));
-    let phase = if matches!(case, Case::NativePhase) {
+    let phase = if matches!(case, Case::Complete) {
         AggFunctionMode::CompleteMode
     } else {
         AggFunctionMode::Partial1Mode
     };
     let call = |fun, ty, arg| {
         let mut expr = ExprDefBuilder::aggr_func(fun, ty).push_child(arg).build();
-        expr.set_agg_func_mode(phase);
+        if matches!(case, Case::Implicit) {
+            expr.clear_agg_func_mode();
+        } else {
+            expr.set_agg_func_mode(phase);
+        }
         expr
     };
     let mut aggregate = Executor::default();
@@ -167,7 +172,7 @@ fn count_paging() -> Vec<Value> {
     let id = "prepared_hash_agg_count_paging";
     let endpoints = [false, true].map(|enabled| {
         let config = Config {
-            end_point_enable_tiforth_count: enabled,
+            end_point_enable_tiforth: enabled,
             end_point_tiforth_task_count: task_count(),
             ..Default::default()
         };
@@ -209,13 +214,202 @@ fn count_paging() -> Vec<Value> {
             .collect::<Vec<_>>();
         assert_eq!(rows, [(7, 2)]);
         assert_refunded(endpoint.memory_quota_for_test());
+        assert_refunded(endpoint.tiforth_memory_quota_for_test());
         let logged = trace.trace.lock().unwrap();
-        assert!(logged.opens.is_empty());
-        assert_eq!(logged.count_native, 1);
+        if enabled {
+            assert_eq!(logged.opens, ["hash_agg"]);
+        } else {
+            assert!(logged.opens.is_empty());
+        }
+        assert_eq!(logged.count_native, usize::from(!enabled));
         arms.push(json!({"enabled": enabled, "rows": rows, "native": logged.count_native,
                          "opens": logged.opens, "remaining_quota": endpoint.memory_quota_for_test().in_use()}));
     }
     arms
+}
+
+fn declared_sums(packet: &kvproto::coprocessor::Request) -> Vec<u8> {
+    fn declare(expr: &mut Expr) {
+        assert_eq!(expr.get_sig(), ScalarFuncSig::PlusReal);
+        let field = expr.mut_field_type();
+        assert_eq!(field.get_tp(), FieldTypeTp::Double as i32);
+        assert!(!field.has_flen() && !field.has_decimal());
+        field.set_flen(22);
+        field.set_decimal(3);
+    }
+    let mut copy = packet.clone();
+    let mut dag = tipb::DagRequest::default();
+    dag.merge_from_bytes(copy.get_data()).unwrap();
+    let agg = dag.mut_executors().last_mut().unwrap().mut_aggregation();
+    declare(&mut agg.mut_group_by()[0]);
+    declare(&mut agg.mut_agg_func()[1].mut_children()[0]);
+    copy.set_data(dag.write_to_bytes().unwrap());
+    copy.write_to_bytes().unwrap()
+}
+
+fn replay_pair(
+    store: &Store<RocksEngine>,
+    id: &str,
+    wire: &[u8],
+    case: Case,
+    constant: bool,
+) -> Vec<Value> {
+    let mut arms = Vec::new();
+    for enabled in [false, true] {
+        let endpoint = endpoint_with_config(
+            store,
+            Config {
+                end_point_enable_tiforth: enabled,
+                end_point_tiforth_task_count: task_count(),
+                ..Default::default()
+            },
+        );
+        let trace = observe(id);
+        let mut request = kvproto::coprocessor::Request::default();
+        request.merge_from_bytes(wire).unwrap();
+        let response = handle_request(&endpoint, request);
+        assert!(!response.has_region_error());
+        let range = response.has_range().then(|| {
+            let range = response.get_range();
+            json!([range.get_start(), range.get_end()])
+        });
+        let mut result = SelectResponse::default();
+        result.merge_from_bytes(response.get_data()).unwrap();
+        let warnings = result
+            .get_warnings()
+            .iter()
+            .map(|w| json!([w.get_code(), w.get_msg()]))
+            .collect::<Vec<_>>();
+        let error = if result.has_error() {
+            let error = result.get_error();
+            Some(json!([error.get_code(), error.get_msg()]))
+        } else if !response.get_other_error().is_empty() {
+            Some(json!(response.get_other_error()))
+        } else {
+            None
+        };
+        let width = if matches!(case, Case::AvgOnly) { 3 } else { 5 };
+        let rows = read_rows(&mut result, width);
+        let ru = response.get_exec_details_v2().get_ru_v2();
+        let inputs = ru.get_executor_inputs();
+        let scan = inputs.get_tikv_coprocessor_executor_work_total_batch_table_scan();
+        let selection = inputs.get_tikv_coprocessor_executor_work_total_batch_selection();
+        let work = inputs.get_tikv_coprocessor_executor_work_total_batch_fast_hash_aggr();
+        assert_refunded(endpoint.memory_quota_for_test());
+        assert_refunded(endpoint.tiforth_memory_quota_for_test());
+        let logged = trace.trace.lock().unwrap();
+        let fields = logged
+            .encoded_schema
+            .iter()
+            .map(|field| {
+                json!([
+                    field.get_tp(),
+                    field.get_flen(),
+                    field.get_decimal(),
+                    field.get_flag(),
+                    field.get_collate(),
+                    field.get_charset()
+                ])
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            logged.opens,
+            if enabled { vec!["hash_agg"] } else { vec![] },
+            "{id} enabled={enabled} error={error:?}"
+        );
+        assert_eq!(
+            logged.native,
+            usize::from(!enabled),
+            "{id} enabled={enabled} error={error:?}"
+        );
+        // Counting the HashAgg open alone cannot distinguish a native
+        // RPN projection from actual TiForth execution of the two sums.
+        if enabled {
+            let calls = usize::from(!constant) + usize::from(!matches!(case, Case::AvgOnly));
+            assert_eq!(logged.bind_attempts, calls, "{id}");
+            if error.is_none() {
+                assert_eq!(logged.finishes, 1);
+            }
+            let expected = match case {
+                Case::EmptySelection => vec![],
+                Case::FirstError if !constant => vec![("keys", 6)],
+                Case::FirstError => vec![("keys", 6), ("arguments", 6)],
+                _ => vec![("keys", work as usize), ("arguments", work as usize)],
+            };
+            assert_eq!(logged.grouped_inputs, expected, "{id}");
+        } else {
+            assert_eq!(logged.bind_attempts, 0);
+            assert!(logged.grouped_inputs.is_empty());
+        }
+        arms.push(
+            json!({"enabled": enabled, "rows": rows, "fields": fields, "warnings": warnings,
+                         "error": error, "opens": logged.opens, "pages": logged.pages, "grouped_work": work,
+                         "bind_attempts": logged.bind_attempts, "input_projections": logged.grouped_inputs,
+                         "scan_work": scan, "selection_work": selection,
+                         "iterations": ru.get_coprocessor_executor_iterations(),
+                         "response_bytes": ru.get_coprocessor_response_bytes(),
+                         "range": range,
+                         "remaining_quota": endpoint.memory_quota_for_test().in_use(),
+                         "remaining_operator_quota": endpoint.tiforth_memory_quota_for_test().in_use()}),
+        );
+    }
+    for field in [
+        "rows",
+        "range",
+        "fields",
+        "warnings",
+        "error",
+        "grouped_work",
+        "scan_work",
+        "selection_work",
+        "response_bytes",
+    ] {
+        assert_eq!(arms[0][field], arms[1][field], "{id} {field}");
+    }
+    arms
+}
+
+// Both keys would become 6.000 if PlusReal rounded like a storage cast.
+// A dyadic increment keeps the expected sum exact in both engines.
+fn check_working_sums() {
+    let mut store = Store::<RocksEngine>::new();
+    let table = TableBuilder::new()
+        .add_col("a", ColumnBuilder::new().build())
+        .add_col("b", ColumnBuilder::new().build())
+        .add_col("selected", ColumnBuilder::new().build())
+        .build();
+    let step = 1.0 / 4096.0;
+    store.begin();
+    for b in [4.5, 4.5 + step] {
+        store
+            .insert_into(&table)
+            .set(&table["a"], Datum::F64(1.5))
+            .set(&table["b"], Datum::F64(b))
+            .set(&table["selected"], Datum::I64(1))
+            .execute();
+    }
+    store.commit();
+    let id = format!("fast_hash_agg_{}_working", table.id);
+    let mut packet = request(&table, &id, false, Case::Original);
+    packet.set_paging_size(1);
+    let mut expected = vec![
+        json!([1, 1, 1, 1.5, 6.0]),
+        json!([1, 1, 1, 1.5, 6.0 + step]),
+    ];
+    expected.sort_by_cached_key(Value::to_string);
+    for wire in [packet.write_to_bytes().unwrap(), declared_sums(&packet)] {
+        let arms = replay_pair(&store, &id, &wire, Case::Original, false);
+        assert!(arms[1]["error"].is_null());
+        assert_eq!(arms[1]["warnings"], json!([]));
+        assert_eq!(arms[1]["rows"], json!(expected));
+        eprintln!(
+            "TIKV_REAL_WORKING {}",
+            json!({
+                "wire_hex":wire.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                "arms":arms
+            })
+        );
+    }
 }
 
 #[test]
@@ -224,14 +418,21 @@ fn prepared_hash_agg_matches_native_endpoint() {
         serde_json::from_str(include_str!("prepared_hash_agg_fixture.json")).unwrap();
     let mut receipts = Vec::new();
     for constant in [false, true] {
-        for case in [
-            Case::Original,
+        // A coprocessor returns the AVG count and subtotal for every raw
+        // input mode, including an omitted mode. All three modes use the
+        // same TiForth projections with and without paging.
+        let raw = [Case::Original, Case::Complete, Case::Implicit];
+        let controls = [
             Case::SwappedCounts,
             Case::AvgOnly,
             Case::FirstError,
             Case::EmptySelection,
-            Case::NativePhase,
-        ] {
+        ];
+        for (case, page) in raw
+            .into_iter()
+            .flat_map(|case| [0, 1, 128].map(|page| (case, page)))
+            .chain(controls.map(|case| (case, 0)))
+        {
             let mut store = Store::<RocksEngine>::new();
             let table = TableBuilder::new()
                 .add_col("a", ColumnBuilder::new().build())
@@ -268,94 +469,47 @@ fn prepared_hash_agg_matches_native_endpoint() {
                 Case::AvgOnly => "avg-only",
                 Case::FirstError => "first-error",
                 Case::EmptySelection => "empty-selection",
-                Case::NativePhase => "native-phase",
+                Case::Complete => "complete",
+                Case::Implicit => "implicit",
             };
             let id = format!("fast_hash_agg_{}_{}", table.id, label);
-            let wire = request(&table, &id, constant, case)
-                .write_to_bytes()
-                .unwrap();
-            let mut arms = Vec::new();
-            for enabled in [false, true] {
-                let endpoint = endpoint_with_config(
-                    &store,
-                    Config {
-                        end_point_enable_tiforth_count: enabled,
-                        end_point_tiforth_task_count: task_count(),
-                        ..Default::default()
-                    },
-                );
-                let trace = observe(&id);
-                let mut request = kvproto::coprocessor::Request::default();
-                request.merge_from_bytes(&wire).unwrap();
-                let response = handle_request(&endpoint, request);
-                assert!(!response.has_region_error());
-                let mut result = SelectResponse::default();
-                result.merge_from_bytes(response.get_data()).unwrap();
-                let warnings = result
-                    .get_warnings()
-                    .iter()
-                    .map(|w| json!([w.get_code(), w.get_msg()]))
-                    .collect::<Vec<_>>();
-                let error = if result.has_error() {
-                    let error = result.get_error();
-                    Some(json!([error.get_code(), error.get_msg()]))
-                } else if !response.get_other_error().is_empty() {
-                    Some(json!(response.get_other_error()))
-                } else {
-                    None
-                };
-                let width = if matches!(case, Case::AvgOnly) { 3 } else { 5 };
-                let rows = read_rows(&mut result, width);
-                let ru = response.get_exec_details_v2().get_ru_v2();
-                let inputs = ru.get_executor_inputs();
-                let scan = inputs.get_tikv_coprocessor_executor_work_total_batch_table_scan();
-                let selection = inputs.get_tikv_coprocessor_executor_work_total_batch_selection();
-                let work = inputs.get_tikv_coprocessor_executor_work_total_batch_fast_hash_aggr();
-                assert_refunded(endpoint.memory_quota_for_test());
-                let logged = trace.trace.lock().unwrap();
-                let fields = logged
-                    .encoded_schema
-                    .iter()
-                    .map(|field| {
-                        json!([
-                            field.get_tp(),
-                            field.get_flen(),
-                            field.get_decimal(),
-                            field.get_flag(),
-                            field.get_collate(),
-                            field.get_charset()
-                        ])
-                    })
-                    .collect::<Vec<_>>();
-                let delegated = enabled && !matches!(case, Case::NativePhase);
-                assert_eq!(
-                    logged.opens,
-                    if delegated { vec!["hash_agg"] } else { vec![] }
-                );
-                assert_eq!(logged.native, usize::from(!delegated));
-                if delegated && error.is_none() {
-                    assert_eq!(logged.finishes, 1);
-                }
-                arms.push(
-                    json!({"enabled": enabled, "rows": rows, "fields": fields, "warnings": warnings,
-                                 "error": error, "opens": logged.opens, "pages": logged.pages, "grouped_work": work,
-                                 "scan_work": scan, "selection_work": selection,
-                                 "iterations": ru.get_coprocessor_executor_iterations(),
-                                 "response_bytes": ru.get_coprocessor_response_bytes(),
-                                 "remaining_quota": endpoint.memory_quota_for_test().in_use()}),
-                );
+            let mut packet = request(&table, &id, constant, case);
+            if page > 0 {
+                packet.set_paging_size(page);
             }
-            for field in [
-                "rows",
-                "fields",
-                "warnings",
-                "error",
-                "grouped_work",
-                "scan_work",
-                "selection_work",
-                "response_bytes",
-            ] {
-                assert_eq!(arms[0][field], arms[1][field], "{id} {field}");
+            let wire = packet.write_to_bytes().unwrap();
+            let arms = replay_pair(&store, &id, &wire, case, constant);
+            if !constant
+                && page != 0
+                && matches!(case, Case::Original | Case::Complete | Case::Implicit)
+            {
+                // Replay the same page, including its snapshot and key range.
+                let explicit = declared_sums(&packet);
+                let declared = replay_pair(&store, &id, &explicit, case, constant);
+                for (old, new) in arms.iter().zip(&declared) {
+                    for name in [
+                        "rows",
+                        "range",
+                        "error",
+                        "warnings",
+                        "opens",
+                        "grouped_work",
+                        "selection_work",
+                        "scan_work",
+                    ] {
+                        assert_eq!(old[name], new[name], "{id} {name}");
+                    }
+                    let key = new["fields"].as_array().unwrap().last().unwrap();
+                    assert_eq!(key[1], json!(22));
+                    assert_eq!(key[2], json!(3));
+                }
+                eprintln!(
+                    "TIKV_REAL_DECLARED {}",
+                    json!({
+                        "case":label, "page":page, "arms":declared,
+                        "wire_hex":explicit.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+                    })
+                );
             }
             let result = &arms[1];
             match case {
@@ -368,18 +522,21 @@ fn prepared_hash_agg_matches_native_endpoint() {
                         (1.4e308, 1.6e308)
                     };
                     let operands = format!("({lhs} + {rhs})");
-                    assert!(
-                        result["error"].to_string().contains(&operands),
-                        "{result:?}"
-                    );
+                    let expected = format!("DOUBLE value is out of range in '{operands}'");
+                    assert_eq!(result["error"], json!([1690, expected]), "{result:?}");
                 }
                 Case::EmptySelection => {
                     assert!(result["error"].is_null());
                     assert_eq!(result["rows"], json!([]));
                     assert_eq!(result["grouped_work"], json!(0));
                 }
-                Case::Original | Case::SwappedCounts | Case::AvgOnly | Case::NativePhase => {
-                    assert!(result["error"].is_null());
+                Case::Original
+                | Case::SwappedCounts
+                | Case::AvgOnly
+                | Case::Complete
+                | Case::Implicit => {
+                    assert!(result["error"].is_null(), "{id}: {result:?}");
+                    assert_eq!(result["warnings"], json!([]), "{id}");
                     let key = if constant {
                         "constant_key_rows"
                     } else {
@@ -408,7 +565,7 @@ fn prepared_hash_agg_matches_native_endpoint() {
                     assert_eq!(result["grouped_work"], json!(5), "{id}: wire RU");
                 }
             }
-            receipts.push(json!({"key": if constant {"constant"} else {"computed"}, "case": label,
+            receipts.push(json!({"key": if constant {"constant"} else {"computed"}, "case": label, "page": page,
                                  "wire_hex": wire.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
                                  "arms": arms}));
         }
@@ -417,6 +574,7 @@ fn prepared_hash_agg_matches_native_endpoint() {
         "TIKV_PREPARED_HASHAGG_COUNT_PAGING {}",
         json!(count_paging())
     );
+    check_working_sums();
     eprintln!("TIKV_PREPARED_HASHAGG {}", json!(receipts));
 }
 

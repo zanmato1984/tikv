@@ -141,7 +141,7 @@ fn stream_groups(case: &Case, enabled: bool) -> Value {
     let (store, range) = fixture_storage(&request, &case.input);
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
-        count: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone()),
         ..TiforthOptions::default()
     };
     let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
@@ -241,15 +241,8 @@ pub(super) fn run() -> Vec<Value> {
     assert_eq!(off["warning_count"], 0);
     let observation = observe_first_page(&quota);
     let mut on = refusal.execute(true, &quota);
-    assert_eq!(on["error"]["code"], 10000);
-    assert!(
-        on["error"]["message"]
-            .as_str()
-            .unwrap()
-            .ends_with("TiForth grouped COUNT: HashAgg admission: Denied"),
-        "{}",
-        on["error"]
-    );
+    assert_eq!(on["error"]["code"], 8001);
+    assert_eq!(on["error"]["message"], crate::tiforth_memory::QUOTA_MESSAGE);
     assert_eq!(on["rows"], json!([]));
     assert_eq!(on["warning_count"], 0);
     assert_eq!(off["fields"], on["fields"]);
@@ -348,7 +341,7 @@ fn deadline_after_first_count_page() {
     control_canary.alloc(607).unwrap();
     let page = observe_first_page(&origin);
     let options = TiforthOptions {
-        count: Some(origin.clone()),
+        quota: Some(origin.clone()),
         ..TiforthOptions::default()
     };
     let mut runner = case.runner(case.dag.clone(), options);
@@ -428,7 +421,7 @@ fn native_grouped_count_preserves_each_equivalent_call_ordinal() {
         let mut runner = case.runner(
             case.dag.clone(),
             TiforthOptions {
-                count: enabled.then(|| quota.clone()),
+                quota: enabled.then(|| quota.clone()),
                 ..TiforthOptions::default()
             },
         );

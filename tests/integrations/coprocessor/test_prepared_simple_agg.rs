@@ -48,7 +48,7 @@ fn endpoint<E: Engine>(store: &Store<E>, enabled: bool) -> Endpoint<E> {
     ));
     Endpoint::new(
         &Config {
-            end_point_enable_tiforth_count: enabled,
+            end_point_enable_tiforth: enabled,
             ..Default::default()
         },
         pool.handle(),
@@ -349,6 +349,7 @@ fn native_scalar_and_ordered_subtotals_across_regions() {
                     thread::sleep(Duration::from_millis(1));
                 }
                 assert_eq!(quota.in_use(), 0);
+                assert_eq!(endpoint.tiforth_memory_quota_for_test().in_use(), 0);
                 let trace = observer.trace.lock().unwrap();
                 let selected = expected_delegate.filter(|_| arm == 1);
                 assert_eq!(

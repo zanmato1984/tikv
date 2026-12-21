@@ -17,6 +17,65 @@ use crate::{
     tiforth_resolved::{aggregate_mode, attempt, operator_error},
 };
 
+impl CountPlan {
+    /// This optimization reads one integer word and computes one distinct
+    /// subtotal. Keep other expressions and phases on the full TiForth path.
+    pub(crate) fn one_word(agg: &Aggregation, native: &[FieldType]) -> bool {
+        let [expr] = agg.get_group_by() else {
+            return false;
+        };
+        let Some(key) = column_offset(expr) else {
+            return false;
+        };
+        let Some(field) = native.get(key) else {
+            return false;
+        };
+        if !matches!(
+            crate::tiforth_projection::resolved::field_type(field).map(|ty| ty.kind),
+            Ok(SqlKind::Signed { .. } | SqlKind::Year { .. })
+        ) {
+            return false;
+        }
+        let mut prior = None;
+        for call in agg.get_agg_func() {
+            let mode = call.get_agg_func_mode();
+            if !matches!(
+                mode,
+                AggFunctionMode::CompleteMode | AggFunctionMode::Partial1Mode
+            ) || call.get_has_distinct()
+                || !call.get_order_by().is_empty()
+            {
+                return false;
+            }
+            let arg = match (call.get_tp(), call.get_children()) {
+                (ExprType::First, [arg]) if column_offset(arg) == Some(key) => continue,
+                (ExprType::Count, []) => AggregateArgument::Constant { null: false },
+                (ExprType::Count, [arg]) => aggregate_argument(arg),
+                _ => return false,
+            };
+            let arg = match arg {
+                AggregateArgument::Other => return false,
+                AggregateArgument::Column(slot)
+                    if native.get(slot).is_some_and(|f| {
+                        f.as_accessor().flag().contains(FieldTypeFlag::NOT_NULL)
+                    }) =>
+                {
+                    AggregateArgument::Constant { null: false }
+                }
+                AggregateArgument::Column(slot) if slot != key => return false,
+                other => other,
+            };
+            if prior
+                .replace((arg, mode))
+                .is_some_and(|old| old != (arg, mode))
+            {
+                return false;
+            }
+        }
+        prior.is_some()
+    }
+}
+
 /// An aggregate argument this input carrier reads: a column, a NULL
 /// literal or an integer literal. Anything else is not representable.
 fn aggregate_argument(arg: &Expr) -> AggregateArgument {

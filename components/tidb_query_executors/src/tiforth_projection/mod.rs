@@ -190,7 +190,10 @@ fn integer_column(
     VectorValue::Int(output).into()
 }
 
-fn output_columns(page: &RecordBatch, result: &[FieldType]) -> Result<LazyBatchColumnVec> {
+pub(crate) fn output_columns(
+    page: &RecordBatch,
+    result: &[FieldType],
+) -> Result<LazyBatchColumnVec> {
     if page.num_columns() != result.len() {
         return Err(diagnostic("unexpected projection result count"));
     }
@@ -224,15 +227,48 @@ fn output_columns(page: &RecordBatch, result: &[FieldType]) -> Result<LazyBatchC
                     let array = column.as_any().downcast_ref::<BooleanArray>().unwrap();
                     integer_column(array.len(), array.iter().map(|value| value.map(i64::from)))
                 }
-                DataType::Float64
-                    if native.get_tp() == tidb_query_datatype::FieldTypeTp::Double as i32 =>
-                {
-                    let array = column.as_any().downcast_ref::<Float64Array>().unwrap();
-                    let mut native = ChunkedVecSized::with_capacity(array.len());
-                    for value in array.iter() {
-                        native.push(value.map(Real::new).transpose().map_err(diagnostic)?);
+                DataType::Float32 | DataType::Float64 => {
+                    let mut native = ChunkedVecSized::with_capacity(column.len());
+                    if let Some(array) = column.as_any().downcast_ref::<Float64Array>() {
+                        for value in array.iter() {
+                            native.push(value.map(Real::new).transpose().map_err(diagnostic)?);
+                        }
+                    } else {
+                        let array = column
+                            .as_any()
+                            .downcast_ref::<arrow_array::Float32Array>()
+                            .unwrap();
+                        for value in array.iter() {
+                            native.push(
+                                value
+                                    .map(|x| Real::new(f64::from(x)))
+                                    .transpose()
+                                    .map_err(diagnostic)?,
+                            );
+                        }
                     }
                     VectorValue::Real(native).into()
+                }
+                DataType::Duration(arrow_schema::TimeUnit::Nanosecond) => {
+                    use tidb_query_datatype::codec::mysql::Duration;
+                    let tiforth_types::SqlKind::Duration { fsp } =
+                        resolved::field_type(native)?.kind
+                    else {
+                        return Err(diagnostic("unexpected duration type"));
+                    };
+                    let array = column
+                        .as_any()
+                        .downcast_ref::<arrow_array::DurationNanosecondArray>()
+                        .unwrap();
+                    let mut native = ChunkedVecSized::with_capacity(array.len());
+                    for value in array.iter() {
+                        native.push(
+                            value
+                                .map(|v| Duration::from_nanos(v, fsp as i8))
+                                .transpose()?,
+                        );
+                    }
+                    VectorValue::Duration(native).into()
                 }
                 DataType::FixedSizeBinary(_) => {
                     if !DecimalIntermediateLayout::from_arrow_field(field).map_err(diagnostic)?
@@ -252,15 +288,12 @@ fn output_columns(page: &RecordBatch, result: &[FieldType]) -> Result<LazyBatchC
                     let array = column.as_any().downcast_ref::<Decimal256Array>().unwrap();
                     return column_values::write_decimal(array);
                 }
-                // All civil types share a Struct. Only DATE is writable.
-                DataType::Struct(_)
-                    if native.get_tp() == tidb_query_datatype::FieldTypeTp::Date as i32 =>
-                {
+                DataType::Struct(_) => {
                     let dates = column
                         .as_any()
                         .downcast_ref::<arrow_array::StructArray>()
-                        .ok_or_else(|| diagnostic("unexpected DATE array"))?;
-                    return column_values::write_date(dates);
+                        .unwrap();
+                    return column_values::write_civil(dates, resolved::field_type(native)?.kind);
                 }
                 DataType::Binary => {
                     let array = column.as_any().downcast_ref::<BinaryArray>().unwrap();
@@ -292,10 +325,9 @@ impl<Src: BatchExecutor> ProjectionExec<Src> {
         drained: BatchExecIsDrain,
         direct: Option<&crate::tiforth_direct::DirectPage>,
     ) -> Result<LazyBatchColumnVec> {
-        if drained == BatchExecIsDrain::PagingDrain {
-            return Err(diagnostic("paged scan in unary projection"));
-        }
-        let last = drained == BatchExecIsDrain::Drain;
+        // PagingDrain ends this fragment, but the runner needs the
+        // original drain kind to return the scanned range for resumption.
+        let last = drained.stop();
         let input: Option<Batch> = if rows.is_empty() {
             None
         } else {
@@ -518,8 +550,9 @@ mod output_tests {
             field.set_charset("binary".into());
             let writable = match tp {
                 Tiny | Short | Int24 | Long | LongLong | Double | NewDecimal | Json | Date
-                | VarChar | VarString | String | TinyBlob | MediumBlob | Blob | LongBlob => true,
-                Float | DateTime | Timestamp | Duration | TiDbVectorFloat32 => false,
+                | VarChar | VarString | String | TinyBlob | MediumBlob | Blob | LongBlob
+                | Float | DateTime | Timestamp | Duration => true,
+                TiDbVectorFloat32 => false,
                 Unspecified | Null | Year | NewDate | Bit | Enum | Set | Geometry => {
                     assert_eq!(
                         host_binding().check_output(&wire(&field), PhysicalLayout::Default),
