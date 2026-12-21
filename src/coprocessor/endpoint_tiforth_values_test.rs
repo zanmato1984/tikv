@@ -14,6 +14,7 @@ fn tiforth_decimal_json_through_endpoint() {
         expr::EvalContext,
     };
     use tidb_query_executors::{
+        runner::{BoundaryReceipt, RouteCapture},
         tiforth_count_test::observe_first_page,
         tiforth_projection_test::{native_selections, observe},
     };
@@ -23,6 +24,23 @@ fn tiforth_decimal_json_through_endpoint() {
     };
 
     use crate::storage::txn::tests::{must_commit, must_prewrite_put};
+
+    /// A TiForth root encodes its Arrow pages straight into the response;
+    /// each encoded batch leaves one `out` receipt. A native root, or a
+    /// TiForth root that falls back to TiKV columns, leaves none.
+    fn assert_out(receipts: &[BoundaryReceipt], enabled: bool, rows: u64, bytes: usize) {
+        if !enabled {
+            assert!(receipts.is_empty(), "{receipts:?}");
+            return;
+        }
+        assert!(!receipts.is_empty(), "no Arrow encoding");
+        assert!(
+            receipts.iter().all(|r| r.direction == "out" && r.ns > 0),
+            "{receipts:?}"
+        );
+        assert_eq!(receipts.iter().map(|r| r.rows).sum::<u64>(), rows);
+        assert_eq!(receipts.iter().map(|r| r.bytes).sum::<u64>(), bytes as u64);
+    }
 
     fn column(slot: i64, tp: FieldTypeTp, width: i32, scale: i32) -> ColumnInfo {
         let mut column = ColumnInfo::default();
@@ -239,9 +257,17 @@ fn tiforth_decimal_json_through_endpoint() {
     aggregate.set_output_offsets(vec![0, 1, 2, 3]);
     for enabled in [false, true] {
         let observer = observe("decimal-sum-avg-native");
-        let copr = endpoint(enabled, 64 << 20);
+        let capture = RouteCapture::new("decimal-sum-avg".into(), "71".into());
+        let copr = endpoint(enabled, 64 << 20).with_route_capture(capture.clone());
         let output = response(&copr, request(71, &aggregate));
         let raw = row_bytes(&output);
+        // The HashAgg root's groups leave through the Arrow encoder.
+        assert_out(
+            &capture.take_boundary(),
+            enabled,
+            rows.len() as u64,
+            raw.len(),
+        );
         let values = tidb_query_datatype::codec::datum::decode(&mut raw.as_slice()).unwrap();
         assert_eq!(values.len(), rows.len() * 4);
         let mut groups = std::collections::BTreeMap::new();
@@ -314,6 +340,7 @@ fn tiforth_decimal_json_through_endpoint() {
             .chain([fields[3].clone()])
             .collect();
         let mut expected_wire = Vec::new();
+        let expected_rows = expected.len();
         for id in expected {
             let (values, decimal, json) = &rows[id as usize - 1];
             let encoded: Vec<_> = [Datum::I64(id)]
@@ -327,10 +354,19 @@ fn tiforth_decimal_json_through_endpoint() {
         for enabled in [false, true] {
             let stages = native_selections::observe_with_projection(dag.get_executors());
             let encoder = observe(dag.get_executors().last().unwrap().get_executor_id());
-            let copr = endpoint(enabled, 64 << 20);
+            let capture = RouteCapture::new(format!("decimal-json-{label}"), "71".into());
+            let copr = endpoint(enabled, 64 << 20).with_route_capture(capture.clone());
             let res = response(&copr, request(71, &dag));
             let actual = row_bytes(&res);
             assert_eq!(actual, expected_wire, "{label}/{enabled}: encoded rows");
+            // The Projection root, also under the TiForth LIMIT, leaves
+            // through the Arrow encoder; the LIMIT trims its rows.
+            assert_out(
+                &capture.take_boundary(),
+                enabled,
+                expected_rows as u64,
+                actual.len(),
+            );
             assert_eq!(
                 encoder.trace.lock().unwrap().encoded_schema,
                 encoding_fields
@@ -403,6 +439,12 @@ fn tiforth_decimal_json_through_endpoint() {
                 chunk_dag.set_encode_type(EncodeType::TypeChunk);
                 let chunk_res = response(&copr, request(71, &chunk_dag));
                 assert_eq!(chunk_res.get_encode_type(), EncodeType::TypeChunk);
+                assert_out(
+                    &capture.take_boundary(),
+                    enabled,
+                    expected_rows as u64,
+                    row_bytes(&chunk_res).len(),
+                );
                 let mut decoded_wire = Vec::new();
                 for chunk in chunk_res.get_chunks() {
                     let mut bytes = chunk.get_rows_data();

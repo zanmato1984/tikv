@@ -42,6 +42,7 @@ use crate::{
         Delivery, Fragment,
         locate::{LocateFragment, LocateTypes},
     },
+    tiforth_wire::WriteBack,
 };
 
 enum BoundPipe {
@@ -138,6 +139,7 @@ impl Plan {
             memory: self.memory,
             fragment: pipe.open(tasks).map_err(diagnostic)?,
             direct: Default::default(),
+            arrow: None,
             #[cfg(feature = "testexport")]
             observer,
         })
@@ -156,6 +158,9 @@ pub(crate) struct ProjectionExec<Src> {
     fragment: ProjectionFragment,
     /// The integer columns the scan decodes for this projection.
     direct: crate::tiforth_direct::DirectIntegers,
+    /// The pages of this batch when the projection is the DAG root; the
+    /// runner encodes them (`take_arrow_output`).
+    arrow: Option<ArrowOutput>,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
 }
@@ -445,15 +450,20 @@ impl<Src: BatchExecutor> ProjectionExec<Src> {
             }
             stats.finishes += usize::from(output.finished);
         }
-        match page {
-            Some(page) => output_columns(&page, &self.result),
-            None => Ok(LazyBatchColumnVec::empty()),
+        match (page, &mut self.arrow) {
+            (Some(page), Some(arrow)) => {
+                arrow.push(page);
+                Ok(LazyBatchColumnVec::empty())
+            }
+            (Some(page), None) => output_columns(&page, &self.result),
+            (None, _) => Ok(LazyBatchColumnVec::empty()),
         }
     }
 
     async fn project_next(&mut self, demand: usize) -> BatchExecuteResult {
         let mut child = self.src.next_batch(demand).await;
         let page = self.direct.take(child.physical_columns.rows_len());
+        let handed = self.arrow.as_ref().map_or(0, ArrowOutput::rows);
         let result = child.is_drained.and_then(|drained| {
             let page = page?;
             self.project(
@@ -471,8 +481,13 @@ impl<Src: BatchExecutor> ProjectionExec<Src> {
         if let Some(typed) = &self.typed {
             typed.take_warnings_at(&child.logical_rows, &mut child.warnings);
         }
+        // A root's rows are the page it handed over in this call.
+        let rows = match &self.arrow {
+            Some(arrow) => arrow.rows() - handed,
+            None => columns.rows_len(),
+        };
         BatchExecuteResult {
-            logical_rows: (0..columns.rows_len()).collect(),
+            logical_rows: (0..rows).collect(),
             physical_columns: columns,
             is_drained: status,
             warnings: child.warnings,
@@ -497,6 +512,9 @@ impl<Src: BatchExecutor> BatchExecutor for ProjectionExec<Src> {
         self.src.consume_and_fill_intermediate_results(results)
     }
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
+        if let Some(arrow) = &mut self.arrow {
+            arrow.clear();
+        }
         // The parent's bounded request is safe as long as this projection
         // cannot overtake a condition from the next input row.
         let requested = scan_rows.min(crate::runner::BATCH_MAX_SIZE);
@@ -521,6 +539,13 @@ impl<Src: BatchExecutor> BatchExecutor for ProjectionExec<Src> {
             let mut next = self.project_next(demand).await;
             result.warnings.merge(&mut next.warnings);
             result.is_drained = next.is_drained;
+            if let (Err(error), Some(arrow)) = (&mut result.is_drained, &mut self.arrow) {
+                // The write-back would have failed on an earlier page before
+                // this one was projected.
+                let failure = std::mem::replace(error, other_err!("superseded"));
+                *error = arrow.precede(failure, &self.result);
+                arrow.clear();
+            }
             if result.is_drained.is_err() {
                 result.physical_columns = LazyBatchColumnVec::empty();
             } else if result.physical_columns.columns_len() == 0 {
@@ -535,7 +560,11 @@ impl<Src: BatchExecutor> BatchExecutor for ProjectionExec<Src> {
                     into.mut_decoded().append(from.mut_decoded());
                 }
             }
-            result.logical_rows = (0..result.physical_columns.rows_len()).collect();
+            let rows = match &self.arrow {
+                Some(arrow) => arrow.rows(),
+                None => result.physical_columns.rows_len(),
+            };
+            result.logical_rows = (0..rows).collect();
         }
         result
     }
@@ -556,6 +585,15 @@ impl<Src: BatchExecutor> BatchExecutor for ProjectionExec<Src> {
     }
     fn can_be_cached(&self) -> bool {
         self.src.can_be_cached()
+    }
+
+    fn route_arrow_output(&mut self) -> bool {
+        self.arrow = Some(ArrowOutput::new(WriteBack::Projection));
+        true
+    }
+
+    fn take_arrow_output(&mut self) -> Option<ArrowOutput> {
+        self.arrow.as_mut().and_then(ArrowOutput::take)
     }
 }
 

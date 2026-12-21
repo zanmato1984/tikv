@@ -43,7 +43,7 @@ use tipb::AggFunctionMode;
 use tipb::{Aggregation, Expr, ExprType, FieldType};
 
 use self::product::{Error as HashAggError, Types as HashAggTypes};
-use crate::{interface::*, runner::BATCH_MAX_SIZE};
+use crate::{interface::*, runner::BATCH_MAX_SIZE, tiforth_wire::WriteBack};
 
 const PAGE_ROWS: usize = 32;
 /// Result page of the grouped COUNT route: up to one runner batch, whatever
@@ -143,6 +143,7 @@ impl CountPlan {
             input,
             pull,
             direct: Default::default(),
+            arrow: None,
             #[cfg(feature = "testexport")]
             quota: quota.pool().clone(),
         })
@@ -385,6 +386,9 @@ pub(crate) struct CountExec<Src> {
     pull: tiforth_pipeline::pull::BatchPull<HashAggError>,
     /// The key column the scan decodes for this COUNT.
     direct: crate::tiforth_direct::DirectIntegers,
+    /// The pages of this batch when the COUNT is the DAG root; the runner
+    /// encodes each slot from its page column (`take_arrow_output`).
+    arrow: Option<ArrowOutput>,
     #[cfg(feature = "testexport")]
     quota: Arc<MemoryQuota>,
 }
@@ -469,7 +473,14 @@ impl<Src: BatchExecutor> CountExec<Src> {
                 if let Some(counts) = page.column(1).as_any().downcast_ref::<Int64Array>() {
                     crate::tiforth_count_test::capture(&self.quota, counts);
                 }
-                Ok((count_columns(&page)?, BatchExecIsDrain::Remain))
+                let columns = match &mut self.arrow {
+                    Some(arrow) => {
+                        arrow.push(page);
+                        LazyBatchColumnVec::empty()
+                    }
+                    None => count_columns(&page)?,
+                };
+                Ok((columns, BatchExecIsDrain::Remain))
             }
         }
     }
@@ -493,17 +504,35 @@ impl<Src: BatchExecutor> BatchExecutor for CountExec<Src> {
     }
 
     async fn next_batch(&mut self, _scan_rows: usize) -> BatchExecuteResult {
+        if let Some(arrow) = &mut self.arrow {
+            arrow.clear();
+        }
         let mut warnings = EvalWarnings::default();
         let (columns, status) = match self.step(&mut warnings).await {
             Ok((columns, drained)) => (columns, Ok(drained)),
             Err(e) => (LazyBatchColumnVec::empty(), Err(e)),
         };
+        let rows = match &mut self.arrow {
+            Some(arrow) if status.is_err() => {
+                arrow.clear();
+                0
+            }
+            Some(arrow) => arrow.rows(),
+            None => columns.rows_len(),
+        };
         #[cfg(feature = "testexport")]
-        resolved::observe_handoff(
-            &self.observer,
-            &columns,
-            matches!(status, Ok(BatchExecIsDrain::Drain)),
-        );
+        match &self.arrow {
+            Some(arrow) => resolved::observe_arrow_handoff(
+                &self.observer,
+                arrow,
+                matches!(status, Ok(BatchExecIsDrain::Drain)),
+            ),
+            None => resolved::observe_handoff(
+                &self.observer,
+                &columns,
+                matches!(status, Ok(BatchExecIsDrain::Drain)),
+            ),
+        }
         let columns = if columns.columns_len() > 0 && self.slots.as_slice() != [0, 1] {
             self.slots
                 .iter()
@@ -514,7 +543,7 @@ impl<Src: BatchExecutor> BatchExecutor for CountExec<Src> {
             columns
         };
         BatchExecuteResult {
-            logical_rows: (0..columns.rows_len()).collect(),
+            logical_rows: (0..rows).collect(),
             physical_columns: columns,
             warnings,
             is_drained: status,
@@ -538,6 +567,17 @@ impl<Src: BatchExecutor> BatchExecutor for CountExec<Src> {
     }
     fn can_be_cached(&self) -> bool {
         self.src.can_be_cached()
+    }
+    fn route_arrow_output(&mut self) -> bool {
+        // TiKV's write-back builds `[count, key]` from page columns 1 and 0,
+        // and each result slot reads one of them. Read the page column
+        // instead of cloning the column.
+        let permutation = self.slots.iter().map(|&slot| usize::from(slot == 0));
+        self.arrow = Some(ArrowOutput::new(WriteBack::Count).permuted(permutation.collect()));
+        true
+    }
+    fn take_arrow_output(&mut self) -> Option<ArrowOutput> {
+        self.arrow.as_mut().and_then(ArrowOutput::take)
     }
 }
 

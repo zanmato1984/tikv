@@ -27,7 +27,7 @@ use tiforth_types::{
 use tipb::AggFunctionMode;
 
 use super::*;
-use crate::BatchProjectionExecutor;
+use crate::{BatchProjectionExecutor, tiforth_wire::WriteBack};
 
 #[path = "tiforth_prepared_simple_agg.rs"]
 pub(super) mod simple;
@@ -140,6 +140,7 @@ impl PreparedOutput {
             output: self.schema,
             input,
             pull: Some(pull),
+            arrow: None,
             #[cfg(feature = "testexport")]
             observer: crate::tiforth_projection_test::lookup(_id),
         }
@@ -359,6 +360,9 @@ pub(crate) struct PreparedAggregateExec<Src: BatchExecutor> {
     output: Vec<FieldType>,
     input: Arc<Input>,
     pull: Option<tiforth_pipeline::pull::BatchPull<HashAggError>>,
+    /// The page of this batch when the aggregate is the DAG root; the
+    /// runner encodes it (`take_arrow_output`).
+    arrow: Option<ArrowOutput>,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
 }
@@ -407,7 +411,16 @@ impl<Src: BatchExecutor> PreparedAggregateExec<Src> {
                 waiter.resume();
                 Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Remain))
             }
-            Step::Output(Some(page)) => Ok((output_columns(&page)?, BatchExecIsDrain::Remain)),
+            Step::Output(Some(page)) => {
+                let columns = match &mut self.arrow {
+                    Some(arrow) => {
+                        arrow.push(page);
+                        LazyBatchColumnVec::empty()
+                    }
+                    None => output_columns(&page)?,
+                };
+                Ok((columns, BatchExecIsDrain::Remain))
+            }
             Step::Output(None) => Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain)),
         }
     }
@@ -433,10 +446,21 @@ impl<Src: BatchExecutor> BatchExecutor for PreparedAggregateExec<Src> {
     }
 
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
+        if let Some(arrow) = &mut self.arrow {
+            arrow.clear();
+        }
         let mut warnings = EvalWarnings::default();
         let (columns, status) = match self.step(scan_rows, &mut warnings).await {
             Ok((columns, drained)) => (columns, Ok(drained)),
             Err(error) => (LazyBatchColumnVec::empty(), Err(error)),
+        };
+        let rows = match &mut self.arrow {
+            Some(arrow) if status.is_err() => {
+                arrow.clear();
+                0
+            }
+            Some(arrow) => arrow.rows(),
+            None => columns.rows_len(),
         };
         if !matches!(status, Ok(BatchExecIsDrain::Remain)) {
             self.pull = None;
@@ -446,11 +470,11 @@ impl<Src: BatchExecutor> BatchExecutor for PreparedAggregateExec<Src> {
         if let Some(observer) = &self.observer {
             let mut trace = observer.lock().unwrap();
             let drained = matches!(status, Ok(BatchExecIsDrain::Drain));
-            trace.pages.push((columns.rows_len(), drained));
+            trace.pages.push((rows, drained));
             trace.finishes += usize::from(drained);
         }
         BatchExecuteResult {
-            logical_rows: (0..columns.rows_len()).collect(),
+            logical_rows: (0..rows).collect(),
             physical_columns: columns,
             warnings,
             is_drained: status,
@@ -479,6 +503,15 @@ impl<Src: BatchExecutor> BatchExecutor for PreparedAggregateExec<Src> {
 
     fn can_be_cached(&self) -> bool {
         self.src.can_be_cached()
+    }
+
+    fn route_arrow_output(&mut self) -> bool {
+        self.arrow = Some(ArrowOutput::new(WriteBack::Aggregate));
+        true
+    }
+
+    fn take_arrow_output(&mut self) -> Option<ArrowOutput> {
+        self.arrow.as_mut().and_then(ArrowOutput::take)
     }
 }
 

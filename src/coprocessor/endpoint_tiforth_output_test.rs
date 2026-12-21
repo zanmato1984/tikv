@@ -6,13 +6,17 @@ fn tiforth_projection_outputs_through_endpoint() {
     use tidb_query_datatype::{
         FieldTypeTp,
         codec::{
+            chunk::Chunk,
             datum::{self, Datum},
             mysql::{Duration, Time, TimeType, VectorFloat32},
             table::{encode_row, encode_row_key},
         },
         expr::EvalContext,
     };
-    use tidb_query_executors::tiforth_projection_test::{native_selections, observe};
+    use tidb_query_executors::{
+        runner::{BoundaryReceipt, RouteCapture},
+        tiforth_projection_test::{native_selections, observe},
+    };
     use tikv_util::config::ReadableSize;
     use tipb::{ColumnInfo, EncodeType, ExecType, ExprType, ScalarFuncSig, SelectResponse};
 
@@ -110,6 +114,21 @@ fn tiforth_projection_outputs_through_endpoint() {
         &CoprReadPoolConfig::default_for_test(),
         engine,
     ));
+    // A TiForth root encodes its Arrow pages straight into the response. Each
+    // encoded batch leaves one `out` receipt; the native route leaves none.
+    let assert_out = |receipts: &[BoundaryReceipt], rows: u64, bytes: usize, label: &str| {
+        assert!(!receipts.is_empty(), "{label}: no Arrow encoding");
+        assert!(
+            receipts.iter().all(|r| r.direction == "out" && r.ns > 0),
+            "{label}: {receipts:?}"
+        );
+        assert_eq!(receipts.iter().map(|r| r.rows).sum::<u64>(), rows, "{label}");
+        assert_eq!(
+            receipts.iter().map(|r| r.bytes).sum::<u64>(),
+            bytes as u64,
+            "{label}"
+        );
+    };
     let mut cases = vec![
         ("date", vec![slot(0)], true),
         (
@@ -189,9 +208,11 @@ fn tiforth_projection_outputs_through_endpoint() {
         range.set_end(encode_row_key(TABLE, 6));
         request.mut_ranges().push(range);
         let mut native = None;
+        let mut native_chunk = None;
         for enabled in [false, true] {
             let encoder = observe(dag.get_executors().last().unwrap().get_executor_id());
             let stages = native_selections::observe_with_projection(dag.get_executors());
+            let capture = RouteCapture::new(format!("projection-output-{label}"), "1".into());
             let endpoint = Endpoint::<RocksEngine>::new(
                 &Config {
                     end_point_enable_tiforth: enabled,
@@ -204,7 +225,8 @@ fn tiforth_projection_outputs_through_endpoint() {
                 ResourceTagFactory::new_for_test(),
                 Arc::new(QuotaLimiter::default()),
                 None,
-            );
+            )
+            .with_route_capture(capture.clone());
             let outer = block_on(endpoint.parse_and_handle_unary_request(request.clone(), None));
             assert!(
                 !outer.has_region_error() && outer.get_other_error().is_empty(),
@@ -312,6 +334,7 @@ fn tiforth_projection_outputs_through_endpoint() {
                 expected_fields,
                 "{label}"
             );
+            let data_len = data.len();
             if enabled && !flattened && label != "from_days" {
                 assert_eq!(native.as_ref(), Some(&data), "{label}");
             } else if !enabled {
@@ -322,6 +345,12 @@ fn tiforth_projection_outputs_through_endpoint() {
             };
             let trace = stage.trace.lock().unwrap();
             let routed = enabled && writable;
+            let receipts = capture.take_boundary();
+            if routed {
+                assert_out(&receipts, 5, data_len, label);
+            } else {
+                assert!(receipts.is_empty(), "{label}: {receipts:?}");
+            }
             if routed {
                 assert_eq!(trace.opens, ["projection"], "{label}: {trace:?}");
             } else {
@@ -341,6 +370,45 @@ fn tiforth_projection_outputs_through_endpoint() {
                 "projection output {label}: on={enabled} opens={:?} native={} decline={:?}",
                 trace.opens, trace.native, trace.catalog_decline
             );
+            // The same rows as TypeChunk, after the observations above.
+            drop(trace);
+            if writable {
+                let mut chunk_dag = dag.clone();
+                chunk_dag.set_encode_type(EncodeType::TypeChunk);
+                let mut chunk_request = request.clone();
+                chunk_request.set_data(chunk_dag.write_to_bytes().unwrap());
+                let outer = block_on(endpoint.parse_and_handle_unary_request(chunk_request, None));
+                assert!(
+                    !outer.has_region_error() && outer.get_other_error().is_empty(),
+                    "{label}: {outer:?}"
+                );
+                let res: SelectResponse = protobuf::parse_from_bytes(outer.get_data()).unwrap();
+                assert!(!res.has_error(), "{label}: {res:?}");
+                assert_eq!(res.get_encode_type(), EncodeType::TypeChunk, "{label}");
+                let mut chunk_data = Vec::new();
+                let mut decoded = 0;
+                for chunk in res.get_chunks() {
+                    let mut bytes = chunk.get_rows_data();
+                    decoded += Chunk::decode_for_test(&mut bytes, &expected_fields)
+                        .unwrap()
+                        .num_rows();
+                    assert!(bytes.is_empty(), "{label}");
+                    chunk_data.extend_from_slice(chunk.get_rows_data());
+                }
+                assert_eq!(decoded, 5, "{label}");
+                let receipts = capture.take_boundary();
+                if enabled {
+                    assert_out(&receipts, 5, chunk_data.len(), label);
+                    // A real result has one chunk image on both routes.
+                    if matches!(label, "cast" | "multiply-real" | "float" | "double") {
+                        assert_eq!(native_chunk.as_ref(), Some(&chunk_data), "{label}");
+                    }
+                } else {
+                    assert!(receipts.is_empty(), "{label}: {receipts:?}");
+                    native_chunk = Some(chunk_data);
+                }
+                assert_eq!(endpoint.settled_memory_quota_in_use_for_test(), 0);
+            }
         }
     }
 }

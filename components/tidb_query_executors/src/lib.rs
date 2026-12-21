@@ -54,8 +54,6 @@ pub mod tiforth_projection_test;
 mod tiforth_resolved;
 mod tiforth_selection;
 mod tiforth_stream;
-// The runner and the TiForth roots use it from the next change on.
-#[allow(dead_code)]
 mod tiforth_wire;
 mod top_n_executor;
 mod util;

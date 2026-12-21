@@ -63,10 +63,13 @@ struct IntermediateOutputChannel {
 pub const MAX_TIFORTH_TASKS: usize = crate::tiforth_stream::MAX_TASKS;
 
 pub(crate) mod routes;
-pub use routes::RouteCapture;
+pub use routes::{BoundaryReceipt, RouteCapture};
 use routes::{Engine, Routes};
 
-use crate::{tiforth_memory::OperatorMemory, tiforth_projection::resolved::Binding};
+use crate::{
+    interface::ArrowOutput, tiforth_memory::OperatorMemory, tiforth_projection::resolved::Binding,
+    tiforth_wire::ResponseEncoder,
+};
 
 /// One endpoint decision for the entire request, including nested operators.
 pub struct TiforthOptions {
@@ -193,6 +196,13 @@ pub struct BatchExecutorsRunner<SS> {
     /// It is None when BatchExecutorsRunner is created
     /// and will be set to Some by the inner code by demand
     reserved_intermediate_results: Option<Vec<Vec<BatchExecuteResult>>>,
+
+    /// Encodes a TiForth root's Arrow pages (`take_arrow_output`). It binds
+    /// on the first of them.
+    response_encoder: Option<ResponseEncoder>,
+
+    /// Receives the `out` boundary receipts.
+    capture: Option<RouteCapture>,
 }
 
 // We assign a dummy type `()` so that we can omit the type when calling
@@ -1415,6 +1425,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         let config = Arc::new(config);
         let intermediate_output_descriptors = req.take_intermediate_output_channels();
         let operator_memory = tiforth.quota.map(OperatorMemory::from);
+        let capture = tiforth.capture.clone();
         let tree = build_executors_with_warning_batches::<_, F>(
             req.take_executors().into(),
             &intermediate_output_descriptors,
@@ -1440,7 +1451,13 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             batch_unary_warnings,
             Some((req.get_time_zone_name(), req.get_time_zone_offset())),
         );
-        let out_most_executor = OperatorMemory::finish(operator_memory.as_ref(), tree)?;
+        let mut out_most_executor = OperatorMemory::finish(operator_memory.as_ref(), tree)?;
+        // The root (or the root under TiForth LIMITs) hands its Arrow pages
+        // to the response encoder, unless an intermediate output channel
+        // also reads the tree's TiKV columns.
+        if intermediate_output_descriptors.is_empty() {
+            out_most_executor.route_arrow_output();
+        }
 
         let req_encode_type = req.get_encode_type();
         let get_encode_type_with_check =
@@ -1522,6 +1539,8 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             quota_limiter,
             intermediate_channels,
             reserved_intermediate_results: None,
+            response_encoder: None,
+            capture,
         })
     }
 
@@ -1831,6 +1850,9 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         self.deadline.check()?;
 
         let mut result = self.out_most_executor.next_batch(batch_size).await;
+        // Take the root's Arrow pages even from a failed batch, which drops
+        // them with its rows.
+        let arrow = self.out_most_executor.take_arrow_output();
         result.is_drained =
             OperatorMemory::finish(self.operator_memory.as_ref(), result.is_drained);
         let is_drained = match result.is_drained {
@@ -1839,19 +1861,23 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         };
 
         if !result.logical_rows.is_empty() {
-            assert_eq!(
-                result.physical_columns.columns_len(),
-                self.out_most_executor.schema().len()
-            );
-            encode_result_to_chunk(
-                ctx,
-                is_streaming,
-                self.encode_type,
-                self.out_most_executor.schema(),
-                &self.output_offsets,
-                &mut result,
-                chunk,
-            )?;
+            if let Some(output) = arrow {
+                self.encode_arrow(is_streaming, &output, result.logical_rows.len(), chunk, ctx)?;
+            } else {
+                assert_eq!(
+                    result.physical_columns.columns_len(),
+                    self.out_most_executor.schema().len()
+                );
+                encode_result_to_chunk(
+                    ctx,
+                    is_streaming,
+                    self.encode_type,
+                    self.out_most_executor.schema(),
+                    &self.output_offsets,
+                    &mut result,
+                    chunk,
+                )?;
+            }
             record_len += result.logical_rows.len();
             if chunk.has_rows_data() {
                 read_bytes_len += chunk.get_rows_data().len();
@@ -1869,6 +1895,50 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             read_bytes_len += bytes_len;
         }
         Ok((is_drained, record_len, read_bytes_len))
+    }
+
+    /// Encode a TiForth root's Arrow pages straight into the response, in
+    /// place of `encode_result_to_chunk` over written-back TiKV columns.
+    /// TypeDefault and streaming write datums, TypeChunk columns, byte for
+    /// byte as that path does.
+    fn encode_arrow(
+        &mut self,
+        is_streaming: bool,
+        output: &ArrowOutput,
+        rows: usize,
+        chunk: &mut Chunk,
+        ctx: &mut EvalContext,
+    ) -> Result<()> {
+        if output.rows() != rows {
+            return Err(other_err!(
+                "TiForth response: {} Arrow rows for {} logical rows",
+                output.rows(),
+                rows
+            ));
+        }
+        let timer = tikv_util::time::Instant::now();
+        let schema = self.out_most_executor.schema();
+        if self.response_encoder.is_none() {
+            let encoder = ResponseEncoder::bind(schema, output, &self.output_offsets)?;
+            self.response_encoder = Some(encoder);
+        }
+        let encoder = self.response_encoder.as_ref().unwrap();
+        let data = chunk.mut_rows_data();
+        let start = data.len();
+        if is_streaming || self.encode_type == EncodeType::TypeDefault {
+            encoder.encode_default(output, schema, ctx, data)?;
+        } else {
+            encoder.encode_chunk(output, schema, data)?;
+        }
+        if let Some(capture) = &self.capture {
+            capture.record_boundary(BoundaryReceipt {
+                direction: "out",
+                ns: timer.saturating_elapsed().as_nanos() as u64,
+                rows: rows as u64,
+                bytes: (data.len() - start) as u64,
+            });
+        }
+        Ok(())
     }
 
     fn make_stream_response(
