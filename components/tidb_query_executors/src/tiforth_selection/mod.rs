@@ -28,9 +28,7 @@ use tiforth_functions::{scalar::Scalar, statement::StatementSettings};
 use tiforth_host_binding::{CallMetadata, WireCall, WireOperand};
 use tiforth_memory::{HostMemory, ScalarLayout, SiteId};
 use tiforth_operator::selection::{SelectionPipe, SelectionPlan};
-use tiforth_types::{
-    IntegerStorage, LogicalField, LogicalSchema, PhysicalLayout, SqlKind, SqlType,
-};
+use tiforth_types::{LogicalField, LogicalSchema, PhysicalLayout, SqlKind, SqlType};
 #[cfg(test)]
 use tikv_util::memory::MemoryQuota;
 use tipb::{Expr, ExprType, FieldType, Selection};
@@ -399,8 +397,8 @@ pub(crate) struct SelectionExec<Src> {
     input: HostInput,
     memory: HostMemory,
     fragment: Fragment,
-    /// The integer columns the scan decodes for this chain.
-    direct: crate::tiforth_direct::DirectIntegers,
+    /// The scan columns this chain reads as Arrow (`tiforth_scan`).
+    direct: crate::tiforth_direct::DirectColumns,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
 }
@@ -409,7 +407,7 @@ impl<Src> SelectionExec<Src> {
     /// What each operand slot needs from the scan, or `None` when this
     /// Selection keeps every native column (an ordered pair reads its
     /// second operands from the native page inside the pipeline).
-    pub(crate) fn direct_needs(&self) -> Option<Vec<(usize, Option<IntegerStorage>)>> {
+    pub(crate) fn direct_needs(&self) -> Option<Vec<crate::tiforth_direct::Need>> {
         if matches!(self.input, HostInput::Ordered(_)) || self.bound.second.is_some() {
             return None;
         }
@@ -419,17 +417,12 @@ impl<Src> SelectionExec<Src> {
                 .slots
                 .iter()
                 .enumerate()
-                .map(|(i, &slot)| {
-                    (
-                        slot,
-                        IntegerStorage::from_data_type(operands.schema.field(i).data_type()),
-                    )
-                })
+                .map(|(i, &slot)| (slot, Some(operands.schema.fields()[i].clone())))
                 .collect(),
         )
     }
 
-    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectIntegers) -> Self {
+    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectColumns) -> Self {
         self.direct = direct;
         self
     }
@@ -492,9 +485,9 @@ impl Operands {
         let [left, right] = self.slots;
         let order = if left <= right { [0, 1] } else { [1, 0] };
         let logical = LogicalRows::from_slice(rows);
-        let direct_column = |slot: usize| direct.and_then(|page| page.column(slot));
         let decode = |columns: &mut LazyBatchColumnVec, context: &mut EvalContext, i: usize| {
-            if direct_column(self.slots[i]).is_some() {
+            // Decoded by the scan (`tiforth_scan`).
+            if direct.is_some_and(|page| page.has(self.slots[i])) {
                 return Ok(());
             }
             columns[self.slots[i]].ensure_decoded(context, &self.native[i], logical)
@@ -521,12 +514,12 @@ impl Operands {
         );
         self.decode(context, columns, rows, direct)?;
         let [left, right] = self.slots;
-        let direct_column = |slot: usize| direct.and_then(|page| page.column(slot));
         let physical = self.physical_nullable.as_ref().unwrap_or(&self.schema);
         let operand = |side, slot| {
             input_column(
                 &columns[slot],
-                direct_column(slot),
+                direct,
+                slot,
                 rows,
                 physical.field(side),
                 memory,

@@ -405,7 +405,9 @@ mod tests {
     }
 }
 
-fn civil_time(mut time: Time, context: &mut EvalContext) -> Result<DateTimeValue> {
+/// A decoded native civil value as TiForth's civil cell: the import of a
+/// native column, and the scan's decode (`tiforth_scan`).
+pub(crate) fn civil_time(mut time: Time, context: &mut EvalContext) -> Result<DateTimeValue> {
     // A native IF may return a DATETIME(0) value under a DATETIME(6)
     // declaration. Keep the original cell tag before packing session time:
     // the native decoder has already converted TIMESTAMP from UTC.
@@ -995,31 +997,31 @@ impl TypedInputs {
         }
     }
 
-    /// What each input slot needs from the scan: an integer storage read
-    /// straight from the row format, or `None` for the native column.
-    pub(crate) fn direct_needs(&self, schema: &Schema) -> Vec<(usize, Option<IntegerStorage>)> {
+    /// What each input slot needs from the scan: its column decoded into
+    /// the Arrow field this stage binds (`tiforth_scan`).
+    pub(crate) fn direct_needs(&self, schema: &Schema) -> Vec<crate::tiforth_direct::Need> {
         self.slots
             .iter()
             .enumerate()
-            .map(|(i, &slot)| {
-                (
-                    slot,
-                    IntegerStorage::from_data_type(schema.field(i).data_type()),
-                )
-            })
+            .map(|(i, &slot)| (slot, Some(schema.fields()[i].clone())))
             .collect()
     }
 
     /// Lazy decoding replaces every unrequested physical value with NULL.
     /// Decode the union of the predicate pages before the first page reads
     /// a lazy column. Integers read raw datums without changing the column.
+    /// A column the scan decoded (`direct`) has no native value to decode.
     pub(crate) fn decode_selection_batch(
         &mut self,
         columns: &mut LazyBatchColumnVec,
         rows: &[usize],
         schema: &Schema,
+        direct: Option<&crate::tiforth_direct::DirectPage>,
     ) -> Result<()> {
         for (i, field) in self.native.iter().enumerate() {
+            if direct.is_some_and(|page| page.has(self.slots[i])) {
+                continue;
+            }
             if IntegerStorage::from_data_type(schema.field(i).data_type()).is_none() {
                 columns[self.slots[i]].ensure_decoded(
                     &mut self.context,
@@ -1042,13 +1044,9 @@ impl TypedInputs {
         let mut arrays = Vec::with_capacity(self.native.len());
         for (i, field) in self.native.iter().enumerate() {
             let arrow = schema.field(i);
-            if let Some(array) = direct.and_then(|page| page.column(self.slots[i])) {
-                arrays.push(crate::tiforth_direct::read(
-                    array,
-                    rows,
-                    arrow.data_type(),
-                    memory,
-                )?);
+            // Decoded by the scan (`tiforth_scan`).
+            if let Some(page) = direct.filter(|page| page.has(self.slots[i])) {
+                arrays.push(page.read(self.slots[i], rows, arrow.data_type(), memory)?);
                 continue;
             }
             let column = &mut columns[self.slots[i]];

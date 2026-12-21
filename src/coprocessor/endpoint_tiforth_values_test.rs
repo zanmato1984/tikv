@@ -33,6 +33,13 @@ fn tiforth_decimal_json_through_endpoint() {
             assert!(receipts.is_empty(), "{receipts:?}");
             return;
         }
+        // The scan's conversions into Arrow (`in`) come with the encoder's.
+        let (inbound, receipts): (Vec<_>, Vec<_>) =
+            receipts.iter().partition(|r| r.direction == "in");
+        assert!(
+            inbound.iter().all(|r| r.ns > 0 && r.rows > 0),
+            "{inbound:?}"
+        );
         assert!(!receipts.is_empty(), "no Arrow encoding");
         assert!(
             receipts.iter().all(|r| r.direction == "out" && r.ns > 0),

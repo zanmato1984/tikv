@@ -250,7 +250,7 @@ pub(super) fn run() -> Vec<Value> {
     assert_eq!(quota.in_use(), 0);
     let denied = observation.denial().unwrap();
     // The scan decodes the COUNT keys straight from the row format into a
-    // page sized to the scan batch (tiforth_direct), so less of the quota is
+    // page sized to the scan batch (tiforth_scan), so less of the quota is
     // left when the table grows than with an exact copy of the keys: the
     // first refused allocation is the key index's entry page (Core 0xa622,
     // 4128 bytes) instead of the representative buffer (0xa624, 512
@@ -441,7 +441,13 @@ fn native_grouped_count_preserves_each_equivalent_call_ordinal() {
         assert_eq!(rows, expected);
         // The COUNT root encodes its pages itself: each repeated output
         // offset reads its page column, without a cloned TiKV column.
-        let receipts = capture.take_boundary();
+        // The scan's conversions of the keys into Arrow (`in`) come with the
+        // encoder's.
+        let receipts: Vec<_> = capture
+            .take_boundary()
+            .into_iter()
+            .filter(|r| r.direction == "out")
+            .collect();
         let bytes: usize = response
             .get_chunks()
             .iter()

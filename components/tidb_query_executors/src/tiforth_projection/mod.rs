@@ -20,8 +20,8 @@ use broken_pipeline::{
     traits::arrow::{ArrowTypes, Batch},
 };
 pub(crate) use column_values::{
-    civil_cell, civil_column, civil_time, decimal_digits, fitted_decimal, json_cell,
-    working_decimal_cell,
+    civil_cell, civil_column, civil_time, coefficient, decimal_digits, fitted_decimal, json_cell,
+    working_decimal, working_decimal_cell,
 };
 pub(crate) use dual::bind_dual_locate;
 use tidb_query_common::{Result, error::Error, storage::IntervalRange};
@@ -156,8 +156,8 @@ pub(crate) struct ProjectionExec<Src> {
     result: Vec<FieldType>,
     memory: HostMemory,
     fragment: ProjectionFragment,
-    /// The integer columns the scan decodes for this projection.
-    direct: crate::tiforth_direct::DirectIntegers,
+    /// The scan columns this projection reads as Arrow (`tiforth_scan`).
+    direct: crate::tiforth_direct::DirectColumns,
     /// The pages of this batch when the projection is the DAG root; the
     /// runner encodes them (`take_arrow_output`).
     arrow: Option<ArrowOutput>,
@@ -166,29 +166,30 @@ pub(crate) struct ProjectionExec<Src> {
 }
 
 impl<Src> ProjectionExec<Src> {
-    /// What each input slot needs from the scan (see `tiforth_direct`).
-    pub(crate) fn direct_needs(&self) -> Vec<(usize, Option<IntegerStorage>)> {
-        let storage = |i: usize| IntegerStorage::from_data_type(self.input.field(i).data_type());
+    /// What each input slot needs from the scan (see `tiforth_direct`): its
+    /// column decoded into the Arrow field this projection binds.
+    pub(crate) fn direct_needs(&self) -> Vec<crate::tiforth_direct::Need> {
+        let field = |i: usize| Some(self.input.fields()[i].clone());
         if let Some(typed) = &self.typed {
             typed.direct_needs(&self.input)
         } else if self.binary.is_some() {
-            vec![(self.slots[0], None)]
+            vec![(self.slots[0], field(0))]
         } else if self.dual_binary.is_some() {
             vec![
-                (self.slots[0], None),
-                (self.slots[1], None),
-                (self.slots[2], storage(2)),
+                (self.slots[0], field(0)),
+                (self.slots[1], field(1)),
+                (self.slots[2], field(2)),
             ]
         } else {
             self.slots
                 .iter()
                 .enumerate()
-                .map(|(i, &slot)| (slot, storage(i)))
+                .map(|(i, &slot)| (slot, field(i)))
                 .collect()
         }
     }
 
-    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectIntegers) -> Self {
+    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectColumns) -> Self {
         self.direct = direct;
         self
     }
@@ -354,17 +355,35 @@ impl<Src: BatchExecutor> ProjectionExec<Src> {
         let input: Option<Batch> = if rows.is_empty() {
             None
         } else {
+            // A scan-decoded column (`tiforth_scan`) instead of a native one.
+            let scan = |slot: usize, field: &arrow_schema::Field| {
+                direct
+                    .filter(|page| page.has(slot))
+                    .map(|page| page.read(slot, rows, field.data_type(), &self.memory))
+            };
             let arrays = if let Some(typed) = &mut self.typed {
                 typed.arrays(columns, rows, &self.input, &self.memory, direct)?
             } else if let Some(binary) = &mut self.binary {
-                vec![binary.read(&mut columns[self.slots[0]], rows, &self.memory)?]
+                let slot = self.slots[0];
+                vec![match scan(slot, self.input.field(0)) {
+                    Some(array) => array?,
+                    None => binary.read(&mut columns[slot], rows, &self.memory)?,
+                }]
             } else if let Some(bytes) = &mut self.dual_binary {
+                let [first, second, start] = [self.slots[0], self.slots[1], self.slots[2]];
                 vec![
-                    bytes[0].read(&mut columns[self.slots[0]], rows, &self.memory)?,
-                    bytes[1].read(&mut columns[self.slots[1]], rows, &self.memory)?,
+                    match scan(first, self.input.field(0)) {
+                        Some(array) => array?,
+                        None => bytes[0].read(&mut columns[first], rows, &self.memory)?,
+                    },
+                    match scan(second, self.input.field(1)) {
+                        Some(array) => array?,
+                        None => bytes[1].read(&mut columns[second], rows, &self.memory)?,
+                    },
                     input_column(
-                        &columns[self.slots[2]],
-                        direct.and_then(|page| page.column(self.slots[2])),
+                        &columns[start],
+                        direct,
+                        start,
                         rows,
                         self.input.field(2),
                         &self.memory,
@@ -379,7 +398,8 @@ impl<Src: BatchExecutor> ProjectionExec<Src> {
                     .map(|(f, &slot)| {
                         input_column(
                             &columns[slot],
-                            direct.and_then(|page| page.column(slot)),
+                            direct,
+                            slot,
                             rows,
                             f,
                             &self.memory,
@@ -460,13 +480,62 @@ impl<Src: BatchExecutor> ProjectionExec<Src> {
         }
     }
 
+    /// Project a scan page split into several Arrow pages (`tiforth_scan`)
+    /// one Arrow page at a time, in row order: no input page exceeds Arrow's
+    /// offsets. The output columns of the parts are appended.
+    fn project_parts(
+        &mut self,
+        columns: &mut LazyBatchColumnVec,
+        rows: &[usize],
+        drained: BatchExecIsDrain,
+        direct: Option<&crate::tiforth_direct::DirectPage>,
+    ) -> Result<LazyBatchColumnVec> {
+        let ranges = direct
+            .map(crate::tiforth_direct::DirectPage::ranges)
+            .unwrap_or_default();
+        if ranges.len() <= 1 || !rows.is_sorted() {
+            return self.project(columns, rows, drained, direct);
+        }
+        let mut output = LazyBatchColumnVec::empty();
+        let parts = ranges.len();
+        for (index, (start, len)) in ranges.into_iter().enumerate() {
+            let last = index + 1 == parts;
+            let selected: Vec<usize> = rows
+                .iter()
+                .copied()
+                .filter(|row| (start..start + len).contains(row))
+                .collect();
+            if selected.is_empty() && !last {
+                continue;
+            }
+            let status = if last {
+                drained
+            } else {
+                BatchExecIsDrain::Remain
+            };
+            let mut part = self.project(columns, &selected, status, direct)?;
+            if output.columns_len() == 0 {
+                output = part;
+            } else if part.rows_len() > 0 {
+                for (into, from) in output
+                    .as_mut_slice()
+                    .iter_mut()
+                    .zip(part.as_mut_slice())
+                {
+                    into.mut_decoded().append(from.mut_decoded());
+                }
+            }
+        }
+        Ok(output)
+    }
+
     async fn project_next(&mut self, demand: usize) -> BatchExecuteResult {
         let mut child = self.src.next_batch(demand).await;
         let page = self.direct.take(child.physical_columns.rows_len());
         let handed = self.arrow.as_ref().map_or(0, ArrowOutput::rows);
         let result = child.is_drained.and_then(|drained| {
             let page = page?;
-            self.project(
+            self.project_parts(
                 &mut child.physical_columns,
                 &child.logical_rows,
                 drained,

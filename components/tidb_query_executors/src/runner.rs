@@ -419,6 +419,8 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     allow_warning_batches: bool,
     dag_zone: Option<(&str, i64)>,
 ) -> Result<Box<dyn BatchExecutor<StorageStats = S::Statistics>>> {
+    // The scan records its conversion of each page (`tiforth_scan`).
+    let scan_capture = capture.clone();
     let routes = Routes::new(operator_memory.is_some(), capture);
     // Keep the original HashAgg flags. Native no-key/ordered aggregation
     // has its own scan-domain proof, including forward index scans.
@@ -532,14 +534,24 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     let observed_stages =
         crate::tiforth_projection_test::native_selections::lookup(&executor_descriptors);
     let executors_len = executor_descriptors.len();
-    // The scan decodes the integer columns of an all-TiForth chain straight
-    // from the row format (tiforth_direct). Only a TiForth Projection or
-    // grouped COUNT ends such a chain.
-    let direct = unpaged_quota
-        .filter(|_| linear_table && statement.is_some())
+    // The scan decodes the columns an all-TiForth chain reads into the
+    // Arrow layout its stages bind (tiforth_direct, tiforth_scan): a
+    // TableScan (with any handle), paged or not, whose rows each executor in
+    // turn reads, with no intermediate output reading TiKV columns. A
+    // TiForth Projection, grouped COUNT, HashAgg or TopN ends such a chain.
+    let scan_chain = intermediate_output_descriptors.is_empty()
+        && executor_descriptors
+            .first()
+            .is_some_and(|scan| scan.get_tp() == ExecType::TypeTableScan)
+        && executor_descriptors
+            .iter()
+            .enumerate()
+            .all(|(i, e)| e.get_parent_idx() == 0 || e.get_parent_idx() as usize == i + 1);
+    let direct = expression_quota
+        .filter(|_| scan_chain && statement.is_some())
         .map(|quota| {
             (
-                crate::tiforth_direct::DirectIntegers::default(),
+                crate::tiforth_direct::DirectColumns::default(),
                 quota.clone(),
             )
         });
@@ -584,7 +596,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                         descriptor.get_desc(),
                         is_scanned_range_aware,
                         primary_prefix_column_ids,
-                        handle.sink(quota.host()),
+                        handle.sink(quota.host(), scan_capture.clone()),
                     )?
                     .collect_summary(summary_slot_index),
                 )
@@ -682,8 +694,10 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             Some((quota, plan))
         };
 
-        // Whether this stage was offered to the direct integer chain.
+        // Whether this stage was offered to the direct scan chain.
         let mut direct_stage = false;
+        // A LIMIT that only shortens the logical rows.
+        let mut limit_passes = false;
         let stage_tp = ed.get_tp();
         if !matches!(
             ed.get_tp(),
@@ -1016,10 +1030,16 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                             {
                                 watch.lock().unwrap().opens.push("hash_agg".into());
                             }
-                            Box::new(
-                                plan.build(executor, ed.get_executor_id())
-                                    .collect_summary(summary_slot_index),
-                            )
+                            let exec = plan.build(executor, ed.get_executor_id());
+                            direct_stage = true;
+                            let exec = match chain
+                                .as_mut()
+                                .and_then(|c| c.replace(exec.direct_needs(), false))
+                            {
+                                Some(handle) => exec.read_direct(handle),
+                                None => exec,
+                            };
+                            Box::new(exec.collect_summary(summary_slot_index))
                         }
                         Binding::Native(reason) => {
                             engine = Engine::Native(reason);
@@ -1116,6 +1136,8 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     .collect_vec();
 
                 let ordinary = partition_by.is_empty() && d.get_truncate_key_expr().is_empty();
+                // A rank limit or a partitioned TopN reads the scan's columns.
+                limit_passes = ordinary;
                 #[cfg(feature = "testexport")]
                 let observer = crate::tiforth_projection_test::lookup(ed.get_executor_id());
                 if ordinary && operator_memory.is_some() {
@@ -1217,10 +1239,16 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                         {
                             watch.lock().unwrap().opens.push("top_n".into());
                         }
-                        Box::new(
-                            plan.build(executor, ed.get_executor_id())
-                                .collect_summary(summary_slot_index),
-                        )
+                        let exec = plan.build(executor, ed.get_executor_id());
+                        direct_stage = true;
+                        let exec = match chain
+                            .as_mut()
+                            .and_then(|c| c.replace(exec.direct_needs(), false))
+                        {
+                            Some(handle) => exec.read_direct(handle),
+                            None => exec,
+                        };
+                        Box::new(exec.collect_summary(summary_slot_index))
                     }
                     Binding::Native(reason) => {
                         engine = Engine::Native(reason);
@@ -1337,7 +1365,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
         routes.open(summary_slot_index, stage_tp, engine);
         if !direct_stage {
             if let Some(chain) = &mut chain {
-                chain.other(stage_tp == ExecType::TypeLimit);
+                chain.other(stage_tp == ExecType::TypeLimit && limit_passes);
             }
         }
 

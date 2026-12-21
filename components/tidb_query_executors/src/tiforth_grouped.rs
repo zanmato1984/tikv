@@ -269,9 +269,10 @@ impl InputProjection {
         rows: &[usize],
         memory: &HostMemory,
         warnings: &mut EvalWarnings,
+        direct: Option<&crate::tiforth_direct::DirectPage>,
     ) -> Result<RecordBatch> {
         let result = (|| {
-            let arrays = self.typed.arrays(columns, rows, &self.raw, memory, None)?;
+            let arrays = self.typed.arrays(columns, rows, &self.raw, memory, direct)?;
             let schema = crate::tiforth_bigint::observed_schema(&self.raw, &arrays);
             let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(rows.len()));
             let raw =
@@ -581,6 +582,7 @@ impl BlockingPlan {
             plan,
             waiter: None,
             arrow: None,
+            direct: Default::default(),
             #[cfg(feature = "testexport")]
             observer,
         }
@@ -591,20 +593,21 @@ impl BlockingPlan {
         columns: &mut LazyBatchColumnVec,
         rows: &[usize],
         warnings: &mut EvalWarnings,
+        direct: Option<&crate::tiforth_direct::DirectPage>,
     ) -> Result<Option<Batch>> {
         if rows.is_empty() {
             return Ok(None);
         }
         let first = self
             .first
-            .project(columns, rows, &self.input.memory, warnings)?;
+            .project(columns, rows, &self.input.memory, warnings, direct)?;
         match &mut self.result {
             Output::Groups(_) => {
                 // As in FastHashAgg, a key error incurs no grouped work.
                 // Charge before even decoding a separate argument column.
                 record_executor_work(ExecutorName::batch_fast_hash_aggr, rows.len() as u64);
                 if let Some(args) = &mut self.arguments {
-                    let rest = args.project(columns, rows, &self.input.memory, warnings)?;
+                    let rest = args.project(columns, rows, &self.input.memory, warnings, direct)?;
                     let arrays = first
                         .columns()
                         .iter()
@@ -639,11 +642,28 @@ pub(crate) struct BlockingExec<Src: BatchExecutor> {
     /// The pages of this batch when the operator is the DAG root; the
     /// runner encodes them (`take_arrow_output`).
     arrow: Option<ArrowOutput>,
+    /// The scan columns this operator reads as Arrow (`tiforth_scan`).
+    direct: crate::tiforth_direct::DirectColumns,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
 }
 
 impl<Src: BatchExecutor> BlockingExec<Src> {
+    /// What each input slot of the keys and arguments needs from the scan
+    /// (see `tiforth_direct`).
+    pub(crate) fn direct_needs(&self) -> Vec<crate::tiforth_direct::Need> {
+        let mut needs = self.plan.first.typed.direct_needs(&self.plan.first.raw);
+        if let Some(arguments) = &self.plan.arguments {
+            needs.extend(arguments.typed.direct_needs(&arguments.raw));
+        }
+        needs
+    }
+
+    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectColumns) -> Self {
+        self.direct = direct;
+        self
+    }
+
     async fn next(&mut self) -> Result<Step> {
         let pull = self
             .plan
@@ -775,10 +795,15 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         };
         let mut child = self.src.next_batch(BATCH_MAX_SIZE).await;
         *warnings = child.warnings;
+        let direct = self.direct.take(child.physical_columns.rows_len());
         let drained = child.is_drained?;
-        let page = self
-            .plan
-            .project(&mut child.physical_columns, &child.logical_rows, warnings)?;
+        let direct = direct?;
+        let page = self.plan.project(
+            &mut child.physical_columns,
+            &child.logical_rows,
+            warnings,
+            direct.as_ref(),
+        )?;
         let budget = matches!(self.plan.result, Output::Groups(Some(_)));
         self.plan.input.place(page, !budget && drained.stop());
         waiter.resume();

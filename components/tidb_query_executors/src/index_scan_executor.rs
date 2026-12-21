@@ -276,7 +276,7 @@ impl ScanExecutorImpl for IndexScanExecutorImpl {
     ///
     /// Note: the structure of the constructed column is the same as table scan
     /// executor but due to different reasons.
-    fn build_column_vec(&self, scan_rows: usize) -> LazyBatchColumnVec {
+    fn build_column_vec(&mut self, scan_rows: usize) -> LazyBatchColumnVec {
         let columns_len = self.schema.len();
         let mut columns = Vec::with_capacity(columns_len);
 

@@ -160,19 +160,19 @@ pub(crate) struct SelectionExec<Src> {
     fragment: Fragment,
     context: EvalContext,
     scan_pages: unary_warning_input::ScanPages,
-    /// The integer columns the scan decodes for this chain.
-    direct: crate::tiforth_direct::DirectIntegers,
+    /// The scan columns this chain reads as Arrow (`tiforth_scan`).
+    direct: crate::tiforth_direct::DirectColumns,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
 }
 
 impl<Src> SelectionExec<Src> {
     /// What each input slot needs from the scan (see `tiforth_direct`).
-    pub(crate) fn direct_needs(&self) -> Vec<(usize, Option<tiforth_types::IntegerStorage>)> {
+    pub(crate) fn direct_needs(&self) -> Vec<crate::tiforth_direct::Need> {
         self.typed.direct_needs(&self.input)
     }
 
-    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectIntegers) -> Self {
+    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectColumns) -> Self {
         self.direct = direct;
         self
     }
@@ -220,6 +220,7 @@ impl<Src: BatchExecutor> SelectionExec<Src> {
                 &mut child.physical_columns,
                 &child.logical_rows,
                 &self.input,
+                direct,
             )?;
         }
         super::select_pages(child, |child, eof| self.select(child, direct, eof))

@@ -52,6 +52,7 @@ mod tiforth_projection;
 #[cfg(feature = "testexport")]
 pub mod tiforth_projection_test;
 mod tiforth_resolved;
+mod tiforth_scan;
 mod tiforth_selection;
 mod tiforth_stream;
 mod tiforth_wire;

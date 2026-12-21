@@ -25,15 +25,20 @@ struct Capture {
     boundary: Mutex<Vec<BoundaryReceipt>>,
 }
 
-/// One timed conversion at the TiForth boundary. Only `out` is recorded
-/// today: the runner encoding a TiForth root's Arrow pages into the
-/// response, once per batch with rows.
+/// One timed conversion at the TiForth boundary, timed with two clock
+/// reads:
+///
+/// - `in`: a scan converting the stored cells it staged into TiForth's
+///   Arrow layout (`tiforth_scan`, phase B), once per scan page with rows.
+/// - `out`: the runner encoding a TiForth root's Arrow pages into the
+///   response, once per batch with rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoundaryReceipt {
     pub direction: &'static str,
     pub ns: u64,
     pub rows: u64,
-    /// The bytes the conversion appended to the response.
+    /// `in`: the stored bytes the conversion read. `out`: the bytes it
+    /// appended to the response.
     pub bytes: u64,
 }
 

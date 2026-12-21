@@ -252,10 +252,10 @@ impl Input {
         let rows = result.logical_rows;
         let page = if rows.is_empty() {
             None
-        } else if let Some(keys) = direct.as_ref().and_then(|page| page.column(key)) {
-            // The scan decoded the keys from the row format as 64-bit words
-            // (product::bind takes BIGINT words; tiforth_resolved_count.rs).
-            let array = crate::tiforth_direct::read(keys, &rows, &DataType::Int64, &self.memory)?;
+        } else if let Some(page) = direct.as_ref().filter(|page| page.has(key)) {
+            // The scan decoded the keys as 64-bit words (product::bind takes
+            // BIGINT words; tiforth_resolved_count.rs).
+            let array = page.read(key, &rows, &DataType::Int64, &self.memory)?;
             if !self.schema.field(0).is_nullable() && array.null_count() != 0 {
                 return Err(diagnostic("NULL in non-null group column"));
             }
@@ -385,7 +385,7 @@ pub(crate) struct CountExec<Src> {
     input: Arc<Input>,
     pull: tiforth_pipeline::pull::BatchPull<HashAggError>,
     /// The key column the scan decodes for this COUNT.
-    direct: crate::tiforth_direct::DirectIntegers,
+    direct: crate::tiforth_direct::DirectColumns,
     /// The pages of this batch when the COUNT is the DAG root; the runner
     /// encodes each slot from its page column (`take_arrow_output`).
     arrow: Option<ArrowOutput>,
@@ -395,11 +395,12 @@ pub(crate) struct CountExec<Src> {
 
 impl<Src> CountExec<Src> {
     /// The key slot, read from the scan as a 64-bit word.
-    pub(crate) fn direct_needs(&self) -> Vec<(usize, Option<tiforth_types::IntegerStorage>)> {
-        vec![(self.key, Some(tiforth_types::IntegerStorage::Int64))]
+    pub(crate) fn direct_needs(&self) -> Vec<crate::tiforth_direct::Need> {
+        let word = Field::new("key", DataType::Int64, true);
+        vec![(self.key, Some(Arc::new(word)))]
     }
 
-    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectIntegers) -> Self {
+    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectColumns) -> Self {
         self.direct = direct;
         self
     }

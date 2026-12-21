@@ -137,7 +137,7 @@ fn invalid_decimal() -> tidb_query_common::error::Error {
     diagnostic("native DECIMAL does not fit its bound precision and scale")
 }
 
-pub(super) fn coefficient(value: &Decimal, precision: u8, scale: u8) -> Result<i256> {
+pub(crate) fn coefficient(value: &Decimal, precision: u8, scale: u8) -> Result<i256> {
     let (negative, integer_digits, fraction_digits, _, words) = value.tiforth_words();
     let integer_words = usize::from(integer_digits.div_ceil(9));
     let radix = i256::from(DecimalIntermediate::RADIX as i32);
@@ -225,7 +225,7 @@ pub(super) fn read_decimal_intermediate(
     ))
 }
 
-pub(super) fn working_decimal(value: &Decimal) -> Result<DecimalIntermediate> {
+pub(crate) fn working_decimal(value: &Decimal) -> Result<DecimalIntermediate> {
     let (negative, integer, fraction, result, words) = value.tiforth_words();
     DecimalIntermediate::from_words(negative, integer, fraction, result, words).map_err(diagnostic)
 }

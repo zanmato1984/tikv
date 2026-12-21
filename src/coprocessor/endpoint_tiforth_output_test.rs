@@ -117,6 +117,13 @@ fn tiforth_projection_outputs_through_endpoint() {
     // A TiForth root encodes its Arrow pages straight into the response. Each
     // encoded batch leaves one `out` receipt; the native route leaves none.
     let assert_out = |receipts: &[BoundaryReceipt], rows: u64, bytes: usize, label: &str| {
+        // The scan's conversions into Arrow (`in`) come with the encoder's.
+        let (inbound, receipts): (Vec<_>, Vec<_>) =
+            receipts.iter().partition(|r| r.direction == "in");
+        assert!(
+            inbound.iter().all(|r| r.ns > 0 && r.rows > 0),
+            "{label}: {inbound:?}"
+        );
         assert!(!receipts.is_empty(), "{label}: no Arrow encoding");
         assert!(
             receipts.iter().all(|r| r.direction == "out" && r.ns > 0),

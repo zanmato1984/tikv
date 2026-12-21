@@ -133,67 +133,100 @@ fn page_fits(
         .all(|(slot, (column, field))| {
             let allow_null = !field.as_accessor().flag().contains(FieldTypeFlag::NOT_NULL);
             let kind = field.as_accessor().tp();
-            // A scan-decoded integer column fits exactly when its raw datum
-            // would: a BIGINT whose NULLs the declaration allows.
-            if let Some(array) = direct.and_then(|page| page.column(slot)) {
-                return kind == FieldTypeTp::LongLong
-                    && (allow_null
-                        || batch
-                            .logical_rows
-                            .iter()
-                            .all(|&row| arrow_array::Array::is_valid(array.as_ref(), row)));
+            let rows = &batch.logical_rows;
+            if let Some(page) = direct {
+                // A column the scan decoded fits exactly when the datum
+                // native's raw column would hold does.
+                if page.has(slot) {
+                    return decoded_fits(page, slot, field, allow_null, rows);
+                }
+                // A column only the response reads holds its stored cells.
+                if let Some((cells, base)) = page.stored(slot) {
+                    let mut datum = Vec::new();
+                    let mut payload = 0usize;
+                    return rows.iter().all(|&row| {
+                        datum.clear();
+                        cells.write_datum(base + row, field, &mut datum).is_ok()
+                            && datum_fits(&datum, field, allow_null, &mut payload)
+                    });
+                }
             }
             match column {
                 LazyBatchColumn::Decoded(VectorValue::Int(values))
                     if kind == FieldTypeTp::LongLong =>
                 {
-                    allow_null
-                        || batch
-                            .logical_rows
-                            .iter()
-                            .all(|&row| values.get_option_ref(row).is_some())
+                    allow_null || rows.iter().all(|&row| values.get_option_ref(row).is_some())
                 }
                 LazyBatchColumn::Raw(raw) => {
                     let mut payload = 0usize;
-                    batch
-                        .logical_rows
-                        .iter()
-                        .all(|&row| match raw[row].first().copied() {
-                            Some(datum::NIL_FLAG) => allow_null && raw[row].len() == 1,
-                            Some(
-                                datum::INT_FLAG
-                                | datum::UINT_FLAG
-                                | datum::VAR_INT_FLAG
-                                | datum::VAR_UINT_FLAG,
-                            ) => kind == FieldTypeTp::LongLong && int_datum_fits(&raw[row]),
-                            Some(datum::COMPACT_BYTES_FLAG)
-                                if matches!(
-                                    kind,
-                                    FieldTypeTp::VarChar
-                                        | FieldTypeTp::VarString
-                                        | FieldTypeTp::String
-                                ) =>
-                            {
-                                let mut bytes = &raw[row][1..];
-                                let Ok(len) = bytes.read_var_i64() else {
-                                    return false;
-                                };
-                                if usize::try_from(len).ok() != Some(bytes.len()) {
-                                    return false;
-                                }
-                                let len = bytes.len();
-                                let Ok(width) = usize::try_from(field.get_flen()) else {
-                                    return false;
-                                };
-                                payload = payload.saturating_add(len);
-                                len <= width.saturating_mul(4) && payload <= i32::MAX as usize
-                            }
-                            _ => false,
-                        })
+                    rows.iter()
+                        .all(|&row| datum_fits(&raw[row], field, allow_null, &mut payload))
                 }
                 _ => false,
             }
         })
+}
+
+/// Whether one raw datum fits a batched read; `payload` sums the string
+/// bytes of the batch.
+fn datum_fits(datum: &[u8], field: &FieldType, allow_null: bool, payload: &mut usize) -> bool {
+    let kind = field.as_accessor().tp();
+    match datum.first().copied() {
+        Some(datum::NIL_FLAG) => allow_null && datum.len() == 1,
+        Some(datum::INT_FLAG | datum::UINT_FLAG | datum::VAR_INT_FLAG | datum::VAR_UINT_FLAG) => {
+            kind == FieldTypeTp::LongLong && int_datum_fits(datum)
+        }
+        Some(datum::COMPACT_BYTES_FLAG)
+            if matches!(
+                kind,
+                FieldTypeTp::VarChar | FieldTypeTp::VarString | FieldTypeTp::String
+            ) =>
+        {
+            let mut bytes = &datum[1..];
+            let Ok(len) = bytes.read_var_i64() else {
+                return false;
+            };
+            if usize::try_from(len).ok() != Some(bytes.len()) {
+                return false;
+            }
+            string_fits(bytes.len(), field, payload)
+        }
+        _ => false,
+    }
+}
+
+fn string_fits(len: usize, field: &FieldType, payload: &mut usize) -> bool {
+    let Ok(width) = usize::try_from(field.get_flen()) else {
+        return false;
+    };
+    *payload = payload.saturating_add(len);
+    len <= width.saturating_mul(4) && *payload <= i32::MAX as usize
+}
+
+/// `datum_fits` over a column the scan decoded: an integer handle or system
+/// column was a decoded native column, a string keeps each row's native
+/// datum flag, and any other datum fits only as NULL.
+fn decoded_fits(
+    page: &DirectPage,
+    slot: usize,
+    field: &FieldType,
+    allow_null: bool,
+    rows: &[usize],
+) -> bool {
+    match field.as_accessor().tp() {
+        FieldTypeTp::LongLong => allow_null || rows.iter().all(|&row| page.is_valid(slot, row)),
+        FieldTypeTp::VarChar | FieldTypeTp::VarString | FieldTypeTp::String => {
+            let mut payload = 0usize;
+            rows.iter().all(|&row| match page.class(slot, row) {
+                Some(datum::NIL_FLAG) => allow_null,
+                Some(datum::COMPACT_BYTES_FLAG) => page
+                    .value_len(slot, row)
+                    .is_some_and(|len| string_fits(len, field, &mut payload)),
+                _ => false,
+            })
+        }
+        _ => allow_null && rows.iter().all(|&row| !page.is_valid(slot, row)),
+    }
 }
 
 // TableScan copies a ColumnInfo default as an encoded datum without decoding
