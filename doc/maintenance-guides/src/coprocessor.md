@@ -53,13 +53,17 @@ adapter delivers warnings from a warning-only scan, Selection and Projection
 as batches, with Selection before Projection for each row. Reads with possible
 terminal errors keep their delivery boundary.
 
-For grouped `TypeAggregation`, the runner first checks two optimizations
-for unpaged linear plans. A single signed BIGINT key can use the dedicated
-COUNT path. A prepared plan can project inputs for partial COUNT and AVG.
-The general path in `tiforth_grouped.rs` binds the grouping expressions
-and aggregate arguments together. It supports multiple keys, grouping
-without aggregate calls, COUNT DISTINCT and paged execution. A declined
-input retains its binding reason in the native executor's route record.
+For grouped `TypeAggregation`, the runner checks `CountPlan::one_word`
+in `tiforth_resolved_count.rs`. An unpaged linear table scan with a single
+signed integer or YEAR key can use the dedicated path when one COUNT
+subtotal suffices. The general path in `tiforth_grouped.rs` handles other
+supported shapes, including multiple keys, grouping without aggregate
+calls, COUNT DISTINCT and paged execution. It projects grouping keys
+first, charges grouped work after the keys succeed, then projects any
+remaining arguments. Repeated references to one input column reuse a
+slot. A declined input retains its binding reason in the native executor's
+route record. The prepared plan is for ungrouped or ordered stream
+aggregation.
 
 For a grouped AVG over raw rows, preserve the coprocessor's two output
 fields in order, unsigned count followed by sum. This applies to Partial1,
@@ -88,11 +92,18 @@ response encoding retain their own accounting.
 Each TiForth backing block reserves its bytes before physical allocation
 with the TiKV allocator. The block keeps its reservation until its final
 owner drops, even on another thread after the request completes.
-An operator quota refusal ends execution with SQL error 8001. TiKV
-does not retry it or re-open the native executor. These DAGs do not
-install a spill service. In `tikv_coprocessor_executor_count` the type
+An operator quota refusal ends execution. TiKV returns code 8001 in
+`SelectResponse.Error` with the message
+`TiForth operator memory exceeded server.end-point-tiforth-memory-quota`.
+In Go TiDB at `455ad14a`, DistSQL wraps this error as `tikv:8001`. The
+MySQL protocol conversion returns 1105 with SQLSTATE HY000 and the
+original message because `ClassTiKV` has no registration for 8001.
+TiKV does not retry the request or reopen the native executor.
+These DAGs do not install a spill service.
+
+In `tikv_coprocessor_executor_count` the type
 `batch_tiforth_count` counts the dedicated path and
-`batch_tiforth_hash_agg` counts prepared and general grouped plans.
+`batch_tiforth_hash_agg` counts general grouped plans.
 
 ### Batched unary result merging
 
