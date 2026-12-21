@@ -2102,6 +2102,9 @@ mod host_parity;
 #[cfg(all(test, feature = "testexport"))]
 mod direct;
 
+#[cfg(all(test, feature = "testexport"))]
+mod scan;
+
 #[cfg(test)]
 mod tests {
     use std::{any::type_name, time::Duration};

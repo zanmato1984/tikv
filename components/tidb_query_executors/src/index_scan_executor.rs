@@ -4397,4 +4397,266 @@ mod tests {
             }
         }
     }
+
+    /// Replays `pairs` through `template`'s scan and through the same scan
+    /// whose sink claims every column as stored cells (`tiforth_scan`): each
+    /// claimed cell writes the datum the native column holds, a decoded
+    /// integer as native encodes it.
+    fn assert_claimed_cells_match(template: &IndexScanExecutorImpl, pairs: &[(&[u8], &[u8])]) {
+        use crate::{
+            tiforth_direct::{Claims, DirectColumns},
+            tiforth_scan::ScanTarget,
+        };
+
+        let strategy = || match template.decode_handle_strategy {
+            NoDecode => NoDecode,
+            DecodeIntHandle => DecodeIntHandle,
+            DecodeCommonHandle => DecodeCommonHandle,
+        };
+        let mut native = IndexScanExecutorImpl {
+            context: Default::default(),
+            schema: template.schema.clone(),
+            columns_id_without_handle: template.columns_id_without_handle.clone(),
+            columns_id_for_common_handle: template.columns_id_for_common_handle.clone(),
+            decode_handle_strategy: strategy(),
+            pid_column_cnt: template.pid_column_cnt,
+            physical_table_id_column_cnt: template.physical_table_id_column_cnt,
+            index_version: -1,
+            fill_extra_common_handle_key: false,
+            sink: NoSink,
+        };
+        let handle = DirectColumns::default();
+        handle.enable(Claims {
+            targets: template.schema.iter().map(ScanTarget::stored).collect(),
+            root: true,
+        });
+        let quota = Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX / 2));
+        let memory = crate::tiforth_memory::host_memory(quota.clone());
+        let mut claimed = IndexScanExecutorImpl {
+            context: Default::default(),
+            schema: template.schema.clone(),
+            columns_id_without_handle: template.columns_id_without_handle.clone(),
+            columns_id_for_common_handle: template.columns_id_for_common_handle.clone(),
+            decode_handle_strategy: strategy(),
+            pid_column_cnt: template.pid_column_cnt,
+            physical_table_id_column_cnt: template.physical_table_id_column_cnt,
+            index_version: -1,
+            fill_extra_common_handle_key: false,
+            sink: handle.sink(memory, None),
+        };
+        let mut native_columns = native.build_column_vec(pairs.len());
+        let mut claimed_columns = claimed.build_column_vec(pairs.len());
+        for (key, value) in pairs {
+            native
+                .process_kv_pair(key, value, &mut native_columns, None)
+                .unwrap();
+            claimed
+                .process_kv_pair(key, value, &mut claimed_columns, None)
+                .unwrap();
+        }
+        claimed.finish_rows(&mut claimed_columns, pairs.len());
+        claimed_columns.assert_columns_equal_length();
+        assert_eq!(claimed_columns.rows_len(), pairs.len());
+        let mut ctx = EvalContext::default();
+        assert!(claimed.sink.publish(pairs.len(), &mut ctx).is_none());
+        let page = handle.take(pairs.len()).unwrap().unwrap();
+        for (slot, field) in template.schema.iter().enumerate() {
+            let (stored, base) = page.stored(slot).expect("every column is claimed");
+            for row in 0..pairs.len() {
+                let mut expected = Vec::new();
+                native_columns[slot]
+                    .encode(row, field, &mut ctx, &mut expected)
+                    .unwrap();
+                let mut actual = Vec::new();
+                stored.write_datum(base + row, field, &mut actual).unwrap();
+                assert_eq!(actual, expected, "slot {slot} row {row}");
+            }
+        }
+        drop(page);
+        drop(claimed);
+        assert_eq!(quota.in_use(), 0);
+    }
+
+    #[test]
+    fn claimed_index_columns_stage_the_cells_native_holds() {
+        use tidb_query_datatype::builder::FieldTypeBuilder;
+
+        let string = |tp: FieldTypeTp, collation| -> FieldType {
+            FieldTypeBuilder::new().tp(tp).collation(collation).into()
+        };
+        let template = |schema: Vec<FieldType>,
+                        without: Vec<i64>,
+                        common: Vec<i64>,
+                        strategy: DecodeHandleStrategy,
+                        tid: usize| IndexScanExecutorImpl {
+            context: Default::default(),
+            schema,
+            columns_id_without_handle: without,
+            columns_id_for_common_handle: common,
+            decode_handle_strategy: strategy,
+            pid_column_cnt: 0,
+            physical_table_id_column_cnt: tid,
+            index_version: -1,
+            fill_extra_common_handle_key: false,
+            sink: NoSink,
+        };
+
+        // i_abc and i_uabc over (int, varchar _bin, varchar unicode_ci): key
+        // datums, restored values with `_bin` padding (V5), the int handle
+        // from the key and from the value.
+        assert_claimed_cells_match(
+            &template(
+                vec![
+                    FieldTypeTp::Long.into(),
+                    string(FieldTypeTp::VarChar, Collation::Utf8Mb4Bin),
+                    string(FieldTypeTp::VarChar, Collation::Utf8Mb4UnicodeCi),
+                    FieldTypeTp::LongLong.into(),
+                ],
+                vec![1, 2, 3],
+                vec![],
+                DecodeIntHandle,
+                0,
+            ),
+            &[
+                (
+                    &[
+                        0x74, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x3d, 0x5f, 0x69, 0x80, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0x0, 0x4, 0x3, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+                        0x1, 0x1, 0x61, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xf8, 0x1, 0xe, 0x33,
+                        0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xf9, 0x3, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0,
+                        0x0, 0x1,
+                    ],
+                    &[
+                        0x0, 0x80, 0x0, 0x3, 0x0, 0x0, 0x0, 0x1, 0x2, 0x3, 0x1, 0x0, 0x3, 0x0,
+                        0x5, 0x0, 0x1, 0x61, 0x20, 0x41, 0x20,
+                    ],
+                ),
+                (
+                    &[
+                        0x74, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x3d, 0x5f, 0x69, 0x80, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0x0, 0x8, 0x3, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+                        0x1, 0x1, 0x61, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xf8, 0x1, 0xe, 0x33,
+                        0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xf9,
+                    ],
+                    &[
+                        0x8, 0x80, 0x0, 0x3, 0x0, 0x0, 0x0, 0x1, 0x2, 0x3, 0x1, 0x0, 0x3, 0x0,
+                        0x5, 0x0, 0x1, 0x61, 0x20, 0x41, 0x20, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+                        0x0, 0x1,
+                    ],
+                ),
+            ],
+        );
+
+        // i_c and i_uc over char unicode_ci: restored values (V5).
+        assert_claimed_cells_match(
+            &template(
+                vec![
+                    string(FieldTypeTp::String, Collation::Utf8Mb4UnicodeCi),
+                    FieldTypeTp::LongLong.into(),
+                ],
+                vec![3],
+                vec![],
+                DecodeIntHandle,
+                0,
+            ),
+            &[
+                (
+                    &[
+                        0x74, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x31, 0x5f, 0x69, 0x80, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0x0, 0x3, 0x1, 0xe, 0x33, 0x0, 0x0, 0x0, 0x0, 0x0,
+                        0x0, 0xf9, 0x3, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1,
+                    ],
+                    &[0x0, 0x80, 0x0, 0x1, 0x0, 0x0, 0x0, 0x3, 0x1, 0x0, 0x41],
+                ),
+                (
+                    &[
+                        0x74, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x35, 0x5f, 0x69, 0x80, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0x0, 0x7, 0x1, 0xe, 0x33, 0x0, 0x0, 0x0, 0x0, 0x0,
+                        0x0, 0xf9,
+                    ],
+                    &[
+                        0x8, 0x80, 0x0, 0x1, 0x0, 0x0, 0x0, 0x3, 0x1, 0x0, 0x41, 0x0, 0x0, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0x1,
+                    ],
+                ),
+            ],
+        );
+
+        // i_a and i_ua under a clustered (common handle) primary key: the
+        // handle's key datums and their restored values, from the key and
+        // from the value.
+        assert_claimed_cells_match(
+            &template(
+                vec![
+                    FieldTypeTp::Long.into(),
+                    FieldTypeTp::Long.into(),
+                    string(FieldTypeTp::String, Collation::Utf8Mb4Bin),
+                    string(FieldTypeTp::String, Collation::Utf8Mb4UnicodeCi),
+                    string(FieldTypeTp::VarChar, Collation::Utf8Mb4Bin),
+                    string(FieldTypeTp::VarChar, Collation::Utf8Mb4UnicodeCi),
+                ],
+                vec![1],
+                vec![1, 2, 3, 4, 5],
+                DecodeCommonHandle,
+                0,
+            ),
+            &[
+                (
+                    &[
+                        0x74, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x31, 0x5f, 0x69, 0x80, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0x0, 0x2, 0x3, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+                        0x1, 0x3, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1, 0x1, 0x61, 0x0, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0x0, 0xf8, 0x1, 0xe, 0x33, 0x0, 0x0, 0x0, 0x0, 0x0,
+                        0x0, 0xf9, 0x1, 0x61, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xf8, 0x1, 0x0,
+                        0x41, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xf9,
+                    ],
+                    &[
+                        0x0, 0x7d, 0x1, 0x80, 0x0, 0x3, 0x0, 0x0, 0x0, 0x3, 0x4, 0x5, 0x1, 0x0,
+                        0x2, 0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
+                    ],
+                ),
+                (
+                    &[
+                        0x74, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x31, 0x5f, 0x69, 0x80, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0x0, 0x8, 0x3, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+                        0x1,
+                    ],
+                    &[
+                        0x0, 0x7d, 0x1, 0x7f, 0x0, 0x31, 0x3, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0,
+                        0x0, 0x1, 0x1, 0x61, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xf8, 0x1, 0xe,
+                        0x33, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xf9, 0x1, 0x61, 0x0, 0x0, 0x0, 0x0,
+                        0x0, 0x0, 0x0, 0xf8, 0x1, 0x0, 0x41, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xf9,
+                        0x80, 0x0, 0x3, 0x0, 0x0, 0x0, 0x3, 0x4, 0x5, 0x1, 0x0, 0x2, 0x0, 0x4,
+                        0x0, 0x41, 0x1, 0x41, 0x20,
+                    ],
+                ),
+            ],
+        );
+
+        // A global unique index: the int handle from the value and the
+        // partition id as the physical table id.
+        assert_claimed_cells_match(
+            &template(
+                vec![
+                    FieldTypeTp::Long.into(),
+                    FieldTypeTp::Long.into(),
+                    FieldTypeTp::Long.into(),
+                ],
+                vec![1],
+                vec![],
+                DecodeIntHandle,
+                1,
+            ),
+            &[(
+                &[
+                    0x74, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x7b, 0x5f, 0x69, 0x80, 0x0, 0x0,
+                    0x0, 0x0, 0x0, 0x0, 0x1, 0x3, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1,
+                ],
+                &[
+                    0x8, 0x7e, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x5c, 0x0, 0x0, 0x0, 0x0,
+                    0x0, 0x0, 0x0, 0x1,
+                ],
+            )],
+        );
+    }
 }

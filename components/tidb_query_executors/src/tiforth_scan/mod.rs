@@ -49,6 +49,8 @@
 
 mod decode;
 mod gather;
+#[cfg(test)]
+mod tests;
 
 use std::sync::Arc;
 
