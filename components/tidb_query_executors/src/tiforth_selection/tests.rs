@@ -1238,3 +1238,109 @@ fn value_returning_special_form_condition_stays_native() {
         }
     }
 }
+
+#[test]
+fn pages_follow_the_batch_and_end_before_their_bytes_pass_the_limit() {
+    use crate::runner::BATCH_MAX_SIZE;
+    let rows: Vec<usize> = (0..10).collect();
+    assert_eq!(page_ends(&rows, BATCH_MAX_SIZE, 100, |_| 0), [10]);
+    assert_eq!(page_ends(&[], BATCH_MAX_SIZE, 100, |_| 0), [0]);
+    // A row that alone passes the limit is still a page of its own.
+    let sizes = [30, 30, 30, 30, 200, 10, 0, 90, 5, 5];
+    assert_eq!(
+        page_ends(&rows, BATCH_MAX_SIZE, 100, |row| sizes[row]),
+        [3, 4, 5, 8, 10]
+    );
+    let batch: Vec<usize> = (0..2500).rev().collect();
+    assert_eq!(
+        page_ends(&batch, BATCH_MAX_SIZE, PAGE_BYTES, |_| 1),
+        [1024, 2048, 2500]
+    );
+    // Small values leave the page the whole batch; 16 KiB values fill 8 MiB
+    // every 512 rows, and one byte more ends each page a row earlier.
+    assert_eq!(
+        page_ends(&batch[..1024], BATCH_MAX_SIZE, PAGE_BYTES, |_| 1000),
+        [1024]
+    );
+    assert_eq!(
+        page_ends(&batch[..1024], BATCH_MAX_SIZE, PAGE_BYTES, |_| 16 << 10),
+        [512, 1024]
+    );
+    let wider = (16 << 10) + 1;
+    assert_eq!(
+        page_ends(&batch[..1024], BATCH_MAX_SIZE, PAGE_BYTES, |_| wider),
+        [511, 1022, 1024]
+    );
+    // The 64-row pages of before, for a batch whose page can decide its
+    // diagnostic.
+    assert_eq!(
+        page_ends(&batch[..200], DIAGNOSTIC_PAGE_ROWS, PAGE_BYTES, |_| 0),
+        [64, 128, 192, 200]
+    );
+    assert_eq!(
+        page_ends(&batch[..64], DIAGNOSTIC_PAGE_ROWS, PAGE_BYTES, |_| 0),
+        [64]
+    );
+    use crate::tiforth_projection::resolved::WARNING_BATCH_WIDTH_ROWS;
+    // The warning-batch width check admits at most this many bytes per
+    // value, more than one page holds: each such value is a page of its own,
+    // where a 64-row page held 64 of them.
+    let widest = i32::MAX as usize / 4 / WARNING_BATCH_WIDTH_ROWS * 4;
+    assert!(widest > PAGE_BYTES && widest * WARNING_BATCH_WIDTH_ROWS <= i32::MAX as usize);
+    let rows: Vec<usize> = (0..3).collect();
+    assert_eq!(
+        page_ends(&rows, BATCH_MAX_SIZE, PAGE_BYTES, |_| widest),
+        [1, 2, 3]
+    );
+}
+
+#[cfg(feature = "testexport")]
+#[test]
+fn a_stored_null_in_a_nonnull_operand_keeps_64_row_pages() {
+    use crate::tiforth_projection_test::observe;
+    let mut desc = Selection::default();
+    desc.set_conditions(vec![nonnull_condition(ScalarFuncSig::NullEqInt, 0, 1)].into());
+    for (id, null) in [
+        ("nonnull-batch-clean", None),
+        ("nonnull-batch-null", Some(5)),
+    ] {
+        let column: Vec<Option<i64>> = (0..200)
+            .map(|row| (Some(row) != null).then_some(row as i64))
+            .collect();
+        let source = nonnull_pages(vec![[
+            column.clone(),
+            column,
+            vec![None; 200],
+            vec![None; 200],
+        ]]);
+        let watch = observe(id);
+        let plan =
+            Plan::bind(&desc, source.schema(), Arc::new(MemoryQuota::new(64 << 20))).unwrap();
+        let mut selected = plan
+            .build(
+                source,
+                Arc::new(EvalConfig::default()),
+                id,
+                std::num::NonZeroUsize::MIN,
+            )
+            .expect("valid pipeline");
+        let result = block_on(selected.next_batch(1024));
+        let pages: Vec<usize> = watch
+            .trace
+            .lock()
+            .unwrap()
+            .source_pages
+            .iter()
+            .map(|page| page.0)
+            .collect();
+        if null.is_some() {
+            // The NULL survives at row 5: the first 64-row page fails.
+            let error = result.is_drained.unwrap_err().to_string();
+            assert!(error.contains("NullabilityViolation"), "{error}");
+            assert_eq!(pages, [64]);
+        } else {
+            assert_eq!(result.logical_rows, (0..200).collect::<Vec<_>>());
+            assert_eq!(pages, [200]);
+        }
+    }
+}

@@ -35,7 +35,6 @@ use tikv_util::memory::MemoryQuota;
 use tipb::{FieldType, Selection};
 
 use crate::tiforth_projection::resolved::Binding;
-use super::SELECTION_BATCH_ROWS;
 use crate::{interface::*, tiforth_stream::Fragment};
 
 pub(crate) struct Plan {
@@ -45,6 +44,8 @@ pub(crate) struct Plan {
     /// Compiled once; each build opens a pipe with the request's tasks.
     plan: Arc<SelectionPlan>,
     expression: ExpressionConfig,
+    /// Two or more predicates may report: read 64-row pages.
+    reporting_pages: bool,
 }
 
 impl Plan {
@@ -98,12 +99,19 @@ impl Plan {
         let expression = ExpressionConfig::default()
             .context(inputs.statement())
             .diagnostics(inputs.reporter());
+        // Each predicate is evaluated over a page before the next. With at
+        // most one that may report, its conditions and its first error keep
+        // row order on any page, so a page is the runner batch. Two or more
+        // that may report keep 64-row pages: the page decides how their
+        // conditions interleave across rows and which error comes first.
+        let reporting_pages = inputs.reporting_expressions() > 1;
         Ok(Binding::Bound(Self {
             input: inputs.arrow,
             typed: inputs.typed,
             memory,
             plan,
             expression,
+            reporting_pages,
         }))
     }
 
@@ -146,6 +154,8 @@ impl Plan {
             context: EvalContext::new(config),
             scan_pages: unary_warning_input::ScanPages::default(),
             direct: Default::default(),
+            reporting_pages: self.reporting_pages,
+            page_bytes: super::PAGE_BYTES,
             #[cfg(feature = "testexport")]
             observer,
         })
@@ -162,11 +172,24 @@ pub(crate) struct SelectionExec<Src> {
     scan_pages: unary_warning_input::ScanPages,
     /// The integer columns the scan decodes for this chain.
     direct: crate::tiforth_direct::DirectIntegers,
+    /// Two or more predicates may report: read 64-row pages, as before.
+    /// Otherwise a page is the runner batch, split by Arrow Binary bytes,
+    /// unless a NOT NULL input stores a NULL in it.
+    reporting_pages: bool,
+    /// The most Arrow Binary bytes one predicate page may hold.
+    page_bytes: usize,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
 }
 
 impl<Src> SelectionExec<Src> {
+    /// Split pages at fewer bytes, to exercise the split with small values.
+    #[cfg(test)]
+    pub(crate) fn with_page_bytes(mut self, page_bytes: usize) -> Self {
+        self.page_bytes = page_bytes;
+        self
+    }
+
     /// What each input slot needs from the scan (see `tiforth_direct`).
     pub(crate) fn direct_needs(&self) -> Vec<(usize, Option<tiforth_types::IntegerStorage>)> {
         self.typed.direct_needs(&self.input)
@@ -215,14 +238,45 @@ impl<Src: BatchExecutor> SelectionExec<Src> {
         child: &mut BatchExecuteResult,
         direct: Option<&crate::tiforth_direct::DirectPage>,
     ) -> Result<()> {
-        if child.logical_rows.len() > SELECTION_BATCH_ROWS {
+        // The 64-row pages of before; bytes never end them early.
+        let before = super::page_ends(
+            &child.logical_rows,
+            super::DIAGNOSTIC_PAGE_ROWS,
+            super::PAGE_BYTES,
+            |_| 0,
+        );
+        let ends = if self.reporting_pages {
+            before
+        } else {
+            let batch = self.typed.page_ends(
+                &child.physical_columns,
+                &child.logical_rows,
+                &self.input,
+                self.page_bytes,
+            );
+            // Where the pages differ, a NOT NULL input that stores a NULL
+            // keeps those of before (`DIAGNOSTIC_PAGE_ROWS`).
+            if batch != before
+                && self.typed.stores_declared_null(
+                    &child.physical_columns,
+                    &child.logical_rows,
+                    &self.input,
+                    direct,
+                )
+            {
+                before
+            } else {
+                batch
+            }
+        };
+        if ends.len() > 1 {
             self.typed.decode_selection_batch(
                 &mut child.physical_columns,
                 &child.logical_rows,
                 &self.input,
             )?;
         }
-        super::select_pages(child, |child, eof| self.select(child, direct, eof))
+        super::select_pages(child, &ends, |child, eof| self.select(child, direct, eof))
     }
 
     fn select(

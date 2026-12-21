@@ -71,7 +71,16 @@ fn pages(
         assert_eq!(!trace.opens.is_empty(), enabled, "{id}");
         if enabled {
             assert!(!trace.source_pages.is_empty());
-            assert!(trace.source_pages.iter().all(|p| p.0 <= 64));
+            // One predicate page per native batch: these small values never
+            // fill a page's Arrow offsets.
+            assert_eq!(trace.source_pages.len(), trace.child_demands.len());
+            assert!(
+                trace
+                    .source_pages
+                    .iter()
+                    .zip(&trace.child_demands)
+                    .all(|(page, &demand)| page.0 <= demand)
+            );
         }
         assert!(!response.has_error());
         assert_eq!(
@@ -852,7 +861,7 @@ fn paged_selection_preserves_cross_slice_diagnostics() {
     let id = "paged-cast";
     let mut request = cast_request(id, false);
     let mut input = cast_rows();
-    // The third native batch spans [96, 224), split at row 160.
+    // Both bad rows are in the third native batch, [96, 224), one page.
     input[110][1] = Datum::Bytes(b"1first".to_vec());
     input[170][1] = Datum::Bytes(b"2second".to_vec());
     let mut native = pages(&request, &input, false, 128);
@@ -903,7 +912,7 @@ fn paged_selection_preserves_cross_slice_diagnostics() {
         let trace = watch.trace.lock().unwrap();
         assert_eq!(!trace.opens.is_empty(), enabled);
         if enabled {
-            // Only the second slice of the third pull failed.
+            // The third pull is one page, and it failed.
             assert_eq!(trace.child_demands, [32, 64, 128]);
             assert_eq!(
                 trace
@@ -911,7 +920,7 @@ fn paged_selection_preserves_cross_slice_diagnostics() {
                     .iter()
                     .map(|page| page.0)
                     .collect::<Vec<_>>(),
-                [32, 64, 64]
+                [32, 64]
             );
         }
         let tidb_query_common::error::ErrorInner::Evaluate(e) = *error.0 else {

@@ -874,7 +874,17 @@ fn render(report: ReportedCondition<'_>) -> Option<CodecError> {
     ))
 }
 
-pub(crate) const SELECTION_BATCH_ROWS: usize = 64;
+/// A Selection with at most one predicate that may report presents each
+/// runner batch to its predicates as one page (at most `BATCH_MAX_SIZE`
+/// rows), and ends a page early only before the row that would take its
+/// variable-width inputs past `tiforth_selection::PAGE_BYTES` (8 MiB). Pages
+/// used to hold 64 rows, as they still do when two or more predicates may
+/// report or a NOT NULL input stores a NULL. Page boundaries never change the
+/// rows a predicate keeps, and one predicate reports in row order on any page.
+/// The warning-batch width check keeps its 64-row bound below, so every value
+/// it admitted before is still admitted: such a value, about 33.5 MB at most,
+/// forms a page of its own, and 64 of them still fill a 64-row page's offsets.
+pub(crate) const WARNING_BATCH_WIDTH_ROWS: usize = 64;
 /// A scan-rooted Selection that proves it can emit only warnings.
 pub(crate) struct WarningBatchSource(Arc<Mutex<Conditions>>);
 
@@ -1008,6 +1018,59 @@ impl TypedInputs {
                 )
             })
             .collect()
+    }
+
+    /// Where a Selection's predicate pages over `rows` end, one page per
+    /// runner batch, counting the Arrow Binary bytes of each variable-width
+    /// input. A raw datum holds at least the bytes its Arrow value takes.
+    pub(crate) fn page_ends(
+        &self,
+        columns: &LazyBatchColumnVec,
+        rows: &[usize],
+        schema: &Schema,
+        max_bytes: usize,
+    ) -> Vec<usize> {
+        let binary: Vec<_> = (0..self.native.len())
+            .filter(|&i| schema.field(i).data_type() == &DataType::Binary)
+            .map(|i| &columns[self.slots[i]])
+            .collect();
+        let max_rows = crate::runner::BATCH_MAX_SIZE;
+        crate::tiforth_selection::page_ends(rows, max_rows, max_bytes, |row| {
+            binary
+                .iter()
+                .map(|column| match column {
+                    LazyBatchColumn::Raw(raw) => raw[row].len(),
+                    LazyBatchColumn::Decoded(VectorValue::Bytes(values)) => {
+                        values.get(row).map_or(0, <[u8]>::len)
+                    }
+                    LazyBatchColumn::Decoded(VectorValue::Json(values)) => {
+                        values.get(row).map_or(0, |value| value.binary_len())
+                    }
+                    LazyBatchColumn::Decoded(_) => 0,
+                })
+                .sum()
+        })
+    }
+
+    /// Whether a NOT NULL input stores a NULL at any of `rows`, which a
+    /// Selection's receipt check refuses on a surviving row.
+    pub(crate) fn stores_declared_null(
+        &self,
+        columns: &LazyBatchColumnVec,
+        rows: &[usize],
+        schema: &Schema,
+        direct: Option<&crate::tiforth_direct::DirectPage>,
+    ) -> bool {
+        (0..self.native.len())
+            .filter(|&i| !schema.field(i).is_nullable())
+            .any(|i| {
+                let slot = self.slots[i];
+                crate::tiforth_selection::stores_null(
+                    &columns[slot],
+                    direct.and_then(|page| page.column(slot)),
+                    rows,
+                )
+            })
     }
 
     /// Lazy decoding replaces every unrequested physical value with NULL.
@@ -1293,7 +1356,7 @@ fn warning_batch_input_fits(field: &FieldType) -> bool {
         FieldTypeTp::VarChar | FieldTypeTp::VarString | FieldTypeTp::String => {
             // Every supported charset uses at most four bytes per declared
             // character. Binary offsets cover the sum for this input page.
-            const MAX_CHAR_WIDTH: usize = i32::MAX as usize / 4 / SELECTION_BATCH_ROWS;
+            const MAX_CHAR_WIDTH: usize = i32::MAX as usize / 4 / WARNING_BATCH_WIDTH_ROWS;
             usize::try_from(field.get_flen())
                 .is_ok_and(|width| (1..=MAX_CHAR_WIDTH).contains(&width))
         }
@@ -1591,6 +1654,20 @@ impl BoundInputs {
     pub(crate) fn statement(&self) -> Arc<StatementContext> {
         self.typed.statement.clone()
     }
+
+    /// How many bound expressions may report a warning or an error under
+    /// this statement. TiForth proves one silent when no node in it can
+    /// report (`may_report`), or when its warning bound under the statement's
+    /// flags is zero, which also rules out every error (the proof
+    /// `warnings_only` reads).
+    pub(crate) fn reporting_expressions(&self) -> usize {
+        let flags = self.typed.statement.settings().flags;
+        self.bound
+            .iter()
+            .filter(|expr| expr.may_report() && expr.warning_bound_per_row(flags) != Some(0))
+            .count()
+    }
+
     pub(crate) fn reporter(
         &self,
     ) -> impl Fn(

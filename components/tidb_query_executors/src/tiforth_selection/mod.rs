@@ -8,7 +8,7 @@ pub(crate) mod typed;
 
 use std::{num::NonZeroUsize, sync::Arc};
 
-use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch};
 use arrow_schema::{ArrowError, Field, Schema};
 use async_trait::async_trait;
 use broken_pipeline::{SharedPipeOp, traits::arrow::ArrowTypes};
@@ -20,8 +20,13 @@ use tidb_query_common::{
     storage::IntervalRange,
 };
 use tidb_query_datatype::{
-    codec::{batch::LazyBatchColumnVec, data_type::LogicalRows},
+    codec::{
+        batch::{LazyBatchColumn, LazyBatchColumnVec},
+        data_type::{ChunkRef, LogicalRows, VectorValue},
+        datum,
+    },
     expr::{EvalConfig, EvalContext},
+    match_template_evaltype,
 };
 use tiforth_expression::BoundExpression;
 use tiforth_functions::{scalar::Scalar, statement::StatementSettings};
@@ -40,7 +45,6 @@ use crate::{
     interface::*,
     tiforth_bigint::{column_slot, input_column, integer_type},
     tiforth_field::wire,
-    tiforth_projection::resolved::SELECTION_BATCH_ROWS,
     tiforth_resolved::operand_node,
     tiforth_stream::Fragment,
 };
@@ -449,25 +453,85 @@ fn fragment_error(error: ArrowError) -> Error {
     }
 }
 
+/// The most Arrow Binary input bytes a predicate page of a whole runner batch
+/// holds, which bounds the memory one push takes. Small values leave the page
+/// the whole batch. A 64-row page could hold 64 values of the widest width
+/// the warning-batch check admits, about 2 GiB.
+pub(crate) const PAGE_BYTES: usize = 8 << 20;
+
+/// The rows of a predicate page where the page can decide which diagnostic a
+/// batch reports. TiForth evaluates each predicate over the page before the
+/// next, so with two or more predicates that may report it decides how their
+/// conditions interleave across rows and which of two errors comes first. A
+/// NOT NULL input that stores a NULL fails the receipt check after its page,
+/// so the page also decides whether that check or a predicate's error comes
+/// first. Such a batch keeps the 64-row pages it has always read.
+pub(crate) const DIAGNOSTIC_PAGE_ROWS: usize = 64;
+
+/// Whether `column` stores a NULL at any of `rows`: a NULL datum, a decoded
+/// NULL, or a NULL in the integer array the scan decoded (`direct`).
+pub(crate) fn stores_null(
+    column: &LazyBatchColumn,
+    direct: Option<&ArrayRef>,
+    rows: &[usize],
+) -> bool {
+    if let Some(array) = direct {
+        return array.null_count() != 0 && rows.iter().any(|&row| array.is_null(row));
+    }
+    match column {
+        LazyBatchColumn::Raw(raw) => rows
+            .iter()
+            .any(|&row| raw[row].first() == Some(&datum::NIL_FLAG)),
+        LazyBatchColumn::Decoded(values) => match_template_evaltype! {
+            TT, match values {
+                VectorValue::TT(values) => {
+                    rows.iter().any(|&row| values.get_option_ref(row).is_none())
+                }
+            }
+        },
+    }
+}
+
+/// Where predicate pages over `rows` end, as positions in `rows`. A page holds
+/// at most `max_rows` rows and ends before a row that would take its `bytes`
+/// past `max_bytes`. A single row past it still forms a page of its own.
+pub(crate) fn page_ends(
+    rows: &[usize],
+    max_rows: usize,
+    max_bytes: usize,
+    mut bytes: impl FnMut(usize) -> usize,
+) -> Vec<usize> {
+    let mut ends = Vec::with_capacity(1);
+    let (mut start, mut total) = (0, 0usize);
+    for (at, &row) in rows.iter().enumerate() {
+        let size = bytes(row);
+        if at > start && (at - start == max_rows || total.saturating_add(size) > max_bytes) {
+            ends.push(at);
+            (start, total) = (at, 0);
+        }
+        total = total.saturating_add(size);
+    }
+    ends.push(rows.len());
+    ends
+}
+
 /// A paged DAG checks its row budget and advances the resume key after a
 /// whole native batch. Keep one scan, summary iteration and output chunk
-/// per batch, but only present bounded pages to the TiForth predicate.
+/// per batch, and present the predicate the pages that end at `ends`.
 /// Compact survivor indices into the consumed prefix, never the unread tail.
 fn select_pages(
     child: &mut BatchExecuteResult,
+    ends: &[usize],
     mut select: impl FnMut(&mut BatchExecuteResult, bool) -> Result<()>,
 ) -> Result<()> {
     let eof = child.is_drained.as_ref().is_ok_and(BatchExecIsDrain::stop);
-    if child.logical_rows.len() <= SELECTION_BATCH_ROWS {
+    if ends.len() <= 1 {
         return select(child, eof);
     }
-    let mut rows = std::mem::replace(
-        &mut child.logical_rows,
-        Vec::with_capacity(SELECTION_BATCH_ROWS),
-    );
+    let mut rows = std::mem::take(&mut child.logical_rows);
     let mut written = 0;
-    for start in (0..rows.len()).step_by(SELECTION_BATCH_ROWS) {
-        let end = (start + SELECTION_BATCH_ROWS).min(rows.len());
+    let mut start = 0;
+    for &end in ends {
         child.logical_rows.clear();
         child.logical_rows.extend_from_slice(&rows[start..end]);
         select(child, eof && end == rows.len())?;
@@ -475,6 +539,7 @@ fn select_pages(
         let next = written + child.logical_rows.len();
         rows[written..next].copy_from_slice(&child.logical_rows);
         written = next;
+        start = end;
     }
     rows.truncate(written);
     child.logical_rows = rows;
@@ -482,6 +547,25 @@ fn select_pages(
 }
 
 impl Operands {
+    /// Whether a NOT NULL operand stores a NULL at any of `rows`, which the
+    /// receipt check refuses on a surviving row.
+    fn stores_declared_null(
+        &self,
+        columns: &LazyBatchColumnVec,
+        rows: &[usize],
+        direct: Option<&crate::tiforth_direct::DirectPage>,
+    ) -> bool {
+        self.physical_nullable.is_some()
+            && self.slots.iter().enumerate().any(|(side, &slot)| {
+                !self.schema.field(side).is_nullable()
+                    && stores_null(
+                        &columns[slot],
+                        direct.and_then(|page| page.column(slot)),
+                        rows,
+                    )
+            })
+    }
+
     fn decode(
         &self,
         context: &mut EvalContext,
@@ -643,21 +727,41 @@ impl<Src: BatchExecutor> SelectionExec<Src> {
             let eof = child.is_drained.as_ref().is_ok_and(BatchExecIsDrain::stop);
             return self.select(child, eof);
         };
-        if child.logical_rows.len() > SELECTION_BATCH_ROWS {
+        // One comparison reports in row order on any page, so its page is
+        // the runner batch. Integer operands have no variable-width bytes.
+        // A NOT NULL operand that stores a NULL keeps the 64-row pages of
+        // before (`DIAGNOSTIC_PAGE_ROWS`); they differ only past 64 rows.
+        let mut ends = vec![child.logical_rows.len()];
+        if child.logical_rows.len() > DIAGNOSTIC_PAGE_ROWS {
+            let page = self.direct.take(child.physical_columns.rows_len())?;
+            let operands = &self.bound.first.operands;
+            let max_rows = if operands.stores_declared_null(
+                &child.physical_columns,
+                &child.logical_rows,
+                page.as_ref(),
+            ) {
+                DIAGNOSTIC_PAGE_ROWS
+            } else {
+                crate::runner::BATCH_MAX_SIZE
+            };
+            ends = page_ends(&child.logical_rows, max_rows, PAGE_BYTES, |_| 0);
             // Decode the whole batch once: a per-page ensure_decoded would
             // discard rows beyond the first page. Columns the scan handed
             // over as a direct page keep an empty native entry; skip them.
-            let page = self.direct.take(child.physical_columns.rows_len())?;
-            let decoded = self.bound.first.operands.decode(
-                &mut contexts[0],
-                &mut child.physical_columns,
-                &child.logical_rows,
-                page.as_ref(),
-            );
+            let decoded = if ends.len() > 1 {
+                operands.decode(
+                    &mut contexts[0],
+                    &mut child.physical_columns,
+                    &child.logical_rows,
+                    page.as_ref(),
+                )
+            } else {
+                Ok(())
+            };
             self.direct.put(page);
             decoded?;
         }
-        select_pages(child, |child, eof| self.select(child, eof))
+        select_pages(child, &ends, |child, eof| self.select(child, eof))
     }
 }
 

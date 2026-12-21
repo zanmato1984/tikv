@@ -421,3 +421,520 @@ fn typed_selection_compacts_reordered_and_repeated_rows() {
         &[(left, right, vec![6, 3, 6, 0, 0, 5, 2, 7, 4, 4, 1, 6])],
     );
 }
+
+/// `CAST(text AS SIGNED)` as a predicate over one VARCHAR(width) column.
+/// Returns the kept rows or the error, the warning messages and count, and
+/// the rows of each predicate page.
+fn cast_pages(
+    values: &[Vec<u8>],
+    width: i32,
+    strict: bool,
+    page_bytes: Option<usize>,
+) -> (Result<Vec<usize>>, Vec<String>, usize, Vec<usize>) {
+    use tidb_query_datatype::{FieldTypeFlag, expr::Flag};
+    let id = format!("typed-byte-pages-{width}-{strict}-{page_bytes:?}");
+    let mut text: FieldType = FieldTypeTp::VarString.into();
+    text.set_flen(width);
+    text.set_flag(FieldTypeFlag::BINARY.bits());
+    text.set_collate(63);
+    text.set_charset("binary".into());
+    let mut column = Expr::column_ref(0, FieldTypeTp::VarString).build();
+    column.set_field_type(text.clone());
+    let mut condition =
+        Expr::scalar_func(ScalarFuncSig::CastStringAsInt, FieldTypeTp::LongLong).build();
+    condition.mut_field_type().set_flen(20);
+    condition
+        .mut_field_type()
+        .set_flag(FieldTypeFlag::BINARY.bits());
+    condition.mut_children().push(column);
+    let mut desc = Selection::default();
+    desc.set_conditions(vec![condition].into());
+    let flags = if strict {
+        Flag::IN_SELECT_STMT
+    } else {
+        Flag::IN_SELECT_STMT | Flag::TRUNCATE_AS_WARNING | Flag::OVERFLOW_AS_WARNING
+    };
+    // The request's flags, as the runner reads them.
+    let mut request = tipb::DagRequest::default();
+    request.set_flags(flags.bits());
+    let config = Arc::new(EvalConfig::from_request(&request).unwrap());
+    let source = MockExecutor::new(
+        vec![text],
+        vec![BatchExecuteResult {
+            physical_columns: LazyBatchColumnVec::from(vec![VectorValue::Bytes(
+                values
+                    .iter()
+                    .map(|value| Some(value.clone()))
+                    .collect::<Vec<_>>()
+                    .into(),
+            )]),
+            logical_rows: (0..values.len()).collect(),
+            warnings: config.new_eval_warnings(),
+            is_drained: Ok(BatchExecIsDrain::Drain),
+        }],
+    );
+    let watch = crate::tiforth_projection_test::observe(&id);
+    let quota = Arc::new(MemoryQuota::new(1 << 30));
+    let plan = Plan::bind_resolved(&desc, source.schema(), quota, config.clone(), &id).unwrap();
+    let mut selected = plan
+        .build(source, config, &id, std::num::NonZeroUsize::MIN)
+        .unwrap();
+    if let Some(page_bytes) = page_bytes {
+        selected = selected.with_page_bytes(page_bytes);
+    }
+    let result = block_on(selected.next_batch(1024));
+    let warnings = result
+        .warnings
+        .warnings
+        .iter()
+        .map(|w| w.get_msg().to_owned())
+        .collect();
+    let pages = watch
+        .trace
+        .lock()
+        .unwrap()
+        .source_pages
+        .iter()
+        .map(|page| page.0)
+        .collect();
+    (
+        result.is_drained.map(|_| result.logical_rows),
+        warnings,
+        result.warnings.warning_cnt,
+        pages,
+    )
+}
+
+#[test]
+fn byte_bounded_pages_keep_rows_warnings_and_errors() {
+    // Values of one to five bytes. From row 10 every seventh warns (or fails
+    // when strict), and zeros are filtered out.
+    let values: Vec<Vec<u8>> = (0..40)
+        .map(|i| match i % 7 {
+            3 if i >= 10 => format!("{i}x"),
+            5 => "0".to_owned(),
+            _ => format!("{}", i * 1000),
+        })
+        .map(String::into_bytes)
+        .collect();
+    for strict in [false, true] {
+        let (rows, warnings, count, pages) = cast_pages(&values, 16, strict, None);
+        let (split_rows, split_warnings, split_count, split_pages) =
+            cast_pages(&values, 16, strict, Some(16));
+        assert_eq!(split_warnings, warnings);
+        assert_eq!(split_count, count);
+        match (rows, split_rows) {
+            (Ok(rows), Ok(split)) => {
+                assert!(!strict && count == 5);
+                let kept: Vec<usize> = (0..40).filter(|i| *i != 0 && i % 7 != 5).collect();
+                assert_eq!(rows, kept);
+                assert_eq!(split, rows);
+                assert_eq!(pages, [40]);
+                assert!(split_pages.len() > 4 && split_pages.iter().sum::<usize>() == 40);
+            }
+            (Err(error), Err(split)) => {
+                assert!(strict);
+                assert_eq!(split.to_string(), error.to_string());
+                assert!(error.to_string().contains("'10x'"), "{error}");
+                // The whole batch fails as one page; split, the pages before
+                // row 10 complete first.
+                assert!(pages.is_empty() && split_pages.len() > 1, "{split_pages:?}");
+                assert!(split_pages.iter().sum::<usize>() < 10);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_value_at_the_warning_batch_width_limit_still_reads() {
+    use crate::tiforth_projection::resolved::WARNING_BATCH_WIDTH_ROWS;
+    let width = i32::MAX as usize / 4 / WARNING_BATCH_WIDTH_ROWS;
+    let widest = vec![b'1'; width * 4];
+    let (rows, warnings, count, pages) = cast_pages(
+        &[widest, b"0".to_vec(), b"7".to_vec()],
+        width as i32,
+        false,
+        None,
+    );
+    assert_eq!(rows.unwrap(), [0, 2]);
+    // The value passes the 8 MiB page cap alone: it is a page of its own.
+    assert_eq!(pages, [1, 2]);
+    // The integer overflows: Go truncates it to BIGINT with a warning.
+    assert_eq!((warnings.len(), count), (1, 1));
+}
+
+#[test]
+fn a_batch_page_ends_before_8_mib_of_input_bytes() {
+    // Three 3 MiB values fill 9 MiB: the page ends before the third.
+    let wide = vec![b'1'; 3 << 20];
+    let values = [
+        wide.clone(),
+        wide.clone(),
+        wide,
+        b"0".to_vec(),
+        b"7".to_vec(),
+    ];
+    let (rows, warnings, count, pages) = cast_pages(&values, 4 << 20, false, None);
+    assert_eq!(rows.unwrap(), [0, 1, 2, 4]);
+    assert_eq!(pages, [2, 3]);
+    // Each wide integer overflows with a warning, in row order.
+    assert_eq!((warnings.len(), count), (3, 3));
+}
+
+/// One 200-row batch: a nullable BIGINT in column 0, NULL at `nulls`, and a
+/// VARCHAR(16) column after it for each of `texts`. Returns the kept rows or
+/// the error, the warning messages and count, and the rows of each predicate
+/// page.
+fn predicate_pages(
+    id: &str,
+    nulls: &[usize],
+    texts: &[Vec<String>],
+    conditions: Vec<tipb::Expr>,
+    flags: tidb_query_datatype::expr::Flag,
+) -> (Result<Vec<usize>>, Vec<String>, usize, Vec<usize>) {
+    let mut integer: FieldType = FieldTypeTp::LongLong.into();
+    integer.set_flen(20);
+    predicate_pages_with(id, integer, nulls, texts, conditions, flags)
+}
+
+/// `predicate_pages` with column 0 declared as `integer`; it still stores
+/// NULL at `nulls`.
+fn predicate_pages_with(
+    id: &str,
+    integer: FieldType,
+    nulls: &[usize],
+    texts: &[Vec<String>],
+    conditions: Vec<tipb::Expr>,
+    flags: tidb_query_datatype::expr::Flag,
+) -> (Result<Vec<usize>>, Vec<String>, usize, Vec<usize>) {
+    let n = 200;
+    let mut fields = vec![integer];
+    let mut columns = vec![VectorValue::Int(
+        (0..n)
+            .map(|row| (!nulls.contains(&row)).then_some(row as i64))
+            .collect::<Vec<_>>()
+            .into(),
+    )];
+    for values in texts {
+        assert_eq!(values.len(), n);
+        fields.push(text_field());
+        columns.push(VectorValue::Bytes(
+            values
+                .iter()
+                .map(|value| Some(value.clone().into_bytes()))
+                .collect::<Vec<_>>()
+                .into(),
+        ));
+    }
+    let mut desc = Selection::default();
+    desc.set_conditions(conditions.into());
+    let mut request = tipb::DagRequest::default();
+    request.set_flags(flags.bits());
+    let config = Arc::new(EvalConfig::from_request(&request).unwrap());
+    let source = MockExecutor::new(
+        fields,
+        vec![BatchExecuteResult {
+            physical_columns: LazyBatchColumnVec::from(columns),
+            logical_rows: (0..n).collect(),
+            warnings: config.new_eval_warnings(),
+            is_drained: Ok(BatchExecIsDrain::Drain),
+        }],
+    );
+    let watch = crate::tiforth_projection_test::observe(id);
+    let quota = Arc::new(MemoryQuota::new(64 << 20));
+    let plan = Plan::bind_resolved(&desc, source.schema(), quota, config.clone(), id).unwrap();
+    let mut selected = plan
+        .build(source, config, id, std::num::NonZeroUsize::MIN)
+        .unwrap();
+    let result = block_on(selected.next_batch(1024));
+    let warnings = result
+        .warnings
+        .warnings
+        .iter()
+        .map(|w| {
+            assert_eq!(w.get_code(), 1292);
+            w.get_msg().to_owned()
+        })
+        .collect();
+    let pages = watch
+        .trace
+        .lock()
+        .unwrap()
+        .source_pages
+        .iter()
+        .map(|page| page.0)
+        .collect();
+    (
+        result.is_drained.map(|_| result.logical_rows),
+        warnings,
+        result.warnings.warning_cnt,
+        pages,
+    )
+}
+
+fn text_field() -> FieldType {
+    use tidb_query_datatype::FieldTypeFlag;
+    let mut text: FieldType = FieldTypeTp::VarString.into();
+    text.set_flen(16);
+    text.set_flag(FieldTypeFlag::BINARY.bits());
+    text.set_collate(63);
+    text.set_charset("binary".into());
+    text
+}
+
+/// `CAST(column AS SIGNED)` as a predicate: it reports a truncated value
+/// under TRUNCATE_AS_WARNING and fails without it.
+fn cast_text(slot: usize) -> tipb::Expr {
+    use tidb_query_datatype::FieldTypeFlag;
+    let mut column = Expr::column_ref(slot, FieldTypeTp::VarString).build();
+    column.set_field_type(text_field());
+    let mut condition =
+        Expr::scalar_func(ScalarFuncSig::CastStringAsInt, FieldTypeTp::LongLong).build();
+    condition.mut_field_type().set_flen(20);
+    condition
+        .mut_field_type()
+        .set_flag(FieldTypeFlag::BINARY.bits());
+    condition.mut_children().push(column);
+    condition
+}
+
+/// `column 0 IS NOT NULL`, which can report nothing.
+fn integer_present() -> tipb::Expr {
+    use tidb_query_datatype::FieldTypeFlag;
+    let unary = |sig, child| {
+        let mut expr = Expr::scalar_func(sig, FieldTypeTp::LongLong).build();
+        expr.mut_field_type().set_flen(1);
+        expr.mut_field_type().set_flag(FieldTypeFlag::BINARY.bits());
+        expr.mut_children().push(child);
+        expr
+    };
+    let mut column = Expr::column_ref(0, FieldTypeTp::LongLong).build();
+    column.mut_field_type().set_flen(20);
+    unary(
+        ScalarFuncSig::UnaryNotInt,
+        unary(ScalarFuncSig::IntIsNull, column),
+    )
+}
+
+/// Row `i` holds `i + 1`, except `bad`: `"{row}x"`, which a cast truncates.
+fn texts(bad: &[usize]) -> Vec<String> {
+    (0..200)
+        .map(|row| {
+            if bad.contains(&row) {
+                format!("{row}x")
+            } else {
+                format!("{}", row + 1)
+            }
+        })
+        .collect()
+}
+
+fn truncated(values: &[&str]) -> Vec<String> {
+    values
+        .iter()
+        .map(|value| format!("Truncated incorrect INTEGER value: '{value}'"))
+        .collect()
+}
+
+#[test]
+fn two_reporting_predicates_keep_their_64_row_pages() {
+    use tidb_query_datatype::expr::Flag;
+    let warn = Flag::IN_SELECT_STMT | Flag::TRUNCATE_AS_WARNING | Flag::OVERFLOW_AS_WARNING;
+    // In one 200-row batch the first cast warns at rows 10 and 100, the
+    // second at rows 20 and 70. Each 64-row page evaluates the first cast,
+    // then the second over its survivors. A page per batch would report 10x,
+    // 100x, 20x, 70x; reading one row at a time, 10x, 20x, 70x, 100x.
+    let (rows, warnings, count, pages) = predicate_pages(
+        "two-reporting-warn",
+        &[],
+        &[texts(&[10, 100]), texts(&[20, 70])],
+        vec![cast_text(1), cast_text(2)],
+        warn,
+    );
+    assert_eq!(rows.unwrap(), (0..200).collect::<Vec<_>>());
+    assert_eq!(warnings, truncated(&["10x", "20x", "100x", "70x"]));
+    assert_eq!(count, 4);
+    assert_eq!(pages, [64, 64, 64, 8]);
+
+    // Strict: the second cast fails at row 70, in the second page, before
+    // the first cast reaches its failure at row 130 in the third. A page per
+    // batch would fail at 130x first.
+    let (rows, warnings, count, pages) = predicate_pages(
+        "two-reporting-error",
+        &[],
+        &[texts(&[130]), texts(&[70])],
+        vec![cast_text(1), cast_text(2)],
+        Flag::IN_SELECT_STMT,
+    );
+    let error = rows.unwrap_err().to_string();
+    assert!(
+        error.contains("'70x'") && !error.contains("130x"),
+        "{error}"
+    );
+    assert!(warnings.is_empty() && count == 0, "{warnings:?}");
+    // Only the first page completed.
+    assert_eq!(pages, [64]);
+}
+
+#[test]
+fn one_reporting_predicate_reads_the_batch_as_one_page() {
+    use tidb_query_datatype::expr::Flag;
+    let warn = Flag::IN_SELECT_STMT | Flag::TRUNCATE_AS_WARNING | Flag::OVERFLOW_AS_WARNING;
+    // The cast warns at rows 5, 50, 100 and 150 and reads 0 at row 75; the
+    // BIGINT is NULL at rows 5 and 100.
+    let mut text = texts(&[5, 50, 100, 150]);
+    text[75] = "0".to_owned();
+    let text = [text];
+    let both: Vec<usize> = (0..200).filter(|row| ![5, 75, 100].contains(row)).collect();
+    for (id, conditions, kept, expected) in [
+        // Rows 5 and 100 never reach the cast.
+        (
+            "one-reporting-second",
+            vec![integer_present(), cast_text(1)],
+            both.clone(),
+            truncated(&["50x", "150x"]),
+        ),
+        (
+            "one-reporting-first",
+            vec![cast_text(1), integer_present()],
+            both,
+            truncated(&["5x", "50x", "100x", "150x"]),
+        ),
+        (
+            "one-reporting-single",
+            vec![cast_text(1)],
+            (0..200).filter(|&row| row != 75).collect(),
+            truncated(&["5x", "50x", "100x", "150x"]),
+        ),
+    ] {
+        let (rows, warnings, count, pages) =
+            predicate_pages(id, &[5, 100], &text, conditions, warn);
+        assert_eq!(rows.unwrap(), kept, "{id}");
+        assert_eq!(warnings, expected, "{id}");
+        assert_eq!(count, expected.len(), "{id}");
+        assert_eq!(pages, [200], "{id}");
+    }
+
+    // Strict: the cast fails at the first bad row that reaches it.
+    for (id, conditions, failure) in [
+        (
+            "one-reporting-second-error",
+            vec![integer_present(), cast_text(1)],
+            "'50x'",
+        ),
+        (
+            "one-reporting-first-error",
+            vec![cast_text(1), integer_present()],
+            "'5x'",
+        ),
+    ] {
+        let (rows, _, _, pages) =
+            predicate_pages(id, &[5, 100], &text, conditions, Flag::IN_SELECT_STMT);
+        let error = rows.unwrap_err().to_string();
+        assert!(error.contains(failure), "{id}: {error}");
+        assert!(pages.is_empty(), "{id}: {pages:?}");
+    }
+
+    // A cast can still overflow under IGNORE_TRUNCATE, but SQL truth over
+    // text reports only a truncated value. The statement's flags prove two
+    // such predicates silent, so they read one page; with
+    // TRUNCATE_AS_WARNING both may report, and they read 64-row pages.
+    let bad = [texts(&[10, 100]), texts(&[20, 70])];
+    for (id, flags, pages_read, reported) in [
+        (
+            "silent-truths",
+            Flag::IN_SELECT_STMT | Flag::IGNORE_TRUNCATE,
+            vec![200],
+            vec![],
+        ),
+        (
+            "reporting-truths",
+            warn,
+            vec![64, 64, 64, 8],
+            vec!["'10x'", "'20x'", "'100x'", "'70x'"],
+        ),
+    ] {
+        let (rows, warnings, count, pages) =
+            predicate_pages(id, &[], &bad, vec![text_truth(1), text_truth(2)], flags);
+        assert_eq!(rows.unwrap(), (0..200).collect::<Vec<_>>(), "{id}");
+        assert_eq!(count, reported.len(), "{id}: {warnings:?}");
+        assert_eq!(warnings.len(), reported.len(), "{id}: {warnings:?}");
+        for (warning, value) in warnings.iter().zip(reported) {
+            assert!(warning.contains(value), "{id}: {warnings:?}");
+        }
+        assert_eq!(pages, pages_read, "{id}");
+    }
+}
+
+/// A VARCHAR column as a predicate. Its SQL truth reads the text as DOUBLE
+/// and reports a truncated value unless IGNORE_TRUNCATE.
+fn text_truth(slot: usize) -> tipb::Expr {
+    let mut column = Expr::column_ref(slot, FieldTypeTp::VarString).build();
+    column.set_field_type(text_field());
+    column
+}
+
+#[test]
+fn a_stored_null_in_a_not_null_input_keeps_64_row_pages() {
+    use tidb_query_datatype::{FieldTypeFlag, expr::Flag};
+    // Column 0 is BIGINT NOT NULL, yet stores a NULL. `column 0 <=> column 0`
+    // keeps every row, the NULL too; the receipt check then refuses it.
+    let mut integer: FieldType = FieldTypeTp::LongLong.into();
+    integer.set_flen(20);
+    integer.set_flag(FieldTypeFlag::NOT_NULL.bits());
+    let column = || {
+        let mut column = Expr::column_ref(0, FieldTypeTp::LongLong).build();
+        column.set_field_type(integer.clone());
+        column
+    };
+    let mut same = Expr::scalar_func(ScalarFuncSig::NullEqInt, FieldTypeTp::LongLong).build();
+    same.mut_field_type().set_flen(1);
+    same.mut_field_type()
+        .set_flag(FieldTypeFlag::BINARY.bits() | FieldTypeFlag::NOT_NULL.bits());
+    same.mut_children().push(column());
+    same.mut_children().push(column());
+    for (id, null, bad, failure, pages_read) in [
+        // The NULL survives in the first 64-row page, before the cast
+        // fails at row 100 in the second: the receipt check fails first. One
+        // page per batch would report the cast's error.
+        (
+            "stored-null-first",
+            5,
+            100,
+            "NullabilityViolation",
+            vec![64],
+        ),
+        // The cast fails in the first page, before the NULL's page.
+        ("stored-null-later", 150, 20, "'20x'", vec![]),
+    ] {
+        let (rows, _, _, pages) = predicate_pages_with(
+            id,
+            integer.clone(),
+            &[null],
+            &[texts(&[bad])],
+            vec![cast_text(1), same.clone()],
+            Flag::IN_SELECT_STMT,
+        );
+        let error = rows.unwrap_err().to_string();
+        assert!(error.contains(failure), "{id}: {error}");
+        assert_eq!(pages, pages_read, "{id}");
+    }
+    // Filtered out by the cast's 0, the stored NULL is no error, and the
+    // batch still reads the 64-row pages of before.
+    let mut text = texts(&[]);
+    text[5] = "0".to_owned();
+    let (rows, _, _, pages) = predicate_pages_with(
+        "stored-null-filtered",
+        integer.clone(),
+        &[5],
+        &[text],
+        vec![cast_text(1), same],
+        Flag::IN_SELECT_STMT,
+    );
+    assert_eq!(
+        rows.unwrap(),
+        (0..200).filter(|&row| row != 5).collect::<Vec<_>>()
+    );
+    assert_eq!(pages, [64, 64, 64, 8]);
+}
