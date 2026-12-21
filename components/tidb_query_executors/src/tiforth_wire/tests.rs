@@ -698,8 +698,9 @@ fn durations_match_the_write_back() {
         let native = declared(FieldTypeTp::Duration, fsp as isize, FieldTypeFlag::empty());
         let field = Field::new("t", DataType::Duration(TimeUnit::Nanosecond), true);
         let step = 10i64.pow(9 - u32::from(fsp));
-        // 838:59:59 and the largest fraction the precision keeps.
-        let max = 3_020_399_000_000_000 + 999_999_000 / step * step;
+        // TiKV's TIME range ends at 838:59:59 exactly (duration.rs MAX_NANOS);
+        // any fraction above it is out of range in both paths.
+        let max = 3_020_399_000_000_000;
         let values = [
             0,
             1_499,
@@ -717,7 +718,7 @@ fn durations_match_the_write_back() {
                 values[row % values.len()]
             })
         });
-        // Rounding past 838:59:59.999999 fails in both paths.
+        // Half a step past 838:59:59 rounds out of range and fails in both paths.
         let array: ArrayRef = Arc::new(DurationNanosecondArray::from(vec![max + step / 2]));
         let output = arrow_output(
             WriteBack::Projection,
