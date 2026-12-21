@@ -294,7 +294,7 @@ fn real_multiply_reports_native_values() {
     );
     let lhs = -1.4e308_f64;
     check_real_overflow(
-        "multiply-real",
+        "multiply-real-overflow",
         product,
         &[lhs, 2.0],
         format!("REAL value is out of range in '({lhs} * 2)'"),
