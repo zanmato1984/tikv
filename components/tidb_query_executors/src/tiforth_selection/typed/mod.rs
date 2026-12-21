@@ -242,7 +242,8 @@ impl<Src: BatchExecutor> SelectionExec<Src> {
         };
         let anchor_slot = self.input.fields().len() - 1;
         let pushed = self.fragment.push(input, eof);
-        self.typed.take_warnings(&mut child.warnings);
+        self.typed
+            .take_warnings_at(&child.logical_rows, &mut child.warnings);
         if let Some(error) = self.typed.take_error() {
             return Err(error);
         }
@@ -326,8 +327,9 @@ impl<Src: BatchExecutor> BatchExecutor for SelectionExec<Src> {
             let page = self.direct.take(batch.physical_columns.rows_len());
             match page {
                 Ok(page) if demand > 1 && self.typed.batches_warnings() => {
+                    let paired = self.typed.reports_by_row();
                     self.scan_pages
-                        .admit(batch, page, self.src.schema(), &self.context.cfg)
+                        .admit(batch, page, self.src.schema(), &self.context.cfg, paired)
                 }
                 Ok(page) => (batch, page),
                 Err(e) => {
@@ -339,6 +341,7 @@ impl<Src: BatchExecutor> BatchExecutor for SelectionExec<Src> {
             }
         };
         let selected = self.select_batch(&mut child, page.as_ref());
+        self.typed.hold_rows(self.scan_pages.holds_rows());
         self.direct.put(page);
         if let Err(e) = selected {
             child.is_drained = child.is_drained.and(Err(e));

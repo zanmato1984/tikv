@@ -315,9 +315,9 @@ fn paged_pair_never_buffers_warning_rows() {
                 assert_eq!(projection.opens.len(), 1);
                 assert_eq!(selection.child_demands, projection.child_demands);
                 if paged {
-                    // The warning optimization may hold rows from a malformed
-                    // batch. An ordered pair must never carry them over a page.
-                    assert!(selection.child_demands.iter().all(|&n| n == 1));
+                    // Native batches. The pair delivers each batch whole, so
+                    // no row of a page's scanned range is left for later.
+                    assert_eq!(selection.child_demands, [32, 64, 128]);
                 } else {
                     assert_eq!(selection.child_demands, [32, 64, 128, 256]);
                 }
@@ -339,6 +339,7 @@ fn paged_pair_never_buffers_warning_rows() {
                     .collect();
                 assert_eq!(response.get_warning_count() as usize, 2 * warnings.len());
                 if paged {
+                    // Still by row within each batch, as with one-row reads.
                     assert_eq!(
                         actual,
                         warnings
@@ -379,14 +380,149 @@ fn paged_pair_never_buffers_warning_rows() {
                 expected.reverse();
             }
             assert_eq!(rows, expected);
-            assert_eq!(
-                pages,
-                if paged {
-                    vec![128, 128, 128, 16]
-                } else {
-                    vec![400]
+            assert_eq!(pages, if paged { vec![224, 176] } else { vec![400] });
+        }
+    }
+}
+
+#[test]
+fn paged_pair_matches_native_pages_and_reports_warnings_by_row() {
+    let id = "paged-pair-native";
+    // Several warning rows share a native batch. Rows 40, 300 and 301 store
+    // NULL in the unread NOT NULL column, so their batches are evaluated one
+    // row at a time. Row 260 cannot be read as a string at all.
+    let bad = [0, 31, 32, 95, 96, 97, 150, 223, 224, 500, 501, 997];
+    let odd = [40, 300, 301];
+    let input = |error: Option<usize>| -> Vec<Vec<Datum>> {
+        (0..1000)
+            .map(|i| {
+                let suffix = if bad.contains(&i) { "x" } else { "" };
+                vec![
+                    if odd.contains(&i) {
+                        Datum::Null
+                    } else {
+                        Datum::I64(i as i64)
+                    },
+                    if error == Some(i) {
+                        Datum::I64(7)
+                    } else {
+                        Datum::Bytes(format!("{}{suffix}", i + 1).into_bytes())
+                    },
+                ]
+            })
+            .collect()
+    };
+    for desc in [false, true] {
+        let mut request = cast_request(id, true);
+        let table = request.mut_executors()[0].mut_tbl_scan();
+        table.set_desc(desc);
+        table.mut_columns()[0].set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+        // TiDB's paging (128 rows, doubling) and a fixed key budget.
+        for (paging, keys) in [(Some(128), None), (None, Some(128))] {
+            for error in [None, Some(260)] {
+                let (store, first) = fixture_storage(&request, &input(error));
+                let run = |enabled: bool| {
+                    let quota = Arc::new(MemoryQuota::new(64 << 20));
+                    let mut range = first.clone();
+                    let mut size = paging;
+                    let mut pages = Vec::new();
+                    let mut single_rows = 0;
+                    loop {
+                        let watch = observe(id);
+                        let output = observe(&format!("{id}-output"));
+                        let mut runner = build(
+                            request.clone(),
+                            store.clone(),
+                            range.clone(),
+                            size,
+                            keys,
+                            enabled.then(|| quota.clone()),
+                        );
+                        let result = block_on(runner.handle_request());
+                        drop(runner);
+                        assert_eq!(quota.in_use(), 0);
+                        let selection = watch.trace.lock().unwrap();
+                        assert_eq!(selection.opens.len(), usize::from(enabled));
+                        if enabled {
+                            // The runner's batches: 32 rows, doubling.
+                            let native = (0..6).map(|i| (32usize << i).min(BATCH_MAX_SIZE));
+                            let demands = &selection.child_demands;
+                            assert!(demands.iter().zip(native).all(|(a, b)| *a == b));
+                            assert_eq!(*demands, output.trace.lock().unwrap().child_demands);
+                            single_rows +=
+                                selection.source_pages.iter().filter(|p| p.0 == 1).count();
+                        }
+                        let (response, resume) = match result {
+                            Ok(page) => page,
+                            Err(error) => {
+                                pages.push((None, vec![], vec![], Some(format!("{error:?}"))));
+                                break;
+                            }
+                        };
+                        let rows = decode(&response, 1);
+                        let mut warnings: Vec<_> = response
+                            .get_warnings()
+                            .iter()
+                            .map(|w| {
+                                assert_eq!(w.get_code(), 1292);
+                                let msg = w.get_msg();
+                                msg.strip_prefix("evaluation failed: ")
+                                    .unwrap_or(msg)
+                                    .to_owned()
+                            })
+                            .collect();
+                        // Go reads one row at a time: Selection, then
+                        // Projection, for each row in scan order.
+                        let by_row: Vec<_> = rows
+                            .iter()
+                            .map(|row| row[0].as_u64().unwrap() as usize - 1)
+                            .filter(|i| bad.contains(i))
+                            .flat_map(|i| {
+                                let text =
+                                    format!("Truncated incorrect INTEGER value: '{}x'", i + 1);
+                                [text.clone(), text]
+                            })
+                            .collect();
+                        if enabled {
+                            assert_eq!(warnings, by_row);
+                            assert_eq!(response.get_warning_count() as usize, by_row.len());
+                        }
+                        // Native reports each batch's Selection warnings before
+                        // its Projection warnings (and its count repeats
+                        // earlier batches). Compare the same warnings.
+                        warnings.sort();
+                        pages.push((resume.clone(), rows, warnings, None));
+                        let Some(scanned) = resume else { break };
+                        if desc {
+                            range.set_end(scanned.lower_inclusive);
+                        } else {
+                            range.set_start(scanned.upper_exclusive);
+                        }
+                        size = size.map(|s| s * 2);
+                        assert!(pages.len() < 10);
+                    }
+                    (pages, single_rows)
+                };
+                let (native, _) = run(false);
+                let (tiforth, single_rows) = run(true);
+                assert!(single_rows > 0);
+                // The same rows, resume ranges and error, page by page.
+                assert_eq!(
+                    tiforth, native,
+                    "desc {desc}, {paging:?}, {keys:?}, {error:?}"
+                );
+                let rows: Vec<_> = native.iter().flat_map(|page| page.1.clone()).collect();
+                let mut expected: Vec<_> = (1..=1000).map(|i| json!([i])).collect();
+                if desc {
+                    expected.reverse();
                 }
-            );
+                if error.is_some() {
+                    assert!(native.last().unwrap().3.is_some());
+                    assert!(expected.starts_with(&rows) && rows.len() < 1000);
+                } else {
+                    assert_eq!(rows, expected);
+                }
+            }
         }
     }
 }

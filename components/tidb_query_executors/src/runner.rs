@@ -488,12 +488,16 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     });
     let linear = intermediate_output_descriptors.is_empty() && linear_table;
     let unpaged = !is_scanned_range_aware && linear;
+    // A paged pair returns each scan batch whole and reports its warnings
+    // by row, as when it reads one row at a time. Under a paged LIMIT it
+    // still reads one row at a time: rows past the limit stay unevaluated.
     let batch_warning_pair = allow_warning_batches
-        && unpaged
+        && linear
         && matches!(executor_descriptors.as_slice(), [_, select, project, rest @ ..]
             if select.get_tp() == ExecType::TypeSelection
                 && project.get_tp() == ExecType::TypeProjection
-                && rest.iter().all(|exec| exec.get_tp() == ExecType::TypeLimit));
+                && rest.iter().all(|exec| exec.get_tp() == ExecType::TypeLimit)
+                && (unpaged || rest.is_empty()));
     let unpaged_quota = aggregate_quota.filter(|_| unpaged);
     // Selection consumes each batch before returning its survivor offsets.
     // Projection immediately hands back an equal number of materialized rows.
@@ -848,7 +852,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     if let Some(bound) = &mut plan.typed {
                         bound.follow_input(&mut upstream_reports);
                         if let Some(selection) = selection_warnings.take() {
-                            bound.allow_warning_batches_with(selection);
+                            bound.allow_warning_batches_with(selection, is_scanned_range_aware);
                         }
                     }
                     engine = Engine::Tiforth;
@@ -1366,12 +1370,10 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         // The shared expression proof checks the actual statement flags
         // and whether a child can report an error. Neither the SQL statement
         // kind nor the alternate wire representations change that proof.
-        // A scan batch with undelivered rows cannot cross a range boundary.
-        let batch_unary_warnings = !is_streaming
-            && paging_size.is_none()
-            && max_keys_read.is_none()
-            && paging_size_bytes.is_none()
-            && req.get_intermediate_output_channels().is_empty();
+        // A paged pair delivers each scan batch before the runner can end
+        // its page, so no undelivered row crosses a range boundary.
+        let batch_unary_warnings =
+            !is_streaming && req.get_intermediate_output_channels().is_empty();
         #[cfg(feature = "testexport")]
         let encoder_observer = req
             .get_executors()

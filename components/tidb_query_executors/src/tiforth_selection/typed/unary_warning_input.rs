@@ -31,16 +31,23 @@ impl ScanPages {
         if self.single_rows { rows.min(1) } else { rows }
     }
 
+    /// Whether rows of the last fetched batch are still pending.
+    pub(super) fn holds_rows(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub(super) fn admit(
         &mut self,
         mut batch: BatchExecuteResult,
         direct: Option<DirectPage>,
         schema: &[FieldType],
         config: &EvalConfig,
+        paged_pair: bool,
     ) -> (BatchExecuteResult, Option<DirectPage>) {
         // A pending row would be skipped if a paged runner resumed from
-        // the scan's end key before consuming the rest of this batch.
-        debug_assert!(config.paging_size.is_none() && config.max_keys_read.is_none());
+        // the scan's end key before consuming the rest of this batch. A
+        // paged pair's Projection takes every pending row in the same call.
+        debug_assert!(paged_pair || config.paging_size.is_none() && config.max_keys_read.is_none());
         if batch.logical_rows.is_empty()
             || batch.is_drained.is_ok() && page_fits(&batch, direct.as_ref(), schema)
         {
@@ -49,7 +56,8 @@ impl ScanPages {
         // Keep the original fetched data and advance only when the calling
         // projection asks again. Any earlier per-row decode error will then
         // be returned before an error reading a later row in this scan page.
-        self.single_rows = true;
+        // A paged pair keeps reading the runner's batches, as native does.
+        self.single_rows |= !paged_pair;
         batch.logical_rows.reverse();
         self.pending = Some(Box::new(batch));
         self.direct = direct;

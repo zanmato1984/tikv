@@ -741,7 +741,45 @@ fn leaf(
 struct Conditions {
     warnings: EvalWarnings,
     batch_warnings: bool,
+    /// A paged pair: the input row of each retained warning detail. The
+    /// first `mapped` are already the child's physical rows.
+    rows: Option<Vec<usize>>,
+    mapped: usize,
+    /// The Selection still holds rows of its last scan batch.
+    holds_rows: bool,
     error: Option<CodecError>,
+}
+
+/// Each stage reports in row order (row evaluation, row-major outputs), so
+/// merging by row gives the order of reading one row at a time: a row's
+/// Selection warnings, then its Projection warnings. Both lists keep the
+/// first details by row, enough for the merged list's cap.
+fn report_by_row(selection: &mut Conditions, projection: &mut Conditions, into: &mut EvalWarnings) {
+    let rows = |conditions: &mut Conditions| {
+        conditions.mapped = 0;
+        let rows = conditions
+            .rows
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let details = std::mem::take(&mut conditions.warnings.warnings);
+        debug_assert!(rows.is_sorted() && rows.len() == details.len());
+        details.into_iter().zip(rows).peekable()
+    };
+    let (mut first, mut second) = (rows(selection), rows(projection));
+    let mut merged = Vec::with_capacity(first.len() + second.len());
+    while let Some((_, row)) = first.peek() {
+        while let Some((warning, _)) = second.next_if(|(_, later)| later < row) {
+            merged.push(warning);
+        }
+        merged.extend(first.next().map(|(warning, _)| warning));
+    }
+    merged.extend(second.map(|(warning, _)| warning));
+    selection.warnings.warnings = merged;
+    selection.warnings.warning_cnt += std::mem::take(&mut projection.warnings.warning_cnt);
+    into.merge(&mut selection.warnings);
+    selection.warnings.warning_cnt = 0;
+    selection.warnings.warnings.clear();
 }
 
 fn render(report: ReportedCondition<'_>) -> Option<CodecError> {
@@ -850,6 +888,8 @@ pub(crate) struct TypedInputs {
     native: Vec<FieldType>,
     context: EvalContext,
     conditions: Arc<Mutex<Conditions>>,
+    /// A paged pair's Projection: the Selection whose warnings it reports.
+    selection: Option<Arc<Mutex<Conditions>>>,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
 }
@@ -870,15 +910,45 @@ impl TypedInputs {
     /// Read a block once both stages prove they only emit warnings. Each
     /// stage keeps its own order, so Selection still precedes Projection on
     /// the same row without collecting per-row markers.
-    pub(crate) fn allow_warning_batches_with(&self, selection: WarningBatchSource) {
+    ///
+    /// A paged pair (`by_row`) also reports each block's warnings in the
+    /// order of reading one row at a time, using the row of each warning,
+    /// and the Projection returns a scan batch whole (`selection_holds_rows`).
+    pub(crate) fn allow_warning_batches_with(
+        &mut self,
+        selection: WarningBatchSource,
+        by_row: bool,
+    ) {
         if self.warnings_only {
-            selection.0.lock().unwrap().batch_warnings = true;
-            self.conditions.lock().unwrap().batch_warnings = true;
+            for conditions in [&selection.0, &self.conditions] {
+                let mut conditions = conditions.lock().unwrap();
+                conditions.batch_warnings = true;
+                conditions.rows = by_row.then(Vec::new);
+            }
+            self.selection = by_row.then_some(selection.0);
         }
     }
 
     pub(crate) fn batches_warnings(&self) -> bool {
         self.conditions.lock().unwrap().batch_warnings
+    }
+
+    /// This stage belongs to a paged pair that reports warnings by row.
+    pub(crate) fn reports_by_row(&self) -> bool {
+        self.conditions.lock().unwrap().rows.is_some()
+    }
+
+    /// Selection: whether it holds rows of its last scan batch.
+    pub(crate) fn hold_rows(&self, holds: bool) {
+        self.conditions.lock().unwrap().holds_rows = holds;
+    }
+
+    /// Projection of a paged pair: its Selection holds rows that the
+    /// runner's scanned range already covers.
+    pub(crate) fn selection_holds_rows(&self) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|selection| selection.lock().unwrap().holds_rows)
     }
 
     pub(crate) fn child_demand(&self, requested: usize) -> usize {
@@ -901,6 +971,26 @@ impl TypedInputs {
         // Hand off this page's diagnostics exactly once.
         conditions.warnings.warning_cnt = 0;
         conditions.warnings.warnings.clear();
+    }
+
+    /// Hand off the warnings of the page this stage just evaluated, whose
+    /// input rows are `rows` of the child. In a paged pair the Selection
+    /// keeps them, and the Projection reports both stages by row.
+    pub(crate) fn take_warnings_at(&self, rows: &[usize], warnings: &mut EvalWarnings) {
+        let mut guard = self.conditions.lock().unwrap();
+        let conditions = &mut *guard;
+        let Some(tags) = &mut conditions.rows else {
+            drop(guard);
+            return self.take_warnings(warnings);
+        };
+        // A stage reports a row as its position in the input page.
+        for tag in &mut tags[conditions.mapped..] {
+            *tag = rows.get(*tag).copied().unwrap_or(usize::MAX);
+        }
+        conditions.mapped = tags.len();
+        if let Some(selection) = &self.selection {
+            report_by_row(&mut selection.lock().unwrap(), conditions, warnings);
+        }
     }
 
     /// What each input slot needs from the scan: an integer storage read
@@ -1433,6 +1523,9 @@ impl BoundInputs {
         let conditions = Arc::new(Mutex::new(Conditions {
             warnings: config.new_eval_warnings(),
             batch_warnings: false,
+            rows: None,
+            mapped: 0,
+            holds_rows: false,
             error: None,
         }));
         let may_report = bound.iter().any(BoundExpression::may_report);
@@ -1457,6 +1550,7 @@ impl BoundInputs {
             native: fields,
             context: lowering.context,
             conditions,
+            selection: None,
             #[cfg(feature = "testexport")]
             observer: crate::tiforth_projection_test::lookup(id),
         };
@@ -1508,7 +1602,7 @@ impl BoundInputs {
         let conditions = self.typed.conditions.clone();
         #[cfg(feature = "testexport")]
         let observer = self.typed.observer.clone();
-        move |_, level, report| {
+        move |row, level, report| {
             let error = render(report).ok_or(KernelError::TypeMismatch)?;
             #[cfg(feature = "testexport")]
             if let Some(watch) = &observer {
@@ -1530,7 +1624,16 @@ impl BoundInputs {
             }
             let mut observed = conditions.lock().unwrap();
             match level {
-                ConditionLevel::Warning => observed.warnings.append_warning(error),
+                ConditionLevel::Warning => {
+                    let observed = &mut *observed;
+                    let retained = observed.warnings.warnings.len();
+                    observed.warnings.append_warning(error);
+                    if let Some(rows) = &mut observed.rows {
+                        if observed.warnings.warnings.len() > retained {
+                            rows.push(row);
+                        }
+                    }
+                }
                 ConditionLevel::Error => observed.error = Some(error),
             }
             Ok(())

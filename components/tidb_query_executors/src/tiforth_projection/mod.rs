@@ -431,6 +431,34 @@ impl<Src: BatchExecutor> ProjectionExec<Src> {
             None => Ok(LazyBatchColumnVec::empty()),
         }
     }
+
+    async fn project_next(&mut self, demand: usize) -> BatchExecuteResult {
+        let mut child = self.src.next_batch(demand).await;
+        let page = self.direct.take(child.physical_columns.rows_len());
+        let result = child.is_drained.and_then(|drained| {
+            let page = page?;
+            self.project(
+                &mut child.physical_columns,
+                &child.logical_rows,
+                drained,
+                page.as_ref(),
+            )
+            .map(|cols| (cols, drained))
+        });
+        let (columns, status) = match result {
+            Ok((columns, drained)) => (columns, Ok(drained)),
+            Err(e) => (LazyBatchColumnVec::empty(), Err(e)),
+        };
+        if let Some(typed) = &self.typed {
+            typed.take_warnings_at(&child.logical_rows, &mut child.warnings);
+        }
+        BatchExecuteResult {
+            logical_rows: (0..columns.rows_len()).collect(),
+            physical_columns: columns,
+            is_drained: status,
+            warnings: child.warnings,
+        }
+    }
 }
 
 #[async_trait]
@@ -461,26 +489,36 @@ impl<Src: BatchExecutor> BatchExecutor for ProjectionExec<Src> {
         if let Some(watch) = &self.observer {
             watch.lock().unwrap().child_demands.push(demand);
         }
-        let mut child = self.src.next_batch(demand).await;
-        let page = self.direct.take(child.physical_columns.rows_len());
-        let result = child.is_drained.and_then(|drained| {
-            let page = page?;
-            self.project(&mut child.physical_columns, &child.logical_rows, drained, page.as_ref())
-                .map(|cols| (cols, drained))
-        });
-        let (columns, status) = match result {
-            Ok((columns, drained)) => (columns, Ok(drained)),
-            Err(e) => (LazyBatchColumnVec::empty(), Err(e)),
-        };
-        if let Some(typed) = &self.typed {
-            typed.take_warnings(&mut child.warnings);
+        let mut result = self.project_next(demand).await;
+        // A paged runner may end its page after this call and resume after
+        // the scanned range. Project every row the Selection still holds
+        // from that range first, one row at a time as it hands them out.
+        while self
+            .typed
+            .as_ref()
+            .is_some_and(resolved::TypedInputs::selection_holds_rows)
+            && result.is_drained.as_ref().is_ok_and(|d| !d.stop())
+        {
+            let mut next = self.project_next(demand).await;
+            result.warnings.merge(&mut next.warnings);
+            result.is_drained = next.is_drained;
+            if result.is_drained.is_err() {
+                result.physical_columns = LazyBatchColumnVec::empty();
+            } else if result.physical_columns.columns_len() == 0 {
+                result.physical_columns = next.physical_columns;
+            } else if next.physical_columns.rows_len() > 0 {
+                for (into, from) in result
+                    .physical_columns
+                    .as_mut_slice()
+                    .iter_mut()
+                    .zip(next.physical_columns.as_mut_slice())
+                {
+                    into.mut_decoded().append(from.mut_decoded());
+                }
+            }
+            result.logical_rows = (0..result.physical_columns.rows_len()).collect();
         }
-        BatchExecuteResult {
-            logical_rows: (0..columns.rows_len()).collect(),
-            physical_columns: columns,
-            is_drained: status,
-            warnings: child.warnings,
-        }
+        result
     }
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
         self.src.collect_exec_stats(dest)
