@@ -462,10 +462,14 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             None
         });
     // Resolve once before enabling direct decoding. Each stage, including
-    // ordered aggregation, must see the same request snapshot.
+    // ordered aggregation, must see the same request snapshot. The zone is
+    // the one the scan's EvalContext decodes TIMESTAMP values in
+    // (`request_zone`).
     let statement =
         if operator_memory.is_some() {
-            use crate::tiforth_resolved::{needs_time_zone, request_settings, statement_settings};
+            use crate::tiforth_resolved::{
+                needs_time_zone, request_settings, statement_settings, zoneless_settings,
+            };
             let settings = if executor_descriptors.iter().any(needs_time_zone) {
                 match dag_zone {
                     Some((name, offset)) => request_settings(&config, name, offset),
@@ -473,7 +477,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                 }
             } else {
                 // Still validate statement flags. No key or call reads the zone.
-                request_settings(&config, "", 0)
+                zoneless_settings(&config)
             };
             Some(settings.map_err(|reason| {
                 tidb_query_common::error::EvaluateError::Other(reason.to_string())
