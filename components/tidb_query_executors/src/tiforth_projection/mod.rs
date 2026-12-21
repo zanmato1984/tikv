@@ -19,11 +19,16 @@ use broken_pipeline::{
     PipeOperator,
     traits::arrow::{ArrowTypes, Batch},
 };
+pub(crate) use column_values::{
+    civil_cell, civil_column, civil_time, decimal_digits, fitted_decimal, json_cell,
+    working_decimal_cell,
+};
 pub(crate) use dual::bind_dual_locate;
 use tidb_query_common::{Result, error::Error, storage::IntervalRange};
 use tidb_query_datatype::codec::{
     batch::{LazyBatchColumn, LazyBatchColumnVec},
     data_type::{ChunkedVec, ChunkedVecSized, Real, VectorValue},
+    mysql::Duration as NativeDuration,
 };
 use tiforth_memory::HostMemory;
 use tiforth_operator::projection::Projection as ProjectionOperator;
@@ -95,7 +100,7 @@ impl ProjectionFragment {
     }
 }
 
-fn diagnostic(error: impl std::fmt::Display) -> Error {
+pub(crate) fn diagnostic(error: impl std::fmt::Display) -> Error {
     other_err!("TiForth projection: {}", error)
 }
 
@@ -192,6 +197,25 @@ fn integer_column(len: usize, values: impl Iterator<Item = Option<i64>>) -> Lazy
     VectorValue::Int(output).into()
 }
 
+/// A Float32 or Float64 result as TiKV's `Real`, which has no NaN. The
+/// write-back below and the response encoder (`tiforth_wire`) share it.
+pub(crate) fn real(value: f64) -> Result<Real> {
+    Real::new(value).map_err(diagnostic)
+}
+
+/// The fractional precision of a TIME result: its TiKV declaration's.
+pub(crate) fn duration_fsp(native: &FieldType) -> Result<u8> {
+    let tiforth_types::SqlKind::Duration { fsp } = resolved::field_type(native)?.kind else {
+        return Err(diagnostic("unexpected duration type"));
+    };
+    Ok(fsp)
+}
+
+/// A TIME result in nanoseconds, rounded to `fsp` and range checked.
+pub(crate) fn duration(nanos: i64, fsp: u8) -> Result<NativeDuration> {
+    Ok(NativeDuration::from_nanos(nanos, fsp as i8)?)
+}
+
 pub(crate) fn output_columns(
     page: &RecordBatch,
     result: &[FieldType],
@@ -233,7 +257,7 @@ pub(crate) fn output_columns(
                     let mut native = ChunkedVecSized::with_capacity(column.len());
                     if let Some(array) = column.as_any().downcast_ref::<Float64Array>() {
                         for value in array.iter() {
-                            native.push(value.map(Real::new).transpose().map_err(diagnostic)?);
+                            native.push(value.map(real).transpose()?);
                         }
                     } else {
                         let array = column
@@ -241,34 +265,20 @@ pub(crate) fn output_columns(
                             .downcast_ref::<arrow_array::Float32Array>()
                             .unwrap();
                         for value in array.iter() {
-                            native.push(
-                                value
-                                    .map(|x| Real::new(f64::from(x)))
-                                    .transpose()
-                                    .map_err(diagnostic)?,
-                            );
+                            native.push(value.map(|x| real(f64::from(x))).transpose()?);
                         }
                     }
                     VectorValue::Real(native).into()
                 }
                 DataType::Duration(arrow_schema::TimeUnit::Nanosecond) => {
-                    use tidb_query_datatype::codec::mysql::Duration;
-                    let tiforth_types::SqlKind::Duration { fsp } =
-                        resolved::field_type(native)?.kind
-                    else {
-                        return Err(diagnostic("unexpected duration type"));
-                    };
+                    let fsp = duration_fsp(native)?;
                     let array = column
                         .as_any()
                         .downcast_ref::<arrow_array::DurationNanosecondArray>()
                         .unwrap();
                     let mut native = ChunkedVecSized::with_capacity(array.len());
                     for value in array.iter() {
-                        native.push(
-                            value
-                                .map(|v| Duration::from_nanos(v, fsp as i8))
-                                .transpose()?,
-                        );
+                        native.push(value.map(|v| duration(v, fsp)).transpose()?);
                     }
                     VectorValue::Duration(native).into()
                 }

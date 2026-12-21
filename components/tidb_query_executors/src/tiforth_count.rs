@@ -61,7 +61,10 @@ mod prepared;
 mod product;
 #[path = "tiforth_resolved_count.rs"]
 mod resolved;
-pub(crate) use prepared::simple::{PreparedSimpleAggPlan, ordered_index_prefix};
+pub(crate) use prepared::{
+    aggregate_decimal, aggregate_real, output_columns as aggregate_columns,
+    simple::{PreparedSimpleAggPlan, ordered_index_prefix},
+};
 
 pub(crate) struct CountPlan {
     time_zone: tiforth_functions::cast::CivilTimeZone,
@@ -156,8 +159,29 @@ fn column_offset(expr: &Expr) -> Option<usize> {
     usize::try_from(expr.get_val().read_i64().ok()?).ok()
 }
 
-fn diagnostic(error: impl std::fmt::Display) -> Error {
+pub(crate) fn diagnostic(error: impl std::fmt::Display) -> Error {
     other_err!("TiForth grouped COUNT: {}", error)
+}
+
+/// Today's write-back of a result page: TiKV's `[count, key]` columns, from
+/// page columns 1 and 0. Each result slot then reads one of them.
+pub(crate) fn count_columns(page: &RecordBatch) -> Result<LazyBatchColumnVec> {
+    let mut columns = Vec::with_capacity(2);
+    for slot in [1, 0] {
+        let array = page
+            .column(slot)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| diagnostic("invalid output type"))?;
+        let mut values = ChunkedVecSized::with_capacity(array.len());
+        if array.null_count() == 0 {
+            values.extend_valid_from_slice(array.values());
+        } else {
+            product::append_nullable_keys(&mut values, array, 0, array.len());
+        }
+        columns.push(LazyBatchColumn::Decoded(VectorValue::Int(values)));
+    }
+    Ok(columns.into())
 }
 
 // BP's source callback is synchronous. Park it, return to the host, then poll
@@ -441,26 +465,11 @@ impl<Src: BatchExecutor> CountExec<Src> {
                 Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain))
             }
             Step::Output(Some(page)) => {
-                let mut columns = Vec::with_capacity(2);
-                for slot in [1, 0] {
-                    let array = page
-                        .column(slot)
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .ok_or_else(|| diagnostic("invalid output type"))?;
-                    #[cfg(feature = "testexport")]
-                    if slot == 1 {
-                        crate::tiforth_count_test::capture(&self.quota, array);
-                    }
-                    let mut values = ChunkedVecSized::with_capacity(array.len());
-                    if array.null_count() == 0 {
-                        values.extend_valid_from_slice(array.values());
-                    } else {
-                        product::append_nullable_keys(&mut values, array, 0, array.len());
-                    }
-                    columns.push(LazyBatchColumn::Decoded(VectorValue::Int(values)));
+                #[cfg(feature = "testexport")]
+                if let Some(counts) = page.column(1).as_any().downcast_ref::<Int64Array>() {
+                    crate::tiforth_count_test::capture(&self.quota, counts);
                 }
-                Ok((columns.into(), BatchExecIsDrain::Remain))
+                Ok((count_columns(&page)?, BatchExecIsDrain::Remain))
             }
         }
     }

@@ -210,20 +210,27 @@ fn arrow_decimal(
 fn native_decimal(values: &FixedSizeBinaryArray, rows: usize) -> Result<VectorValue> {
     let mut output = ChunkedVecSized::with_capacity(rows);
     for cell in values {
-        let value = cell
-            .map(|cell| {
-                let value = DecimalIntermediate::decode(cell, DecimalIntermediateLayout::Words)
-                    .map_err(diagnostic)?;
-                let (negative, integer, fraction, result, words) = value
-                    .words()
-                    .ok_or_else(|| diagnostic("invalid aggregate DECIMAL words"))?;
-                Decimal::from_tiforth_words(negative, integer, fraction, result, words)
-                    .ok_or_else(|| diagnostic("aggregate DECIMAL exceeds the native working image"))
-            })
-            .transpose()?;
-        output.push(value);
+        output.push(cell.map(aggregate_decimal).transpose()?);
     }
     Ok(VectorValue::Decimal(output))
+}
+
+/// The native image of one working DECIMAL aggregate result. The write-back
+/// below and the response encoder (`tiforth_wire`) share it.
+pub(crate) fn aggregate_decimal(cell: &[u8]) -> Result<Decimal> {
+    let value =
+        DecimalIntermediate::decode(cell, DecimalIntermediateLayout::Words).map_err(diagnostic)?;
+    let (negative, integer, fraction, result, words) = value
+        .words()
+        .ok_or_else(|| diagnostic("invalid aggregate DECIMAL words"))?;
+    Decimal::from_tiforth_words(negative, integer, fraction, result, words)
+        .ok_or_else(|| diagnostic("aggregate DECIMAL exceeds the native working image"))
+}
+
+/// A DOUBLE aggregate result as TiKV's `Real`, which has no NaN. The
+/// write-back below and the response encoder (`tiforth_wire`) share it.
+pub(crate) fn aggregate_real(value: f64) -> Result<Real> {
+    Real::new(value).map_err(diagnostic)
 }
 
 fn input_page(
@@ -307,7 +314,8 @@ fn input_page(
     ))
 }
 
-fn output_columns(page: &Batch) -> Result<LazyBatchColumnVec> {
+/// Today's write-back of a result page into TiKV columns.
+pub(crate) fn output_columns(page: &RecordBatch) -> Result<LazyBatchColumnVec> {
     let mut columns = Vec::with_capacity(page.num_columns());
     for array in page.columns() {
         let values = match array.data_type() {
@@ -327,7 +335,7 @@ fn output_columns(page: &Batch) -> Result<LazyBatchColumnVec> {
                     .ok_or_else(|| diagnostic("invalid HashAgg real output"))?;
                 let mut native = ChunkedVecSized::with_capacity(page.num_rows());
                 for value in values.iter() {
-                    native.push(value.map(Real::new).transpose().map_err(diagnostic)?);
+                    native.push(value.map(aggregate_real).transpose()?);
                 }
                 VectorValue::Real(native)
             }
