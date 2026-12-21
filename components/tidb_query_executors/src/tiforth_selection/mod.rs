@@ -231,6 +231,8 @@ impl Plan {
             memory: self.memory,
             fragment,
             direct: Default::default(),
+            root: false,
+            arrow: None,
             #[cfg(feature = "testexport")]
             observer,
         })
@@ -399,6 +401,10 @@ pub(crate) struct SelectionExec<Src> {
     fragment: Fragment,
     /// The scan columns this chain reads as Arrow (`tiforth_scan`).
     direct: crate::tiforth_direct::DirectColumns,
+    /// The DAG root: the scan's page of each batch goes to the response
+    /// encoder (`take_arrow_output`).
+    root: bool,
+    arrow: Option<ArrowOutput>,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
 }
@@ -425,6 +431,30 @@ impl<Src> SelectionExec<Src> {
     pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectColumns) -> Self {
         self.direct = direct;
         self
+    }
+}
+
+/// A TiForth Selection at the DAG root hands the scan's page of `child` to
+/// the response encoder: the rows it keeps of each claimed column
+/// (`DirectPage::output`). `page` is that page.
+pub(super) fn hand_over(
+    page: Result<Option<crate::tiforth_direct::DirectPage>>,
+    child: &mut BatchExecuteResult,
+) -> Option<ArrowOutput> {
+    if child.is_drained.is_err() || child.logical_rows.is_empty() {
+        return None;
+    }
+    let output = page.and_then(|page| {
+        page.ok_or_else(|| other_err!("TiForth Selection: no scan page at the root"))?
+            .output(&child.logical_rows)
+    });
+    match output {
+        Ok(output) => Some(output),
+        Err(error) => {
+            child.is_drained = Err(error);
+            child.logical_rows.clear();
+            None
+        }
     }
 }
 
@@ -671,6 +701,7 @@ impl<Src: BatchExecutor> BatchExecutor for SelectionExec<Src> {
         self.src.consume_and_fill_intermediate_results(results)
     }
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
+        self.arrow = None;
         // Ask the child for the runner's batch, as native Selection does:
         // 32 rows growing to 1024 with or without paging. select_batch
         // presents the batch to the predicate in bounded pages.
@@ -682,6 +713,11 @@ impl<Src: BatchExecutor> BatchExecutor for SelectionExec<Src> {
         if let Err(e) = self.select_batch(&mut child) {
             child.is_drained = child.is_drained.and(Err(e));
             child.logical_rows.clear();
+        }
+        if self.root {
+            // The last select put the scan's page back.
+            let page = self.direct.take(child.physical_columns.rows_len());
+            self.arrow = hand_over(page, &mut child);
         }
         child
     }
@@ -702,6 +738,15 @@ impl<Src: BatchExecutor> BatchExecutor for SelectionExec<Src> {
     }
     fn can_be_cached(&self) -> bool {
         self.src.can_be_cached()
+    }
+
+    fn route_arrow_output(&mut self) -> bool {
+        self.root = self.direct.route_root();
+        self.root
+    }
+
+    fn take_arrow_output(&mut self) -> Option<ArrowOutput> {
+        self.arrow.take()
     }
 }
 

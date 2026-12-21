@@ -22,17 +22,25 @@ impl ResponseEncoder {
         out: &mut Vec<u8>,
     ) -> Result<()> {
         self.check_pages(output)
-            .and_then(|()| self.datums(output, ctx, out))
+            .and_then(|()| self.datums(output, schema, ctx, out))
             .map_err(|error| output.precede(error, schema))
     }
 
-    fn datums(&self, output: &ArrowOutput, ctx: &mut EvalContext, out: &mut Vec<u8>) -> Result<()> {
+    fn datums(
+        &self,
+        output: &ArrowOutput,
+        schema: &[FieldType],
+        ctx: &mut EvalContext,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         for page in &output.pages {
             // Bind each slot the offsets read to this page once.
             let mut views: Vec<Option<View<'_>>> = self.columns.iter().map(|_| None).collect();
             for &slot in &self.offsets {
                 if views[slot].is_none() {
-                    views[slot] = Some(self.columns[slot].view(&page.batch)?);
+                    if let Some(column) = &self.columns[slot] {
+                        views[slot] = Some(column.view(&page.batch)?);
+                    }
                 }
             }
             out.reserve(page.len() * self.offsets.len() * 9);
@@ -40,7 +48,17 @@ impl ResponseEncoder {
                 for &slot in &self.offsets {
                     if let Some(view) = &mut views[slot] {
                         view.datum(row, ctx, out)?;
+                        continue;
                     }
+                    // A scan slot only the response reads: its stored datum,
+                    // as native copies a raw column.
+                    let stored = page.stored.as_ref().ok_or_else(|| {
+                        other_err!("TiForth response: no stored cells for result slot {}", slot)
+                    })?;
+                    let cells = stored.slot(slot).ok_or_else(|| {
+                        other_err!("TiForth response: no stored cells for result slot {}", slot)
+                    })?;
+                    cells.write_datum(stored.first + row, &schema[slot], out)?;
                 }
             }
         }

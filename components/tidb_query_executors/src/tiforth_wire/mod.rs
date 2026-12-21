@@ -19,6 +19,13 @@
 //! longer fails the request. As today, nothing here reads a field's NOT NULL
 //! flag: a TiForth Projection enforces its declared output nullability
 //! itself, and a native field type may be NOT NULL over a NULL value.
+//!
+//! A TiForth Selection at the root hands the scan's page
+//! ([`WriteBack::Scan`], `tiforth_direct`). A slot a Selection reads is
+//! decoded Arrow, written as native writes the column its RPN decoded. A slot
+//! only the response reads is the scan's stored cells ([`StoredCells`]),
+//! written as native writes a raw column: TypeDefault copies each datum,
+//! TypeChunk builds the native chunk column from them.
 
 mod chunk;
 mod datum;
@@ -69,6 +76,23 @@ pub(crate) type Rows<'a> = Option<&'a [u32]>;
 pub(crate) struct ArrowPage {
     pub(crate) batch: Batch,
     pub(crate) rows: Option<Arc<[u32]>>,
+    /// The stored cells of the scan slots the response copies (a scan page
+    /// at the root).
+    pub(crate) stored: Option<StoredCells>,
+}
+
+/// The stored cells of a scan page, by scan slot: row `first` is row 0 of the
+/// page's batch.
+#[derive(Clone)]
+pub(crate) struct StoredCells {
+    pub(crate) first: usize,
+    pub(crate) slots: Arc<[Option<Arc<crate::tiforth_scan::Staged>>]>,
+}
+
+impl StoredCells {
+    fn slot(&self, slot: usize) -> Option<&crate::tiforth_scan::Staged> {
+        self.slots.get(slot)?.as_deref()
+    }
 }
 
 impl ArrowPage {
@@ -101,6 +125,9 @@ pub(crate) enum WriteBack {
     Aggregate,
     /// The grouped COUNT's `[count, key]` columns (`count_columns`).
     Count,
+    /// A scan page under TiForth Selections: the scan's columns, which no
+    /// write-back converted (`tiforth_direct::DirectPage::output`).
+    Scan,
 }
 
 impl WriteBack {
@@ -114,12 +141,13 @@ impl WriteBack {
             Self::Projection => crate::tiforth_projection::output_columns(page, schema),
             Self::Aggregate => crate::tiforth_count::aggregate_columns(page),
             Self::Count => crate::tiforth_count::count_columns(page),
+            Self::Scan => Err(other_err!("TiForth response: a scan page has no write-back")),
         }
     }
 
     fn real(self, value: f64) -> Result<f64> {
         let real = match self {
-            Self::Projection => crate::tiforth_projection::real(value),
+            Self::Projection | Self::Scan => crate::tiforth_projection::real(value),
             Self::Aggregate | Self::Count => crate::tiforth_count::aggregate_real(value),
         };
         real.map(Real::into_inner)
@@ -127,14 +155,14 @@ impl WriteBack {
 
     fn words(self, cell: &[u8]) -> Result<Decimal> {
         match self {
-            Self::Projection => crate::tiforth_projection::working_decimal_cell(cell),
+            Self::Projection | Self::Scan => crate::tiforth_projection::working_decimal_cell(cell),
             Self::Aggregate | Self::Count => crate::tiforth_count::aggregate_decimal(cell),
         }
     }
 
     fn diagnostic(self, error: impl std::fmt::Display) -> Error {
         match self {
-            Self::Projection => crate::tiforth_projection::diagnostic(error),
+            Self::Projection | Self::Scan => crate::tiforth_projection::diagnostic(error),
             Self::Aggregate | Self::Count => crate::tiforth_count::diagnostic(error),
         }
     }
@@ -166,7 +194,11 @@ impl ArrowOutput {
 
     /// Append every row of a page.
     pub(crate) fn push(&mut self, batch: Batch) {
-        self.pages.push(ArrowPage { batch, rows: None });
+        self.pages.push(ArrowPage {
+            batch,
+            rows: None,
+            stored: None,
+        });
     }
 
     pub(crate) fn rows(&self) -> usize {
@@ -215,6 +247,9 @@ impl ArrowOutput {
     /// later on the same pages. A page with a vector result has no
     /// write-back to compare with. Only error paths call this.
     pub(crate) fn precede(&self, error: Error, schema: &[FieldType]) -> Error {
+        if self.writer == WriteBack::Scan {
+            return error;
+        }
         let vector = |page: &&ArrowPage| {
             let fields = page.batch.schema_ref().fields();
             fields
@@ -233,8 +268,9 @@ impl ArrowOutput {
 /// of the root, because the output offsets and the encode type are known
 /// only once the runner exists.
 pub(crate) struct ResponseEncoder {
-    /// One per result slot, as the write-back converts every slot.
-    columns: Vec<WireColumn>,
+    /// One per result slot, as the write-back converts every slot. None: a
+    /// scan slot whose stored cells the response copies.
+    columns: Vec<Option<WireColumn>>,
     offsets: Vec<usize>,
 }
 
@@ -273,10 +309,14 @@ impl ResponseEncoder {
                         .ok_or_else(|| other_err!("TiForth response: unmapped result slot"))?,
                     None => slot,
                 };
+                // A scan slot no Selection decoded.
+                if column == usize::MAX && output.writer == WriteBack::Scan {
+                    return Ok(None);
+                }
                 let field = fields
                     .get(column)
                     .ok_or_else(|| other_err!("TiForth response: missing page column"))?;
-                WireColumn::bind(output.writer, native, field, column)
+                WireColumn::bind(output.writer, native, field, column).map(Some)
             })
             .collect::<Result<Vec<_>>>()?;
         let offsets = output_offsets
@@ -307,7 +347,15 @@ impl ResponseEncoder {
                 ));
             }
             for &slot in &self.offsets {
-                let column = &self.columns[slot];
+                let Some(column) = &self.columns[slot] else {
+                    if page.stored.as_ref().and_then(|s| s.slot(slot)).is_none() {
+                        return Err(other_err!(
+                            "TiForth response: no stored cells for result slot {}",
+                            slot
+                        ));
+                    }
+                    continue;
+                };
                 let array = page
                     .batch
                     .columns()
@@ -373,7 +421,7 @@ enum CellKind {
 impl WireColumn {
     fn bind(writer: WriteBack, native: &FieldType, field: &Field, column: usize) -> Result<Self> {
         let kind = match writer {
-            WriteBack::Projection => projection_kind(native, field)?,
+            WriteBack::Projection | WriteBack::Scan => projection_kind(native, field)?,
             WriteBack::Aggregate => match field.data_type() {
                 DataType::Int64 => CellKind::Int(IntegerStorage::Int64),
                 DataType::Float64 => CellKind::F64,

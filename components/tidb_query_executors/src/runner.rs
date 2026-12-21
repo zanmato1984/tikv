@@ -400,6 +400,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
         tiforth.task_count,
         false,
         None,
+        None,
     );
     OperatorMemory::finish(memory.as_ref(), tree)
 }
@@ -418,6 +419,9 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     task_count: NonZeroUsize,
     allow_warning_batches: bool,
     dag_zone: Option<(&str, i64)>,
+    // The response's output offsets, when the runner encodes the root's
+    // batches (`route_arrow_output`).
+    root_offsets: Option<&[u32]>,
 ) -> Result<Box<dyn BatchExecutor<StorageStats = S::Statistics>>> {
     // The scan records its conversion of each page (`tiforth_scan`).
     let scan_capture = capture.clone();
@@ -539,7 +543,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     // TableScan (with any handle) or an IndexScan, paged or not, whose rows
     // each executor in turn reads, with no intermediate output reading TiKV
     // columns. A TiForth Projection, grouped COUNT, HashAgg or TopN ends
-    // such a chain.
+    // such a chain, or the response encoder above its Selections.
     let scan_chain = intermediate_output_descriptors.is_empty()
         && executor_descriptors.first().is_some_and(|scan| {
             matches!(
@@ -1422,7 +1426,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     }
 
     if let (Some(chain), Some(scan)) = (chain, scan_schema) {
-        chain.finish(&scan);
+        chain.finish(&scan, root_offsets);
     }
 
     Ok(executor)
@@ -1508,6 +1512,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             tiforth.task_count,
             batch_unary_warnings,
             Some((req.get_time_zone_name(), req.get_time_zone_offset())),
+            Some(req.get_output_offsets()),
         );
         let mut out_most_executor = OperatorMemory::finish(operator_memory.as_ref(), tree)?;
         // The root (or the root under TiForth LIMITs) hands its Arrow pages
@@ -1986,7 +1991,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         if is_streaming || self.encode_type == EncodeType::TypeDefault {
             encoder.encode_default(output, schema, ctx, data)?;
         } else {
-            encoder.encode_chunk(output, schema, data)?;
+            encoder.encode_chunk(output, schema, ctx, data)?;
         }
         if let Some(capture) = &self.capture {
             capture.record_boundary(BoundaryReceipt {

@@ -128,6 +128,7 @@ fn arrow_output(writer: WriteBack, pages: Pages) -> ArrowOutput {
         .map(|(batch, rows)| ArrowPage {
             batch,
             rows: rows.map(Arc::from),
+            stored: None,
         })
         .collect();
     output
@@ -199,7 +200,7 @@ fn wire(
     if encode == EncodeType::TypeDefault {
         encoder.encode_default(output, schema, ctx, &mut out)?;
     } else {
-        encoder.encode_chunk(output, schema, &mut out)?;
+        encoder.encode_chunk(output, schema, ctx, &mut out)?;
     }
     Ok(out)
 }
@@ -1159,7 +1160,9 @@ fn byte_offsets_pass_i32_across_pages() {
     let schema = std::slice::from_ref(&native);
     let encoder = ResponseEncoder::bind(schema, &output, &[0]).unwrap();
     let mut out = Vec::new();
-    encoder.encode_chunk(&output, schema, &mut out).unwrap();
+    encoder
+        .encode_chunk(&output, schema, &mut EvalContext::default(), &mut out)
+        .unwrap();
     // u32 length, u32 NULL count, four i64 offsets, then the bytes.
     let offsets: Vec<_> = out[8..40]
         .chunks_exact(8)

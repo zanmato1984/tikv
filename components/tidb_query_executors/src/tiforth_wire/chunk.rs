@@ -12,9 +12,11 @@
 use arrow_array::{Array, BinaryArray, PrimitiveArray};
 use arrow_buffer::NullBuffer;
 use tidb_query_common::Result;
-use tidb_query_datatype::codec::mysql::{
-    DecimalEncoder, DurationEncoder, TimeEncoder, VectorFloat32Encoder,
+use tidb_query_datatype::codec::{
+    chunk::ChunkColumnEncoder,
+    mysql::{DecimalEncoder, DurationEncoder, TimeEncoder, VectorFloat32Encoder},
 };
+use tikv_util::buffer_vec::BufferVec;
 use tipb::FieldType;
 
 use super::*;
@@ -25,20 +27,57 @@ const LITTLE_ENDIAN: bool = cfg!(target_endian = "little");
 
 impl ResponseEncoder {
     /// Append one chunk column per output offset; an offset may repeat.
+    /// `ctx` is the request's: it decodes the stored TIMESTAMP cells of a scan
+    /// slot only the response reads, as native's raw chunk encoder does.
     pub(crate) fn encode_chunk(
         &self,
         output: &ArrowOutput,
         schema: &[FieldType],
+        ctx: &mut EvalContext,
         out: &mut Vec<u8>,
     ) -> Result<()> {
         self.check_pages(output)
             .and_then(|()| {
                 self.offsets
                     .iter()
-                    .try_for_each(|&slot| self.columns[slot].append_chunk(output, out))
+                    .try_for_each(|&slot| match &self.columns[slot] {
+                        Some(column) => column.append_chunk(output, out),
+                        None => stored_chunk(output, slot, &schema[slot], ctx, out),
+                    })
             })
             .map_err(|error| output.precede(error, schema))
     }
+}
+
+/// The chunk column of a scan slot only the response reads, built from its
+/// stored datums as native builds it from a raw column
+/// (`Column::from_raw_datums`).
+fn stored_chunk(
+    output: &ArrowOutput,
+    slot: usize,
+    native: &FieldType,
+    ctx: &mut EvalContext,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let mut datums = BufferVec::new();
+    let mut datum = Vec::new();
+    for page in &output.pages {
+        let stored = page.stored.as_ref().ok_or_else(|| {
+            other_err!("TiForth response: no stored cells for result slot {}", slot)
+        })?;
+        let cells = stored.slot(slot).ok_or_else(|| {
+            other_err!("TiForth response: no stored cells for result slot {}", slot)
+        })?;
+        for row in RowIter::new(page.batch.num_rows(), page.rows()) {
+            datum.clear();
+            cells.write_datum(stored.first + row, native, &mut datum)?;
+            datums.push(&datum);
+        }
+    }
+    let rows: Vec<usize> = (0..datums.len()).collect();
+    let column = Column::from_raw_datums(native, &datums, &rows, ctx)?;
+    out.write_chunk_column(&column)?;
+    Ok(())
 }
 
 impl WireColumn {

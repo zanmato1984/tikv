@@ -5,17 +5,20 @@
 //! When every executor that reads a column of a TableScan or IndexScan is a
 //! TiForth stage, no native code reads that column. The stages of such a
 //! chain are TiForth Selections, then a TiForth Projection, grouped COUNT,
-//! HashAgg or TopN that replaces their columns. The scan then decodes each
-//! column the stages read into the Arrow layout they bind (`tiforth_scan`),
-//! and keeps an empty native entry.
+//! HashAgg or TopN that replaces their columns; or the Selections reach the
+//! DAG root, where the response encoder reads the page (`tiforth_wire`).
+//! The scan then decodes each column the stages read into the Arrow layout
+//! they bind (`tiforth_scan`), and keeps an empty native entry. A column the
+//! encoder outputs but no Selection reads is staged, not decoded: the
+//! encoder copies its stored cells as native copies a raw column.
 //!
 //! One page is in flight at a time. The scan publishes the page's columns
 //! when its `next_batch` returns; each TiForth stage takes them right after
 //! its child returns, and a Selection puts them back for its parent.
 use std::sync::{Arc, Mutex, OnceLock};
 
-use arrow_array::{Array, ArrayRef, BinaryArray};
-use arrow_schema::{DataType, Field, FieldRef};
+use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, RecordBatchOptions};
+use arrow_schema::{DataType, Field, FieldRef, Schema};
 use smallvec::SmallVec;
 use tidb_query_common::Result;
 use tiforth_memory::HostMemory;
@@ -24,16 +27,25 @@ use tiforth_types::IntegerStorage;
 use crate::{
     runner::RouteCapture,
     tiforth_scan::{ScanSink, ScanTarget, Staged},
+    tiforth_wire::{ArrowOutput, ArrowPage, StoredCells, WriteBack},
 };
 
 /// What the chain claims, by scan slot, bound once before the first page.
 pub(crate) struct Claims {
     pub(crate) targets: Vec<Option<ScanTarget>>,
+    /// The chain of Selections ends at the DAG root: the root hands the
+    /// page to the response encoder.
+    pub(crate) root: bool,
 }
 
 #[derive(Default)]
 struct Shared {
     claims: OnceLock<Arc<Claims>>,
+    /// The claims of a chain of Selections that reaches the DAG root. They
+    /// take effect when the root accepts to hand its pages to the response
+    /// encoder (`route_root`); a root that does not leaves every column
+    /// native.
+    root: Mutex<Option<Claims>>,
     page: Mutex<Option<DirectPage>>,
 }
 
@@ -58,6 +70,22 @@ impl DirectColumns {
 
     pub fn is_enabled(&self) -> bool {
         self.claims().is_some()
+    }
+
+    /// Whether the root of this chain hands the scan's page to the response
+    /// encoder.
+    pub fn at_root(&self) -> bool {
+        self.claims().is_some_and(|claims| claims.root)
+    }
+
+    /// The root Selection of the chain hands the scan's pages to the
+    /// response encoder: claim the columns the chain and the encoder read.
+    /// Returns whether it does.
+    pub fn route_root(&self) -> bool {
+        if let Some(claims) = self.0.root.lock().unwrap().take() {
+            self.enable(claims);
+        }
+        self.at_root()
     }
 
     /// The sink the scan stages into, metering at `memory`; the conversion
@@ -277,6 +305,65 @@ impl DirectPage {
             claims: self.claims.clone(),
         }
     }
+
+    /// The response of a Selection at the DAG root: `rows`, the physical
+    /// rows it keeps, of every decoded slot, and the stored cells of the
+    /// slots only the encoder reads. One Arrow page per run of rows inside
+    /// one part.
+    pub fn output(&self, rows: &[usize]) -> Result<ArrowOutput> {
+        let targets = &self.claims.targets;
+        let decoded: Vec<usize> = (0..targets.len())
+            .filter(|&slot| {
+                targets[slot]
+                    .as_ref()
+                    .is_some_and(|target| target.decode.is_some())
+            })
+            .collect();
+        let mut permutation = vec![usize::MAX; targets.len()];
+        let mut fields: Vec<FieldRef> = Vec::with_capacity(decoded.len());
+        for (column, &slot) in decoded.iter().enumerate() {
+            permutation[slot] = column;
+            let field = &targets[slot].as_ref().unwrap().decode.as_ref().unwrap().field;
+            // The encoder reads no nullability: a stored NULL can sit under
+            // a NOT NULL declaration.
+            fields.push(Arc::new(Field::clone(field).with_nullable(true)));
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let mut output = ArrowOutput::new(WriteBack::Scan).permuted(permutation.into());
+        let mut next = 0;
+        while next < rows.len() {
+            let part = self
+                .part_of(rows[next])
+                .ok_or_else(|| other_err!("TiForth scan input: row outside the page"))?;
+            let mut selected = Vec::new();
+            while next < rows.len() && (part.start..part.start + part.len).contains(&rows[next]) {
+                selected.push((rows[next] - part.start) as u32);
+                next += 1;
+            }
+            let columns = decoded
+                .iter()
+                .map(|&slot| part.columns[slot].clone())
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| other_err!("TiForth scan input: column not decoded"))?;
+            let options = RecordBatchOptions::new().with_row_count(Some(part.len));
+            let batch = RecordBatch::try_new_with_options(schema.clone(), columns, &options)
+                .map_err(|e| other_err!("TiForth scan input: {}", e))?;
+            let all = selected.len() == part.len
+                && selected
+                    .iter()
+                    .enumerate()
+                    .all(|(index, &row)| index == row as usize);
+            output.pages.push(ArrowPage {
+                batch: Arc::new(batch),
+                rows: (!all).then(|| selected.into()),
+                stored: Some(StoredCells {
+                    first: self.base + part.start,
+                    slots: self.stored.clone(),
+                }),
+            });
+        }
+        Ok(output)
+    }
 }
 
 /// What a reader needs of a scan slot: the Arrow field it binds, or `None`
@@ -289,6 +376,8 @@ pub(crate) struct DirectChain {
     handle: DirectColumns,
     needs: Vec<(usize, Option<FieldRef>, Reader)>,
     state: ChainState,
+    /// The TiForth Selections passed so far.
+    selections: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -322,6 +411,7 @@ impl DirectChain {
             handle,
             needs: Vec::new(),
             state: ChainState::Passing,
+            selections: 0,
         }
     }
 
@@ -335,6 +425,7 @@ impl DirectChain {
                         .into_iter()
                         .map(|(slot, field)| (slot, field, Reader::Selection)),
                 );
+                self.selections += 1;
                 Some(self.handle.clone())
             }
             (None, ChainState::Passing) => {
@@ -371,16 +462,33 @@ impl DirectChain {
     }
 
     /// Claims the scan columns the stages read, each at the one Arrow
-    /// layout all its readers bind.
-    pub fn finish(self, scan: &[tipb::FieldType]) {
-        if self.state != ChainState::Replaced {
-            return;
-        }
+    /// layout all its readers bind. `root` is the response's output offsets
+    /// when the runner encodes the root's batches: a chain of Selections
+    /// that reaches the root then hands its page to the encoder, which needs
+    /// every output slot.
+    pub fn finish(self, scan: &[tipb::FieldType], root: Option<&[u32]>) {
+        let outputs: Vec<usize> = match self.state {
+            ChainState::Broken => return,
+            ChainState::Replaced => Vec::new(),
+            ChainState::Passing => match root {
+                Some(offsets) if self.selections > 0 => {
+                    offsets.iter().map(|&offset| offset as usize).collect()
+                }
+                _ => return,
+            },
+        };
         let mut targets: Vec<Option<ScanTarget>> = vec![None; scan.len()];
         for (slot, native) in scan.iter().enumerate() {
             let needs: Vec<_> = self.needs.iter().filter(|n| n.0 == slot).collect();
-            // Unread, or a reader takes the native column.
-            if needs.is_empty() || needs.iter().any(|n| n.1.is_none()) {
+            if needs.is_empty() {
+                // Only the encoder reads it.
+                if outputs.contains(&slot) {
+                    targets[slot] = ScanTarget::stored(native);
+                }
+                continue;
+            }
+            // A reader takes the native column.
+            if needs.iter().any(|n| n.1.is_none()) {
                 continue;
             }
             let mut layouts = needs
@@ -399,6 +507,23 @@ impl DirectChain {
             }
             targets[slot] = ScanTarget::decode(native, field);
         }
-        self.handle.enable(Claims { targets });
+        if outputs
+            .iter()
+            .any(|&slot| targets.get(slot).is_none_or(Option::is_none))
+        {
+            // The encoder reads every output slot from the page.
+            return;
+        }
+        if self.state == ChainState::Passing {
+            *self.handle.0.root.lock().unwrap() = Some(Claims {
+                targets,
+                root: true,
+            });
+        } else {
+            self.handle.enable(Claims {
+                targets,
+                root: false,
+            });
+        }
     }
 }
