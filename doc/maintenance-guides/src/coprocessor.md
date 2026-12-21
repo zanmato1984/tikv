@@ -65,6 +65,15 @@ slot. A declined input retains its binding reason in the native executor's
 route record. The prepared plan is for ungrouped or ordered stream
 aggregation.
 
+For the dedicated grouped COUNT path, `run_to` in
+`tiforth_product_hash_agg.rs` opens the sink and prepares the input
+pipeline before requesting the first batch. Only lane zero waits for
+that initial batch when the CPU group matches the input lanes and has
+no continuation. Resume with the current waker and run every task in
+the group after the first delivery. An empty batch that leaves the scan
+open keeps the same lane. Check cancellation, quota refunds and upstream
+errors in `tiforth_count.rs` when changing this sequence.
+
 For a grouped AVG over raw rows, preserve the coprocessor's two output
 fields in order, unsigned count followed by sum. This applies to Partial1,
 Complete and an omitted mode. Using one final average would shift every

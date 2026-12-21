@@ -252,7 +252,58 @@ pub(super) async fn run_to(
     downstream: SharedSinkOp<Types>,
 ) -> Result<(), Error> {
     let sink = bound.sink::<Types>(memory)?;
-    run_breaker_to(sink, input, downstream).await
+    // The host supplies the first scan page to lane zero. Compile the feed,
+    // validate source preparation and check task shape before asking for it.
+    // After supply every input task still runs, even on a one-page request.
+    let mut first = Some(input.clone());
+    run_breaker_with(sink, input, downstream, move |group| {
+        let reader = first.take();
+        async move {
+            if let Some(reader) = reader.filter(|reader| {
+                group.num_tasks() == reader.tasks()
+                    && group.num_tasks() <= crate::tiforth_stream::MAX_TASKS
+                    && group.task().hint().kind == broken_pipeline::TaskHintType::Cpu
+                    && group.continuation().is_none()
+            }) {
+                first_demand(&reader).await?;
+            }
+            run(group).await
+        }
+    })
+    .await
+}
+
+async fn first_demand(input: &Input) -> Result<(), Error> {
+    use std::{future::poll_fn, task::Poll};
+
+    use broken_pipeline::Resumer;
+    use futures::task::AtomicWaker;
+
+    let ready = Arc::new(AtomicWaker::new());
+    let weak = Arc::downgrade(&ready);
+    let signal = Arc::new(SingleThreadResumer::default());
+    signal.add_callback(move || {
+        if let Some(ready) = weak.upgrade() {
+            ready.wake();
+        }
+    });
+    {
+        let turn = input.turn.lock().unwrap();
+        let mut slot = input.slots[*turn].lock().unwrap();
+        if *turn != 0 || !matches!(*slot, super::Slot::Empty) {
+            return Err(Error::Protocol("unexpected initial aggregate input"));
+        }
+        *slot = super::Slot::Waiting(signal.clone());
+    }
+    poll_fn(|cx| {
+        ready.register(cx.waker());
+        if signal.is_resumed() {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 pub(super) async fn run_breaker_to(
@@ -260,6 +311,18 @@ pub(super) async fn run_breaker_to(
     input: Arc<Input>,
     downstream: SharedSinkOp<Types>,
 ) -> Result<(), Error> {
+    run_breaker_with(sink, input, downstream, run).await
+}
+
+async fn run_breaker_with<F>(
+    sink: SharedSinkOp<Types>,
+    input: Arc<Input>,
+    downstream: SharedSinkOp<Types>,
+    feed_group: impl FnMut(TaskGroup<Types>) -> F,
+) -> Result<(), Error>
+where
+    F: std::future::Future<Output = Result<(), Error>>,
+{
     let tasks = input.tasks();
     let feed = Pipeline::new(
         "TiKV blocking input",
@@ -278,7 +341,7 @@ pub(super) async fn run_breaker_to(
                     Err(Error::Protocol("unexpected native source frontend"))
                 }
             },
-            run,
+            feed_group,
         )
         .await?;
     let output = fed
