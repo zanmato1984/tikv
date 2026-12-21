@@ -914,11 +914,12 @@ impl TypedInputs {
     /// A paged pair (`by_row`) also reports each block's warnings in the
     /// order of reading one row at a time, using the row of each warning,
     /// and the Projection returns a scan batch whole (`selection_holds_rows`).
+    /// Returns whether the pair now reads blocks.
     pub(crate) fn allow_warning_batches_with(
         &mut self,
         selection: WarningBatchSource,
         by_row: bool,
-    ) {
+    ) -> bool {
         if self.warnings_only {
             for conditions in [&selection.0, &self.conditions] {
                 let mut conditions = conditions.lock().unwrap();
@@ -927,6 +928,7 @@ impl TypedInputs {
             }
             self.selection = by_row.then_some(selection.0);
         }
+        self.warnings_only
     }
 
     pub(crate) fn batches_warnings(&self) -> bool {

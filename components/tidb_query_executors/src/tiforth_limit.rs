@@ -21,6 +21,8 @@ use crate::{interface::*, tiforth_stream::Fragment};
 pub(crate) struct LimitExec<Src> {
     src: Src,
     scan: bool,
+    /// The child is a paged Selection and Projection pair that reads blocks.
+    paged_pair: bool,
     limit: Arc<Limit>,
     fragment: Fragment,
     schema: Arc<Schema>,
@@ -36,12 +38,21 @@ impl<Src> LimitExec<Src> {
         Ok(Self {
             src,
             scan,
+            paged_pair: false,
             limit,
             fragment,
             schema: Arc::new(Schema::empty()),
             #[cfg(feature = "testexport")]
             observer: None,
         })
+    }
+
+    /// Go evaluates such a pair one row at a time and stops at the row that
+    /// fills the limit. Selection only drops rows, so a block of at most the
+    /// rows still needed never reaches past that row.
+    pub fn over_paged_pair(mut self, paged_pair: bool) -> Self {
+        self.paged_pair = paged_pair;
+        self
     }
 
     #[cfg(feature = "testexport")]
@@ -140,6 +151,11 @@ impl<Src: BatchExecutor> BatchExecutor for LimitExec<Src> {
         } else {
             let demand = if self.scan {
                 self.limit.remaining_input().min(scan_rows as u64) as usize
+            } else if self.paged_pair {
+                // LIMIT 0 still reads one row, as the one-row reads did.
+                self.limit
+                    .remaining_input()
+                    .clamp(1, scan_rows.max(1) as u64) as usize
             } else {
                 scan_rows
             };

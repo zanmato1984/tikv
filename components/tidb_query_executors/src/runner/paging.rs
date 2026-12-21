@@ -528,6 +528,199 @@ fn paged_pair_matches_native_pages_and_reports_warnings_by_row() {
 }
 
 #[test]
+fn paged_pair_under_limit_reads_no_row_past_the_limit() {
+    let id = "paged-pair-limit";
+    let bad = [0, 31, 32, 95, 96, 97, 150, 223, 224, 500, 501, 997];
+    let odd = [40, 300, 301];
+    // Selection drops every seventh row, so a block can hold fewer rows than
+    // the limit still needs.
+    let filtered = |i: usize| i % 7 == 3 && !bad.contains(&i);
+    let message = |i: usize| format!("Truncated incorrect INTEGER value: '{}x'", i + 1);
+    let unreadable =
+        "Error(Evaluate(Other(\"invalid data type: Unsupported datum flag 8 for Bytes vector\")))";
+    for desc in [false, true] {
+        let order: Vec<usize> = if desc {
+            (0..1000).rev().collect()
+        } else {
+            (0..1000).collect()
+        };
+        let survivors: Vec<usize> = order.iter().copied().filter(|&i| !filtered(i)).collect();
+        for limit in [0, 1, 100, 300, 2000] {
+            // Go reads one row at a time and stops at the row that fills the
+            // limit. LIMIT 0 still reads the first row, as before.
+            let fill = match limit {
+                0 => Some(0),
+                n => survivors
+                    .get(n - 1)
+                    .map(|i| order.iter().position(|j| j == i).unwrap()),
+            };
+            for error_before in [false, true] {
+                // A bad row and an unreadable row just past the filling row,
+                // or an unreadable row five rows before it.
+                let (past_bad, error) = match (fill, error_before) {
+                    (Some(f), false) => (order.get(f + 1), order.get(f + 2)),
+                    (Some(f), true) if f >= 5 => (None, Some(&order[f - 5])),
+                    (None, false) => (None, None),
+                    _ => continue,
+                };
+                let input: Vec<Vec<Datum>> = (0..1000)
+                    .map(|i| {
+                        let text = if Some(&i) == error {
+                            Datum::I64(7)
+                        } else if bad.contains(&i) || Some(&i) == past_bad {
+                            Datum::Bytes(format!("{}x", i + 1).into_bytes())
+                        } else if filtered(i) {
+                            Datum::Bytes(b"0".to_vec())
+                        } else {
+                            Datum::Bytes(format!("{}", i + 1).into_bytes())
+                        };
+                        let first = if odd.contains(&i) {
+                            Datum::Null
+                        } else {
+                            Datum::I64(i as i64)
+                        };
+                        vec![first, text]
+                    })
+                    .collect();
+                let mut request = cast_request(id, true);
+                let table = request.mut_executors()[0].mut_tbl_scan();
+                table.set_desc(desc);
+                table.mut_columns()[0].set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+                request
+                    .mut_executors()
+                    .push(pushed_limit(&format!("{id}-limit"), limit as u64));
+                let (store, first) = fixture_storage(&request, &input);
+                // TiDB's paging and a key budget. Each page asks for the rows
+                // still missing, or repeats the original LIMIT.
+                for (paging, keys) in [(Some(128), None), (None, Some(128))] {
+                    for remaining in [true, false] {
+                        let run = |enabled: bool| {
+                            let quota = Arc::new(MemoryQuota::new(64 << 20));
+                            let mut range = first.clone();
+                            let mut size = paging;
+                            let mut delivered = 0;
+                            let mut pages = Vec::new();
+                            loop {
+                                let mut page_request = request.clone();
+                                let count = if remaining {
+                                    limit.saturating_sub(delivered)
+                                } else {
+                                    limit
+                                };
+                                page_request.mut_executors()[3]
+                                    .mut_limit()
+                                    .set_limit(count as u64);
+                                let watch = observe(id);
+                                let mut runner = build(
+                                    page_request,
+                                    store.clone(),
+                                    range.clone(),
+                                    size,
+                                    keys,
+                                    enabled.then(|| quota.clone()),
+                                );
+                                let result = block_on(runner.handle_request());
+                                drop(runner);
+                                assert_eq!(quota.in_use(), 0);
+                                if enabled {
+                                    // No block reaches past the row that fills the limit.
+                                    let demands = &watch.trace.lock().unwrap().child_demands;
+                                    assert!(demands.iter().all(|&n| n <= count.max(1)));
+                                }
+                                let (response, resume) = match result {
+                                    Ok(page) => page,
+                                    Err(error) => {
+                                        pages.push((
+                                            None,
+                                            vec![],
+                                            vec![],
+                                            Some(format!("{error:?}")),
+                                        ));
+                                        break;
+                                    }
+                                };
+                                let rows = decode(&response, 1);
+                                delivered += rows.len();
+                                let mut warnings: Vec<_> = response
+                                    .get_warnings()
+                                    .iter()
+                                    .map(|w| {
+                                        let msg = w.get_msg();
+                                        msg.strip_prefix("evaluation failed: ")
+                                            .unwrap_or(msg)
+                                            .to_owned()
+                                    })
+                                    .collect();
+                                if enabled {
+                                    // Bad rows pass the filter, so every warning
+                                    // belongs to a returned row, in row order.
+                                    let mut read: Vec<_> = rows
+                                        .iter()
+                                        .map(|row| row[0].as_u64().unwrap() as usize - 1)
+                                        .collect();
+                                    if count == 0 {
+                                        // LIMIT 0 ends on its first page.
+                                        read.push(order[0]);
+                                    }
+                                    let by_row: Vec<_> = read
+                                        .into_iter()
+                                        .filter(|i| bad.contains(i) || Some(i) == past_bad)
+                                        .flat_map(|i| [message(i), message(i)])
+                                        .collect();
+                                    assert_eq!(warnings, by_row);
+                                    assert_eq!(response.get_warning_count() as usize, by_row.len());
+                                }
+                                warnings.sort();
+                                pages.push((resume.clone(), rows, warnings, None));
+                                let Some(scanned) = resume else { break };
+                                if desc {
+                                    range.set_end(scanned.lower_inclusive);
+                                } else {
+                                    range.set_start(scanned.upper_exclusive);
+                                }
+                                size = size.map(|s| s * 2);
+                                assert!(pages.len() < 20);
+                            }
+                            pages
+                        };
+                        let tiforth = run(true);
+                        let native = run(false);
+                        let rows: Vec<_> = tiforth.iter().flat_map(|page| page.1.clone()).collect();
+                        let expected: Vec<_> = survivors
+                            .iter()
+                            .take(limit)
+                            .map(|i| json!([i + 1]))
+                            .collect();
+                        let terminal = &tiforth.last().unwrap().3;
+                        if error_before {
+                            assert_eq!(terminal.as_deref(), Some(unreadable));
+                            assert!(expected.starts_with(&rows));
+                        } else if remaining {
+                            // The bad and unreadable rows past the limit stay unread.
+                            assert_eq!(*terminal, None);
+                            assert_eq!(rows, expected);
+                        }
+                        // Native reads whole batches past the limit and can fail
+                        // on the unreadable row. Otherwise the pages agree. For
+                        // LIMIT 0 native reads nothing, TiForth its first row.
+                        if limit == 0 {
+                            assert_eq!(native, [(None, vec![], vec![], None)]);
+                        } else if native.last().unwrap().3.is_none() || error_before {
+                            assert_eq!(
+                                tiforth, native,
+                                "desc {desc} limit {limit} {paging:?} {keys:?} {remaining}"
+                            );
+                        } else {
+                            assert!(!error_before && error.is_some());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn sparse_selection_and_projection_forward_byte_key_and_stream_boundaries() {
     let fields = [
         field(FieldTypeTp::LongLong, 20, 0),

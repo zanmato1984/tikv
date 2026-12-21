@@ -489,15 +489,21 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     let linear = intermediate_output_descriptors.is_empty() && linear_table;
     let unpaged = !is_scanned_range_aware && linear;
     // A paged pair returns each scan batch whole and reports its warnings
-    // by row, as when it reads one row at a time. Under a paged LIMIT it
-    // still reads one row at a time: rows past the limit stay unevaluated.
+    // by row, as when it reads one row at a time. Under one paged LIMIT the
+    // limit reads no more rows than it still needs (`paged_pair_limit`), so
+    // no row past the one that fills it is evaluated.
     let batch_warning_pair = allow_warning_batches
         && linear
         && matches!(executor_descriptors.as_slice(), [_, select, project, rest @ ..]
-            if select.get_tp() == ExecType::TypeSelection
-                && project.get_tp() == ExecType::TypeProjection
-                && rest.iter().all(|exec| exec.get_tp() == ExecType::TypeLimit)
-                && (unpaged || rest.is_empty()));
+        if select.get_tp() == ExecType::TypeSelection
+            && project.get_tp() == ExecType::TypeProjection
+            && rest.iter().all(|exec| exec.get_tp() == ExecType::TypeLimit)
+            && (unpaged
+                || rest.len() <= 1
+                    && rest.iter().all(|limit| {
+                        limit.get_limit().get_partition_by().is_empty()
+                            && limit.get_limit().get_truncate_key_expr().is_empty()
+                    })));
     let unpaged_quota = aggregate_quota.filter(|_| unpaged);
     // Selection consumes each batch before returning its survivor offsets.
     // Projection immediately hands back an equal number of materialized rows.
@@ -534,6 +540,8 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     let mut is_src_scan_executor = true;
     let mut upstream_reports = false;
     let mut selection_warnings = None;
+    // A paged pair reads blocks by row; a LIMIT right above it caps them.
+    let mut paged_pair_limit = false;
 
     let mut executor: Box<dyn BatchExecutor<StorageStats = S::Statistics>> = match first_ed.get_tp()
     {
@@ -852,7 +860,9 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     if let Some(bound) = &mut plan.typed {
                         bound.follow_input(&mut upstream_reports);
                         if let Some(selection) = selection_warnings.take() {
-                            bound.allow_warning_batches_with(selection, is_scanned_range_aware);
+                            paged_pair_limit = bound
+                                .allow_warning_batches_with(selection, is_scanned_range_aware)
+                                && is_scanned_range_aware;
                         }
                     }
                     engine = Engine::Tiforth;
@@ -1100,7 +1110,8 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                         d.get_limit(),
                         is_src_scan_executor,
                         tasks,
-                    )?;
+                    )?
+                    .over_paged_pair(std::mem::take(&mut paged_pair_limit));
                     engine = Engine::Tiforth;
                     #[cfg(feature = "testexport")]
                     let exec = exec.observe(observer);
