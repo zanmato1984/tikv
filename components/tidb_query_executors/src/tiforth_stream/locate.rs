@@ -10,8 +10,8 @@ use std::{
 
 use arrow_schema::ArrowError;
 use broken_pipeline::{
-    CompileError, PipeOperator, Pipeline, PipelineChannel, PipelineExec, PipelineTypes, SinkOperator,
-    SourceOperator, TaskContext, compile, traits::arrow::Batch,
+    CompileError, PipeOperator, Pipeline, PipelineChannel, PipelineExec, PipelineTypes,
+    SinkOperator, SourceOperator, TaskContext, compile, traits::arrow::Batch,
 };
 use tiforth_operator::projection::Projection as ProjectionOperator;
 
@@ -304,7 +304,11 @@ mod tests {
             pages
                 .iter()
                 .flat_map(|page| {
-                    let values = page.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                    let values = page
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
                     values.values().to_vec()
                 })
                 .collect()
@@ -316,10 +320,22 @@ mod tests {
             let memory = || crate::tiforth_memory::host_memory(quota.clone());
             let mut first = open_with_schedule(b"a", memory(), mini_batches(rows));
             let mut second = open_with_schedule(b"b", memory(), mini_batches(rows));
-            assert_eq!(positions(&first.push(Some(input.clone()), false).unwrap().pages), a);
-            assert_eq!(positions(&second.push(Some(input.clone()), false).unwrap().pages), b);
-            assert_eq!(positions(&first.push(Some(input.clone()), true).unwrap().pages), a);
-            assert_eq!(positions(&second.push(Some(input.clone()), true).unwrap().pages), b);
+            assert_eq!(
+                positions(&first.push(Some(input.clone()), false).unwrap().pages),
+                a
+            );
+            assert_eq!(
+                positions(&second.push(Some(input.clone()), false).unwrap().pages),
+                b
+            );
+            assert_eq!(
+                positions(&first.push(Some(input.clone()), true).unwrap().pages),
+                a
+            );
+            assert_eq!(
+                positions(&second.push(Some(input.clone()), true).unwrap().pages),
+                b
+            );
             drop((first, second));
             assert_eq!(quota.in_use(), 0);
         }

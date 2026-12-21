@@ -1,10 +1,10 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 //! Read native unary batches at the TiKV runner's encoder boundary.
-use super::*;
-
 use ::tiforth_memory::{ScalarLayout, SiteId};
 use tikv_util::memory::OwnedAllocated;
+
+use super::*;
 
 #[test]
 fn dual_locate_refunds_first_input_when_second_is_denied() {
@@ -208,11 +208,7 @@ fn drain(
     assert_eq!(trace.native, usize::from(!selected));
     assert_eq!(
         trace.opens.as_slice(),
-        if selected {
-            &["projection"][..]
-        } else {
-            &[]
-        }
+        if selected { &["projection"][..] } else { &[] }
     );
     let fields: Vec<_> = trace.encoded_schema.iter().map(describe).collect();
 
@@ -254,14 +250,23 @@ pub(super) fn retained(case: &Case, batch_rows: usize, first_denial: bool, repor
             selected,
             false,
         );
-        assert_eq!(result["rows"], report[mode]["rows"], "{name}: retained delivery");
+        assert_eq!(
+            result["rows"], report[mode]["rows"],
+            "{name}: retained delivery"
+        );
         report[mode]["locate_resources"] = json!({
             "first_denial":denial, "retained":result, "carrier":"caller-owned TiKV encoded chunks"
         });
     }
 }
 
-pub(super) fn archived(wire: &[u8], original: &Value, prefix: usize, selected: bool, pair: &mut Value) {
+pub(super) fn archived(
+    wire: &[u8],
+    original: &Value,
+    prefix: usize,
+    selected: bool,
+    pair: &mut Value,
+) {
     let outer: kvproto::coprocessor::Request = protobuf::parse_from_bytes(wire).unwrap();
     let dag = protobuf::parse_from_bytes(outer.get_data()).unwrap();
     let input = input_rows(&original["bare_scan"]["rows"], &scan_fields(&dag));
@@ -327,10 +332,7 @@ pub(super) fn split(case: &Case, report: &mut Value) {
             .into_iter()
             .enumerate()
             .map(|(index, mut result)| {
-                assert_eq!(
-                    result["rows"],
-                    json!(&full[index * 14..(index + 1) * 14])
-                );
+                assert_eq!(result["rows"], json!(&full[index * 14..(index + 1) * 14]));
                 result["scan_rows"] = json!(scanned[index]);
                 result
             })

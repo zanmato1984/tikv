@@ -20,11 +20,10 @@ use tidb_query_datatype::{
 use tikv_util::memory::MemoryQuota;
 use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
 
-use crate::tiforth_projection::resolved::requires_native_typed_value;
 use crate::{
     interface::{BatchExecIsDrain, BatchExecuteResult, BatchExecutor},
     projection_executor::BatchProjectionExecutor,
-    tiforth_projection::Plan,
+    tiforth_projection::{Plan, resolved::requires_native_typed_value},
     tiforth_projection_test::observe,
     util::mock_executor::MockExecutor,
 };
@@ -151,12 +150,19 @@ fn both(
     fields: &[FieldType],
     columns: impl Fn() -> Vec<VectorValue>,
     tag: &str,
-) -> (BatchExecuteResult, BatchExecuteResult, crate::tiforth_projection_test::Observation) {
+) -> (
+    BatchExecuteResult,
+    BatchExecuteResult,
+    crate::tiforth_projection_test::Observation,
+) {
     let config = Arc::new(EvalConfig::from_flag(Flag::TRUNCATE_AS_WARNING));
     assert!(!requires_native_typed_value(&exprs, fields, &config));
-    let mut native =
-        BatchProjectionExecutor::new(config.clone(), source(fields, columns(), &config), exprs.clone())
-            .unwrap();
+    let mut native = BatchProjectionExecutor::new(
+        config.clone(),
+        source(fields, columns(), &config),
+        exprs.clone(),
+    )
+    .unwrap();
     let expected = block_on(native.next_batch(64));
     let mut desc = Projection::default();
     desc.set_exprs(exprs.into());
@@ -164,7 +170,11 @@ fn both(
     let observer = observe(tag);
     let mut product = Plan::bind_resolved(&desc, fields, quota.clone(), config.clone(), tag)
         .unwrap()
-        .build(source(fields, columns(), &config), tag, std::num::NonZeroUsize::MIN)
+        .build(
+            source(fields, columns(), &config),
+            tag,
+            std::num::NonZeroUsize::MIN,
+        )
         .expect("valid pipeline");
     let actual = block_on(product.next_batch(64));
     assert_eq!(product.schema(), native.schema());
@@ -339,7 +349,11 @@ fn special_forms_match_the_native_projection() {
     let as_real = call(ScalarFuncSig::CastStringAsReal, &double, vec![s.clone()]);
     let exprs = vec![
         // IF over BIGINT with a BIGINT condition read as SQL truth.
-        call(ScalarFuncSig::IfInt, &bigint, vec![c.clone(), a.clone(), b.clone()]),
+        call(
+            ScalarFuncSig::IfInt,
+            &bigint,
+            vec![c.clone(), a.clone(), b.clone()],
+        ),
         // IF over DOUBLE with a DOUBLE condition. This adapter writes no
         // DOUBLE output column, so the DOUBLE results are read through
         // RealIsTrueWithNull and an equality with d.
@@ -350,21 +364,37 @@ fn special_forms_match_the_native_projection() {
                 call(
                     ScalarFuncSig::IfReal,
                     &double,
-                    vec![truth(d.clone()), d.clone(), call(ScalarFuncSig::CastIntAsReal, &double, vec![b.clone()])],
+                    vec![
+                        truth(d.clone()),
+                        d.clone(),
+                        call(ScalarFuncSig::CastIntAsReal, &double, vec![b.clone()]),
+                    ],
                 ),
                 d.clone(),
             ],
         ),
         // CASE without ELSE over DOUBLE.
-        truth(call(ScalarFuncSig::CaseWhenReal, &double, vec![truth(d.clone()), d.clone()])),
+        truth(call(
+            ScalarFuncSig::CaseWhenReal,
+            &double,
+            vec![truth(d.clone()), d.clone()],
+        )),
         // CASE over BIGINT with a string condition and an ELSE.
         call(
             ScalarFuncSig::CaseWhenInt,
             &bigint,
             vec![truth(as_real), a.clone(), c.clone(), b.clone(), int(-1)],
         ),
-        call(ScalarFuncSig::IfNullString, &text, vec![s.clone(), bytes(b"none")]),
-        call(ScalarFuncSig::IfNullInt, &bigint, vec![a.clone(), b.clone()]),
+        call(
+            ScalarFuncSig::IfNullString,
+            &text,
+            vec![s.clone(), bytes(b"none")],
+        ),
+        call(
+            ScalarFuncSig::IfNullInt,
+            &bigint,
+            vec![a.clone(), b.clone()],
+        ),
         call(ScalarFuncSig::CoalesceInt, &bigint, vec![a, b, int(9)]),
     ];
     let columns = || {
@@ -379,8 +409,13 @@ fn special_forms_match_the_native_projection() {
                     .into(),
             ),
             VectorValue::Bytes(
-                vec![Some(b"1.5".to_vec()), Some(b"abc".to_vec()), None, Some(b"0".to_vec()),
-                     Some(b"0.0tail".to_vec())]
+                vec![
+                    Some(b"1.5".to_vec()),
+                    Some(b"abc".to_vec()),
+                    None,
+                    Some(b"0".to_vec()),
+                    Some(b"0.0tail".to_vec()),
+                ]
                 .into(),
             ),
         ]
@@ -391,11 +426,17 @@ fn special_forms_match_the_native_projection() {
     // rows. TiForth reports Go TiDB's text (the Go record of the Rust TiDB
     // case special/if_text_condition); native TiKV words them as an INTEGER
     // evaluation failure.
-    let codes = |batch: &BatchExecuteResult| warnings(batch).into_iter().map(|(code, _)| code).collect::<Vec<_>>();
+    let codes = |batch: &BatchExecuteResult| {
+        warnings(batch)
+            .into_iter()
+            .map(|(code, _)| code)
+            .collect::<Vec<_>>()
+    };
     assert_eq!(codes(&actual), codes(&expected));
     assert_eq!(
         warnings(&actual),
-        ["abc", "0.0tail"].map(|text| (1292, format!("Truncated incorrect DOUBLE value: '{text}'")))
+        ["abc", "0.0tail"]
+            .map(|text| (1292, format!("Truncated incorrect DOUBLE value: '{text}'")))
     );
     let trace = observer.trace.lock().unwrap();
     assert_eq!(trace.opens, ["projection"]);
@@ -407,22 +448,39 @@ fn special_forms_match_the_native_projection() {
 #[test]
 fn special_forms_skip_the_unselected_overflowing_branch() {
     use FieldTypeTp::LongLong;
-    let fields = [field(LongLong, false), field(LongLong, false), field(LongLong, false)];
+    let fields = [
+        field(LongLong, false),
+        field(LongLong, false),
+        field(LongLong, false),
+    ];
     let [c, a, b] = [0, 1, 2].map(|i| slot(i as i64, &fields[i]));
     let bigint = field(LongLong, false);
     let sum = call(ScalarFuncSig::PlusInt, &bigint, vec![a.clone(), b.clone()]);
     let exprs = || {
         vec![
-            call(ScalarFuncSig::IfInt, &bigint, vec![c.clone(), sum.clone(), int(0)]),
-            call(ScalarFuncSig::CaseWhenInt, &bigint, vec![c.clone(), sum.clone()]),
-            call(ScalarFuncSig::CoalesceInt, &bigint, vec![a.clone(), sum.clone()]),
+            call(
+                ScalarFuncSig::IfInt,
+                &bigint,
+                vec![c.clone(), sum.clone(), int(0)],
+            ),
+            call(
+                ScalarFuncSig::CaseWhenInt,
+                &bigint,
+                vec![c.clone(), sum.clone()],
+            ),
+            call(
+                ScalarFuncSig::CoalesceInt,
+                &bigint,
+                vec![a.clone(), sum.clone()],
+            ),
         ]
     };
     // Every row overflows a + b, but no row selects the sum. TiForth, like
     // TiDB, evaluates only the selected branch. TiKV's native RPN evaluates
     // every argument before IF, CASE or COALESCE chooses, so it fails; the
-    // CASE WHEN DECIMAL control `product_decimal_case_skips_unselected_overflow_and_refunds`
-    // records the same difference.
+    // CASE WHEN DECIMAL control
+    // `product_decimal_case_skips_unselected_overflow_and_refunds` records the
+    // same difference.
     let skipped = || {
         vec![
             VectorValue::Int(vec![Some(0), None, Some(0)].into()),
@@ -437,7 +495,11 @@ fn special_forms_skip_the_unselected_overflowing_branch() {
     let column = |text: &str| vec![text.to_owned(); 3];
     assert_eq!(
         rows(&actual),
-        [column("Some(0)"), column("None"), column(&format!("Some({})", i64::MAX))]
+        [
+            column("Some(0)"),
+            column("None"),
+            column(&format!("Some({})", i64::MAX))
+        ]
     );
     assert!(warnings(&actual).is_empty());
     assert_eq!(observer.trace.lock().unwrap().opens, ["projection"]);
@@ -456,14 +518,21 @@ fn special_forms_skip_the_unselected_overflowing_branch() {
     let expected = expected.is_drained.unwrap_err().to_string();
     let actual = actual.is_drained.unwrap_err().to_string();
     for message in [&expected, &actual] {
-        assert!(message.contains("BIGINT value is out of range in"), "{message}");
+        assert!(
+            message.contains("BIGINT value is out of range in"),
+            "{message}"
+        );
     }
 }
 
 #[test]
 fn special_form_result_may_be_narrower_than_the_nullable_declaration() {
     use FieldTypeTp::LongLong;
-    let fields = [field(LongLong, true), field(LongLong, true), field(LongLong, true)];
+    let fields = [
+        field(LongLong, true),
+        field(LongLong, true),
+        field(LongLong, true),
+    ];
     let [c, a, b] = [0, 1, 2].map(|i| slot(i as i64, &fields[i]));
     // TiDB declares every CASE nullable. Over NOT NULL branches with an ELSE,
     // TiForth infers NOT NULL; the host's field keeps its declaration.
@@ -478,7 +547,10 @@ fn special_form_result_may_be_narrower_than_the_nullable_declaration() {
     };
     let (expected, actual, observer) = both(exprs, &fields, columns, "special-form-narrower");
     assert_eq!(rows(&actual), rows(&expected));
-    assert_eq!(rows(&actual), [["Some(5)", "Some(8)"].map(String::from).to_vec()]);
+    assert_eq!(
+        rows(&actual),
+        [["Some(5)", "Some(8)"].map(String::from).to_vec()]
+    );
     let trace = observer.trace.lock().unwrap();
     assert_eq!(trace.opens, ["projection"]);
     assert_eq!(trace.arrow_nullable, [false]);
@@ -489,8 +561,8 @@ fn special_form_result_may_be_narrower_than_the_nullable_declaration() {
 /// words, and widens an INT result back into TiKV's 64-bit column.
 #[test]
 fn int_columns_cross_at_their_declared_width() {
-    use arrow_schema::DataType;
     use FieldTypeTp::{Long, LongLong};
+    use arrow_schema::DataType;
     let fields = [field(Long, false), field(Long, false)];
     let [a, b] = [0, 1].map(|i| slot(i as i64, &fields[i]));
     let bigint = field(LongLong, false);
@@ -512,8 +584,12 @@ fn int_columns_cross_at_their_declared_width() {
     );
     let trace = observer.trace.lock().unwrap();
     assert_eq!(trace.opens, ["projection"]);
-    let (input, _, _) = trace.projection_input.clone().expect("first page");
-    let imported: Vec<_> = input.fields().iter().map(|f| f.data_type().clone()).collect();
+    let (input, ..) = trace.projection_input.clone().expect("first page");
+    let imported: Vec<_> = input
+        .fields()
+        .iter()
+        .map(|f| f.data_type().clone())
+        .collect();
     assert_eq!(imported, [DataType::Int32, DataType::Int32]);
     assert_eq!(trace.arrow_types, [DataType::Int32, DataType::Int64]);
 }

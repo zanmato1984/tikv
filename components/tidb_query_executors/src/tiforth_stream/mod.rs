@@ -25,7 +25,8 @@ use broken_pipeline::{
 };
 use broken_pipeline_schedule::detail::SingleThreadResumer;
 
-/// The most tasks a fragment compiles with (`server.end-point-tiforth-task-count`).
+/// The most tasks a fragment compiles with
+/// (`server.end-point-tiforth-task-count`).
 pub(crate) const MAX_TASKS: usize = 16;
 
 type Output = Result<OpOutput<Batch>, ArrowError>;
@@ -274,7 +275,12 @@ mod tests {
         }
         fn pipe(&self, _: &Context, task: usize, input: Option<Batch>) -> Output {
             let page = input.ok_or_else(|| invalid("missing page"))?;
-            let first = page.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+            let first = page
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0);
             self.0.lock().unwrap().push((task, first));
             Ok(OpOutput::PipeEven(page))
         }
@@ -304,13 +310,21 @@ mod tests {
         }
         let firsts: Vec<_> = delivered
             .iter()
-            .map(|p| p.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0))
+            .map(|p| {
+                p.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0)
+            })
             .collect();
         assert_eq!(firsts, (0..10).map(|k| k * 10).collect::<Vec<_>>());
         let evaluated = tag.0.lock().unwrap().clone();
         assert_eq!(
             evaluated,
-            (0..10).map(|k| ((k % 4) as usize, k * 10)).collect::<Vec<_>>()
+            (0..10)
+                .map(|k| ((k % 4) as usize, k * 10))
+                .collect::<Vec<_>>()
         );
     }
 

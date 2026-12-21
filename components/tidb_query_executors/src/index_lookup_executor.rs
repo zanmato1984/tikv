@@ -451,7 +451,8 @@ where
                             )?
                             .collect_summary(0),
                         );
-                        self.routes.scan(self.table_scan_child_index, tipb::ExecType::TypeTableScan);
+                        self.routes
+                            .scan(self.table_scan_child_index, tipb::ExecType::TypeTableScan);
                         state.table_scan.as_mut().unwrap()
                     }
                     None => {

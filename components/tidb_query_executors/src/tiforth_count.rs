@@ -577,10 +577,13 @@ mod tests {
 
         for width in [1, 4] {
             for cancelled in [true, false] {
-                let src = MockExecutor::new(vec![key()], vec![
-                    batch(&[3, 9, 9], &[0, 1, 2], BatchExecIsDrain::Remain),
-                    batch(&[3, 9], &[0, 1], BatchExecIsDrain::Drain),
-                ]);
+                let src = MockExecutor::new(
+                    vec![key()],
+                    vec![
+                        batch(&[3, 9, 9], &[0, 1, 2], BatchExecIsDrain::Remain),
+                        batch(&[3, 9], &[0, 1], BatchExecIsDrain::Drain),
+                    ],
+                );
                 let quota = Arc::new(MemoryQuota::new(1024 * 1024));
                 let mut exec = CountPlan::bind(&agg(), src.schema())
                     .unwrap()
@@ -597,7 +600,11 @@ mod tests {
                     let slots = &exec.input.slots;
                     assert_eq!(slots.len(), width);
                     assert!(matches!(*slots[0].lock().unwrap(), Slot::Waiting(_)));
-                    assert!(slots[1..].iter().all(|s| matches!(*s.lock().unwrap(), Slot::Empty)));
+                    assert!(
+                        slots[1..]
+                            .iter()
+                            .all(|s| matches!(*s.lock().unwrap(), Slot::Empty))
+                    );
                 }
                 let signal = exec.input.waiter().unwrap();
                 if cancelled {
@@ -635,7 +642,13 @@ mod tests {
                 .unwrap();
             let failed = block_on(exec.next_batch(32));
             assert!(failed.logical_rows.is_empty());
-            assert!(failed.is_drained.unwrap_err().to_string().contains("first page failure"));
+            assert!(
+                failed
+                    .is_drained
+                    .unwrap_err()
+                    .to_string()
+                    .contains("first page failure")
+            );
             drop(exec);
             assert_eq!(quota.in_use(), 0);
         }

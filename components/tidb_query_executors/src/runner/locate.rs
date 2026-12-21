@@ -1,9 +1,9 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-#[path = "locate_scenarios.rs"]
-mod scenarios;
 #[path = "locate_resources.rs"]
 mod resources;
+#[path = "locate_scenarios.rs"]
+mod scenarios;
 
 #[path = "integer_fixture.rs"]
 mod integer_fixture;
@@ -12,11 +12,12 @@ use integer_fixture::*;
 mod bounded_read;
 #[path = "legacy_relational.rs"]
 mod legacy;
-use tidb_query_datatype::FieldTypeTp;
-use tipb::ScalarFuncSig::{GtInt, LtInt};
-
 use codec::prelude::NumberDecoder;
-use tipb::Expr;
+use tidb_query_datatype::FieldTypeTp;
+use tipb::{
+    Expr,
+    ScalarFuncSig::{GtInt, LtInt},
+};
 
 use super::*;
 use crate::tiforth_projection_test::Trace;
@@ -79,12 +80,7 @@ fn bound_call(call: &Expr) -> Value {
            "field": expression_field(call.get_field_type())})
 }
 
-fn storage_projection(
-    name: &str,
-    wire: &[u8],
-    rows: &Value,
-    selected: bool,
-) -> Value {
+fn storage_projection(name: &str, wire: &[u8], rows: &Value, selected: bool) -> Value {
     let outer: kvproto::coprocessor::Request = protobuf::parse_from_bytes(wire).unwrap();
     assert_eq!(outer.get_tp(), 103);
     let request: DagRequest = protobuf::parse_from_bytes(outer.get_data()).unwrap();
@@ -367,7 +363,8 @@ fn concurrent_locate_requests_keep_their_literals() {
             .collect();
         let mut rounds = Vec::with_capacity(REPEATS);
         for _ in 0..REPEATS {
-            // All five expressions are bound to live requests before any output is consumed.
+            // All five expressions are bound to live requests before any output is
+            // consumed.
             let runners: Vec<_> = requests
                 .iter()
                 .map(|(dag, expected)| {
@@ -401,7 +398,10 @@ fn concurrent_locate_requests_keep_their_literals() {
                                "error":response.has_error().then(|| response.get_error().get_msg())})
                     }));
                 }
-                threads.into_iter().map(|thread| thread.join().unwrap()).collect::<Vec<_>>()
+                threads
+                    .into_iter()
+                    .map(|thread| thread.join().unwrap())
+                    .collect::<Vec<_>>()
             });
             rounds.push(results);
         }

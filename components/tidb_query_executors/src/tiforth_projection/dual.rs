@@ -244,7 +244,12 @@ impl DualProjection {
         });
         let (output, stop) = call
             .invoke_batch(
-                input, args, &self.memory, 0, OccurrenceSelection::all(input.len()), None,
+                input,
+                args,
+                &self.memory,
+                0,
+                OccurrenceSelection::all(input.len()),
+                None,
             )
             .map_err(|e| ArrowError::ComputeError(format!("{e:?}")))?;
         if let Some((_, error)) = stop {

@@ -13,7 +13,7 @@ use tidb_query_common::Result;
 use tidb_query_datatype::codec::{
     batch::LazyBatchColumn,
     data_type::{ChunkRef as _, ChunkedVec, ChunkedVecJson, ChunkedVecSized, Real, VectorValue},
-    mysql::{Decimal, JsonType, VectorFloat32Ref, VectorFloat32Encoder, json::JsonRef},
+    mysql::{Decimal, JsonType, VectorFloat32Encoder, VectorFloat32Ref, json::JsonRef},
 };
 use tiforth_memory::{BitmapLayout, HostMemory, ScalarLayout, SiteId};
 use tiforth_types::{DecimalIntermediate, DecimalIntermediateLayout, decimal_fits};
@@ -430,10 +430,20 @@ pub(super) fn read_float32(
     // (docs/requirements.md#declared-not-null-at-host-receipt).
     let nullable = nullable || rows.iter().any(|&row| source.get_option_ref(row).is_none());
     let mut values = ScalarLayout::<f32>::try_new(rows.len(), 0)
-        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT)).map_err(diagnostic)?;
-    let mut valid = nullable.then(|| BitmapLayout::try_new(rows.len(), 0)
-        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT))).transpose().map_err(diagnostic)?;
-    for (index, (&row, dest)) in rows.iter().zip(values.as_mut_bytes().chunks_exact_mut(4)).enumerate() {
+        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT))
+        .map_err(diagnostic)?;
+    let mut valid = nullable
+        .then(|| {
+            BitmapLayout::try_new(rows.len(), 0)
+                .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT))
+        })
+        .transpose()
+        .map_err(diagnostic)?;
+    for (index, (&row, dest)) in rows
+        .iter()
+        .zip(values.as_mut_bytes().chunks_exact_mut(4))
+        .enumerate()
+    {
         if let Some(value) = source.get_option_ref(row) {
             let value = value.into_inner() as f32;
             dest.copy_from_slice(&value.to_ne_bytes());
@@ -442,7 +452,10 @@ pub(super) fn read_float32(
             }
         }
     }
-    Ok(Arc::new(Float32Array::new(values.freeze(), valid.map(|map| NullBuffer::new(map.freeze())))))
+    Ok(Arc::new(Float32Array::new(
+        values.freeze(),
+        valid.map(|map| NullBuffer::new(map.freeze())),
+    )))
 }
 
 pub(super) fn read_vector<'a>(
@@ -458,20 +471,31 @@ pub(super) fn read_vector<'a>(
     // (docs/requirements.md#declared-not-null-at-host-receipt).
     let nullable = nullable || rows.iter().any(|&row| read(row).is_none());
     let mut offsets = ScalarLayout::<i32>::try_new(rows.len() + 1, 0)
-        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT)).map_err(diagnostic)?;
-    let mut valid = nullable.then(|| BitmapLayout::try_new(rows.len(), 0)
-        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT))).transpose().map_err(diagnostic)?;
+        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT))
+        .map_err(diagnostic)?;
+    let mut valid = nullable
+        .then(|| {
+            BitmapLayout::try_new(rows.len(), 0)
+                .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT))
+        })
+        .transpose()
+        .map_err(diagnostic)?;
     let mut count = 0i32;
     let mut max = 0usize;
     let mut boundaries = offsets.as_mut_bytes().chunks_exact_mut(4);
-    boundaries.next().expect("initial vector offset").copy_from_slice(&0i32.to_ne_bytes());
+    boundaries
+        .next()
+        .expect("initial vector offset")
+        .copy_from_slice(&0i32.to_ne_bytes());
     for (index, (&row, offset)) in rows.iter().zip(boundaries).enumerate() {
         if let Some(vector) = read(row) {
             let lanes = vector.len();
             if lanes > usize::from(tiforth_types::MAX_VECTOR_FLOAT32_DIMENSION) {
                 return Err(diagnostic("native vector dimension exceeds TiForth domain"));
             }
-            count = count.checked_add(lanes as i32).ok_or_else(|| diagnostic("vector offsets exceed INT32"))?;
+            count = count
+                .checked_add(lanes as i32)
+                .ok_or_else(|| diagnostic("vector offsets exceed INT32"))?;
             max = max.max(lanes);
             if let Some(map) = &mut valid {
                 map.as_mut_bytes()[index / 8] |= 1 << (index % 8);
@@ -480,9 +504,11 @@ pub(super) fn read_vector<'a>(
         offset.copy_from_slice(&count.to_ne_bytes());
     }
     let mut values = ScalarLayout::<f32>::try_new(count as usize, 0)
-        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT)).map_err(diagnostic)?;
+        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT))
+        .map_err(diagnostic)?;
     let mut scratch = ScalarLayout::<u32>::try_new(max + 1, 0)
-        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT)).map_err(diagnostic)?;
+        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT))
+        .map_err(diagnostic)?;
     let mut dest = values.as_mut_bytes().chunks_exact_mut(4);
     for &row in rows {
         if let Some(vector) = read(row) {
@@ -491,13 +517,19 @@ pub(super) fn read_vector<'a>(
             cursor.write_vector_float32(vector).map_err(diagnostic)?;
             for lane in encoded[4..].chunks_exact(4) {
                 let value = f32::from_le_bytes(lane.try_into().expect("f32 width"));
-                dest.next().expect("sized vector output").copy_from_slice(&value.to_ne_bytes());
+                dest.next()
+                    .expect("sized vector output")
+                    .copy_from_slice(&value.to_ne_bytes());
             }
         }
     }
-    Ok(Arc::new(ListArray::try_new(
-        item.clone(), OffsetBuffer::new(offsets.freeze()),
-        Arc::new(Float32Array::new(values.freeze(), None)),
-        valid.map(|map| NullBuffer::new(map.freeze())),
-    ).map_err(diagnostic)?))
+    Ok(Arc::new(
+        ListArray::try_new(
+            item.clone(),
+            OffsetBuffer::new(offsets.freeze()),
+            Arc::new(Float32Array::new(values.freeze(), None)),
+            valid.map(|map| NullBuffer::new(map.freeze())),
+        )
+        .map_err(diagnostic)?,
+    ))
 }

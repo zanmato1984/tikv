@@ -1,5 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
-//! The SQL TableReader and a separate replay of all bound relational expressions.
+//! The SQL TableReader and a separate replay of all bound relational
+//! expressions.
 use super::*;
 
 fn from_hex(s: &str) -> Vec<u8> {

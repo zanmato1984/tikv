@@ -252,11 +252,12 @@ mod tests {
     /// word kind and payload width.
     #[test]
     fn test_int_word_matches_datum() {
+        use tipb::FieldType;
+
         use crate::{
             FieldTypeFlag,
             codec::{datum_codec::decode_int_datum, row::v2::decode_v2_int_word},
         };
-        use tipb::FieldType;
         let kinds = [
             FieldTypeTp::Tiny,
             FieldTypeTp::Short,

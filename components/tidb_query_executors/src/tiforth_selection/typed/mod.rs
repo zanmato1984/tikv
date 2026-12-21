@@ -34,9 +34,8 @@ use tiforth_operator::{
 use tikv_util::memory::MemoryQuota;
 use tipb::{FieldType, Selection};
 
-use crate::tiforth_projection::resolved::Binding;
 use super::SELECTION_BATCH_ROWS;
-use crate::{interface::*, tiforth_stream::Fragment};
+use crate::{interface::*, tiforth_projection::resolved::Binding, tiforth_stream::Fragment};
 
 pub(crate) struct Plan {
     pub(crate) typed: crate::tiforth_projection::resolved::TypedInputs,
@@ -82,10 +81,11 @@ impl Plan {
         id: &str,
     ) -> Result<Binding<Self>> {
         use crate::tiforth_projection::resolved::BoundInputs;
-        let inputs = match BoundInputs::bind(desc.get_conditions(), native, config, settings, id, true)? {
-            Binding::Bound(inputs) => inputs,
-            Binding::Native(reason) => return Ok(Binding::Native(reason)),
-        };
+        let inputs =
+            match BoundInputs::bind(desc.get_conditions(), native, config, settings, id, true)? {
+                Binding::Bound(inputs) => inputs,
+                Binding::Native(reason) => return Ok(Binding::Native(reason)),
+            };
         let fields = BoundInputs::fields(&inputs.logical);
         let logical = inputs.logical_schema(&fields)?;
         crate::tiforth_resolved::attempt(id);

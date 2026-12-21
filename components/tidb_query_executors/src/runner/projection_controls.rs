@@ -220,7 +220,8 @@ fn execute(spec: &Value) -> Value {
     if let Some(rows) = default_rows {
         report["default_rows"] = rows;
         // Submit rows with actually missing values through the original projection too.
-        // A bare scan alone cannot prove that mixed comparison used the restored defaults.
+        // A bare scan alone cannot prove that mixed comparison used the restored
+        // defaults.
         let request = &case.dag;
         let storage = default_storage(&request.get_executors()[0]);
         for (mode, enabled) in [("off", false), ("on", true)] {
@@ -229,9 +230,14 @@ fn execute(spec: &Value) -> Value {
             request.mut_executors()[1].set_executor_id(id.clone());
             let watch = observe(&id);
             let quota = Arc::new(MemoryQuota::new(64 << 20));
-            let mut runner = fixture_runner(request, storage.clone(), TiforthOptions {
-                quota: enabled.then(|| quota.clone()), ..Default::default()
-            });
+            let mut runner = fixture_runner(
+                request,
+                storage.clone(),
+                TiforthOptions {
+                    quota: enabled.then(|| quota.clone()),
+                    ..Default::default()
+                },
+            );
             let (response, range) = block_on(runner.handle_request()).unwrap();
             assert!(!response.has_error() && range.is_none());
             assert_eq!(response.get_warning_count(), 0);
@@ -240,7 +246,10 @@ fn execute(spec: &Value) -> Value {
             drop(runner);
             assert_eq!(quota.in_use(), 0);
             let trace = watch.trace.lock().unwrap();
-            assert_eq!((trace.native, trace.opens.len()), (usize::from(!enabled), usize::from(enabled)));
+            assert_eq!(
+                (trace.native, trace.opens.len()),
+                (usize::from(!enabled), usize::from(enabled))
+            );
             report[mode]["default_projection"] = json!({"rows":projected, "fields":trace.encoded_schema.iter().map(describe).collect::<Vec<_>>(),
                 "warnings":response.get_warning_count(),"native":trace.native,"opens":trace.opens,"pages":trace.pages,"finishes":trace.finishes});
         }

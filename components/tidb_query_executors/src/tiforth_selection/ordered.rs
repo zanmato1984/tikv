@@ -22,7 +22,8 @@ pub(super) struct NativePage {
     columns: LazyBatchColumnVec,
     rows: Vec<usize>,
     /// The first comparison's input page and its physical rows, kept only
-    /// when a NOT NULL operand stores a NULL, until the final survivors are known.
+    /// when a NOT NULL operand stores a NULL, until the final survivors are
+    /// known.
     first_receipt: Option<(Batch, Vec<usize>)>,
 }
 

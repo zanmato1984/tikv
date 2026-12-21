@@ -4,7 +4,7 @@
 fn tiforth_resolved_calls_through_endpoint() {
     use std::{env, fs};
 
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use tidb_query_datatype::codec::{datum::split_datum, table::encode_row_key};
     use tidb_query_executors::tiforth_projection_test::observe;
 
@@ -18,14 +18,24 @@ fn tiforth_resolved_calls_through_endpoint() {
     }
 
     let suites = [
-        (input("TIFORTH_PORTABLE_PLANS"), input("TIFORTH_PORTABLE_REPORT")),
-        (input("TIFORTH_PORTABLE_SUBPLANS"), input("TIFORTH_PORTABLE_SUBPLAN_REPORT")),
+        (
+            input("TIFORTH_PORTABLE_PLANS"),
+            input("TIFORTH_PORTABLE_REPORT"),
+        ),
+        (
+            input("TIFORTH_PORTABLE_SUBPLANS"),
+            input("TIFORTH_PORTABLE_SUBPLAN_REPORT"),
+        ),
     ];
     let requests = suites.iter().flat_map(|(definitions, runners)| {
-        runners["cases"].as_array().unwrap().iter().map(move |runner| {
-            let id = runner["id"].as_str().unwrap();
-            (id, &definitions["cases"][id], runner)
-        })
+        runners["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(move |runner| {
+                let id = runner["id"].as_str().unwrap();
+                (id, &definitions["cases"][id], runner)
+            })
     });
     let mut receipts = Vec::new();
     let mut differences = Vec::new();
@@ -98,10 +108,8 @@ fn tiforth_resolved_calls_through_endpoint() {
                 ..Config::default()
             };
             let sql = spec["sql_case"].as_str().unwrap_or(id);
-            let capture = tidb_query_executors::runner::RouteCapture::new(
-                format!("{sql}:1"),
-                id.to_owned(),
-            );
+            let capture =
+                tidb_query_executors::runner::RouteCapture::new(format!("{sql}:1"), id.to_owned());
             let copr = Endpoint::<RocksEngine>::new(
                 &config,
                 read_pool.handle(),
@@ -226,7 +234,11 @@ fn tiforth_resolved_calls_through_endpoint() {
             });
             if let Some(witness) = witness {
                 let trace = witness.trace.lock().unwrap();
-                assert_eq!(trace.count_bind_attempts, usize::from(enabled), "{id}/{mode}");
+                assert_eq!(
+                    trace.count_bind_attempts,
+                    usize::from(enabled),
+                    "{id}/{mode}"
+                );
                 assert_eq!(trace.count_native, usize::from(!enabled), "{id}/{mode}");
                 assert_eq!(
                     trace
@@ -270,7 +282,8 @@ fn tiforth_resolved_calls_through_endpoint() {
                 receipt["flags"] = json!(submitted.get_flags());
                 receipt["sql_mode"] = json!(submitted.get_sql_mode());
                 receipt["packet_rows"] = json!(rows);
-                // These are the separate, incremental encoder pulls from the same runner and arm.
+                // These are the separate, incremental encoder pulls from the same runner and
+                // arm.
                 receipt["parent_pull"] = runner["parent_pull"][mode].clone();
             }
             receipts.push(receipt);

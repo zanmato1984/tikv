@@ -313,7 +313,10 @@ pub(super) fn run() -> Vec<Value> {
     // fixture (40), as native aggregation returns them in one batch.
     assert_eq!(
         (origin_before, quota.in_use()),
-        (501 + first_page_rows(&data["normal"]) * size_of::<i64>() + 32, 501)
+        (
+            501 + first_page_rows(&data["normal"]) * size_of::<i64>() + 32,
+            501
+        )
     );
     assert_eq!((other_before, control.in_use()), (607, 607));
     on["resources"] = json!({"origin_before": origin_before, "origin_after": quota.in_use(),
@@ -382,7 +385,10 @@ fn deadline_after_first_count_page() {
     // owner charge.
     assert_eq!(
         (origin.in_use(), control.in_use()),
-        (501 + first_page_rows(&data["normal"]) * size_of::<i64>() + 32, 607)
+        (
+            501 + first_page_rows(&data["normal"]) * size_of::<i64>() + 32,
+            607
+        )
     );
     std::thread::spawn(move || drop(retained)).join().unwrap();
     assert_eq!((origin.in_use(), control.in_use()), (501, 607));
