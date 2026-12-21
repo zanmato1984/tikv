@@ -14,7 +14,9 @@ use tidb_query_common::Result;
 use tidb_query_datatype::{
     codec::{
         batch::LazyBatchColumn,
-        data_type::{ChunkRef as _, ChunkedVec, ChunkedVecJson, ChunkedVecSized, Real, VectorValue},
+        data_type::{
+            ChunkRef as _, ChunkedVec, ChunkedVecJson, ChunkedVecSized, Real, VectorValue,
+        },
         mysql::{
             Decimal, JsonType, Time, TimeType, VectorFloat32Encoder, VectorFloat32Ref,
             json::JsonRef,

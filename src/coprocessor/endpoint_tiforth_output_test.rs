@@ -122,7 +122,11 @@ fn tiforth_projection_outputs_through_endpoint() {
             receipts.iter().all(|r| r.direction == "out" && r.ns > 0),
             "{label}: {receipts:?}"
         );
-        assert_eq!(receipts.iter().map(|r| r.rows).sum::<u64>(), rows, "{label}");
+        assert_eq!(
+            receipts.iter().map(|r| r.rows).sum::<u64>(),
+            rows,
+            "{label}"
+        );
         assert_eq!(
             receipts.iter().map(|r| r.bytes).sum::<u64>(),
             bytes as u64,

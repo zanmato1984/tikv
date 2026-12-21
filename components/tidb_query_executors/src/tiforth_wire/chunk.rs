@@ -174,7 +174,11 @@ impl View<'_> {
                 cell.len()
             }
             Values::Vector(list, lanes) => vector(list, lanes, row)?.encoded_len(),
-            _ => return Err(other_err!("TiForth response: fixed-width value in a variable slot")),
+            _ => {
+                return Err(other_err!(
+                    "TiForth response: fixed-width value in a variable slot"
+                ));
+            }
         })
     }
 
@@ -190,7 +194,11 @@ impl View<'_> {
                     }
                 }
             }
-            _ => return Err(other_err!("TiForth response: fixed-width value in a variable slot")),
+            _ => {
+                return Err(other_err!(
+                    "TiForth response: fixed-width value in a variable slot"
+                ));
+            }
         }
         Ok(())
     }
@@ -207,7 +215,9 @@ fn write_fixed(value: Value<'_>, width: usize, out: &mut Vec<u8>) -> Result<()> 
         Value::Time(value) => out.write_time(value)?,
         Value::Duration(value) => out.write_duration_to_chunk(value)?,
         Value::Bytes(_) | Value::Json(_) | Value::Vector(_) => {
-            return Err(other_err!("TiForth response: variable-width value in a fixed slot"));
+            return Err(other_err!(
+                "TiForth response: variable-width value in a fixed slot"
+            ));
         }
     }
     Ok(())

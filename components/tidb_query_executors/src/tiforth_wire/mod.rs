@@ -259,7 +259,9 @@ impl ResponseEncoder {
             .ok_or_else(|| other_err!("TiForth response: no Arrow page to bind"))?;
         let fields = page.batch.schema_ref().fields();
         if output.permutation.is_none() && fields.len() != schema.len() {
-            return Err(output.writer.diagnostic("unexpected projection result count"));
+            return Err(output
+                .writer
+                .diagnostic("unexpected projection result count"));
         }
         let columns = schema
             .iter()
@@ -300,7 +302,9 @@ impl ResponseEncoder {
                 .rows()
                 .is_some_and(|rows| rows.iter().any(|&row| row as usize >= len))
             {
-                return Err(other_err!("TiForth response: selected row outside its page"));
+                return Err(other_err!(
+                    "TiForth response: selected row outside its page"
+                ));
             }
             for &slot in &self.offsets {
                 let column = &self.columns[slot];
@@ -310,7 +314,9 @@ impl ResponseEncoder {
                     .get(column.column)
                     .ok_or_else(|| other_err!("TiForth response: missing page column"))?;
                 if array.data_type() != &column.data_type {
-                    return Err(column.writer.diagnostic("unexpected projection result type"));
+                    return Err(column
+                        .writer
+                        .diagnostic("unexpected projection result type"));
                 }
             }
         }

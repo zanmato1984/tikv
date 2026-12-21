@@ -12,8 +12,8 @@ use arrow_array::{
     DurationNanosecondArray, FixedSizeBinaryArray, Float32Array, Int64Array, ListArray,
     PrimitiveArray, RecordBatch, StructArray, UInt8Array, UInt64Array, new_null_array,
     types::{
-        Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
-        UInt16Type, UInt32Type, UInt64Type,
+        Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
+        UInt32Type, UInt64Type,
     },
 };
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, i256};
@@ -87,7 +87,13 @@ fn primitive<T: ArrowPrimitiveType>(
     value: impl Fn(usize) -> T::Native,
 ) -> ArrayRef {
     let values: Vec<_> = (0..ROWS)
-        .map(|row| if is_null(valid, row) { garbage } else { value(row) })
+        .map(|row| {
+            if is_null(valid, row) {
+                garbage
+            } else {
+                value(row)
+            }
+        })
         .collect();
     Arc::new(PrimitiveArray::<T>::new(values.into(), nulls(valid)))
 }
@@ -159,11 +165,7 @@ fn today(
         batch = Some(match batch.take() {
             None => written,
             Some(mut batch) => {
-                for (into, from) in batch
-                    .as_mut_slice()
-                    .iter_mut()
-                    .zip(written.as_mut_slice())
-                {
+                for (into, from) in batch.as_mut_slice().iter_mut().zip(written.as_mut_slice()) {
                     into.mut_decoded().append(from.mut_decoded());
                 }
                 batch
@@ -213,7 +215,10 @@ fn assert_same(
     for encode in [EncodeType::TypeChunk, EncodeType::TypeDefault] {
         let expected = today(output, schema, offsets, encode, ctx, None).map_err(|e| e.to_string());
         let actual = wire(output, schema, offsets, encode, ctx).map_err(|e| e.to_string());
-        assert_eq!(actual, expected, "{encode:?} offsets={offsets:?} {schema:?}");
+        assert_eq!(
+            actual, expected,
+            "{encode:?} offsets={offsets:?} {schema:?}"
+        );
         ok &= expected.is_ok();
     }
     ok
@@ -294,7 +299,9 @@ fn integers_match_the_write_back() {
     }
     let native = plain(FieldTypeTp::Short);
     shapes_of(projection, &native, &int(IntegerStorage::Int16), |valid| {
-        primitive::<Int16Type>(valid, 0x5a5a, |row| [i16::MIN, i16::MAX, -1, 0, 300][row % 5])
+        primitive::<Int16Type>(valid, 0x5a5a, |row| {
+            [i16::MIN, i16::MAX, -1, 0, 300][row % 5]
+        })
     });
     for tp in [FieldTypeTp::Int24, FieldTypeTp::Long] {
         let native = plain(tp);
@@ -400,9 +407,8 @@ fn a_valid_nan_fails_as_the_write_back_fails() {
         for tp in [FieldTypeTp::Float, FieldTypeTp::Double] {
             let native = declared(tp, -1, FieldTypeFlag::empty());
             let field = Field::new("f", DataType::Float64, true);
-            let array = primitive::<Float64Type>(&valid, 0.0, |row| {
-                if row == 40 { f64::NAN } else { 1.0 }
-            });
+            let array =
+                primitive::<Float64Type>(&valid, 0.0, |row| if row == 40 { f64::NAN } else { 1.0 });
             let output = arrow_output(writer, vec![(page(vec![field], vec![array]), None)]);
             let schema = std::slice::from_ref(&native);
             assert!(!assert_same(&output, schema, &[0], &mut ctx));
@@ -443,8 +449,7 @@ fn working_decimals() -> Vec<Decimal> {
         // A hidden word past the reported scale.
         Decimal::from_tiforth_words(true, 9, 31, 30, [0, 0, 0, 0, 0, 100_000, 0, 0, 0]).unwrap(),
         // A quotient whose result scale is below its fraction digits.
-        Decimal::from_tiforth_words(false, 1, 9, 4, [1, 123_456_789, 0, 0, 0, 0, 0, 0, 0])
-            .unwrap(),
+        Decimal::from_tiforth_words(false, 1, 9, 4, [1, 123_456_789, 0, 0, 0, 0, 0, 0, 0]).unwrap(),
     ]
 }
 
@@ -494,7 +499,13 @@ fn decimals_match_the_write_back() {
                 if is_null(valid, row) {
                     i256::MAX
                 } else {
-                    [max, max.wrapping_neg(), i256::ZERO, i256::ONE, ten.wrapping_pow(30)][row % 5]
+                    [
+                        max,
+                        max.wrapping_neg(),
+                        i256::ZERO,
+                        i256::ONE,
+                        ten.wrapping_pow(30),
+                    ][row % 5]
                 }
             })
             .collect();
@@ -750,7 +761,9 @@ fn json_matches_the_write_back() {
     // Every type code; a JSON null literal is a valid cell, not SQL NULL.
     let cells: Vec<Vec<u8>> = vec![
         vec![0x04, 0x00],
-        vec![0x01, 1, 0, 0, 0, 13, 0, 0, 0, 11, 0, 0, 0, 1, 0, 0x04, 1, 0, 0, 0, b'k'],
+        vec![
+            0x01, 1, 0, 0, 0, 13, 0, 0, 0, 11, 0, 0, 0, 1, 0, 0x04, 1, 0, 0, 0, b'k',
+        ],
         vec![0x03, 1, 0, 0, 0, 13, 0, 0, 0, 0x04, 1, 0, 0, 0],
         vec![0x04, 0x01],
         vec![0x09, 0xf9, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
@@ -758,9 +771,21 @@ fn json_matches_the_write_back() {
         [&[0x0b][..], &1.5f64.to_le_bytes()].concat(),
         vec![0x0c, 3, b'a', b'b', b'c'],
         vec![0x0d, 0xfc, 2, 0xde, 0xad],
-        [&[0x0e][..], &packed((2024, 2, 29), (0, 0, 0), 0).to_le_bytes()].concat(),
-        [&[0x0f][..], &packed((2024, 2, 29), (1, 2, 3), 4).to_le_bytes()].concat(),
-        [&[0x10][..], &packed((1970, 1, 1), (0, 0, 1), 0).to_le_bytes()].concat(),
+        [
+            &[0x0e][..],
+            &packed((2024, 2, 29), (0, 0, 0), 0).to_le_bytes(),
+        ]
+        .concat(),
+        [
+            &[0x0f][..],
+            &packed((2024, 2, 29), (1, 2, 3), 4).to_le_bytes(),
+        ]
+        .concat(),
+        [
+            &[0x10][..],
+            &packed((1970, 1, 1), (0, 0, 1), 0).to_le_bytes(),
+        ]
+        .concat(),
         [&[0x11][..], &(-1_500_000i64).to_le_bytes()].concat(),
     ];
     let native = plain(FieldTypeTp::Json);
@@ -1071,7 +1096,11 @@ fn bound_kinds_match_the_projection_write_back() {
         let bound = WireColumn::bind(WriteBack::Projection, field, &arrow, 0).is_ok();
         // A vector can only leave through the encoder.
         let vector = matches!(sql_type.kind, SqlKind::VectorFloat32 { .. });
-        assert_eq!(bound, written || vector, "{field:?} {sql_type:?} {layout:?}");
+        assert_eq!(
+            bound,
+            written || vector,
+            "{field:?} {sql_type:?} {layout:?}"
+        );
         if written {
             let output = arrow_output(WriteBack::Projection, vec![(batch, None)]);
             assert!(assert_same(&output, schema, &[0], ctx), "{field:?}");
