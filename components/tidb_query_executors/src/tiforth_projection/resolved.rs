@@ -874,13 +874,13 @@ fn render(report: ReportedCondition<'_>) -> Option<CodecError> {
     ))
 }
 
-/// A Selection with at most one predicate that may report presents each
-/// runner batch to its predicates as one page (at most `BATCH_MAX_SIZE`
-/// rows), and ends a page early only before the row that would take its
-/// variable-width inputs past `tiforth_selection::PAGE_BYTES` (8 MiB). Pages
-/// used to hold 64 rows, as they still do when two or more predicates may
-/// report or a NOT NULL input stores a NULL. Page boundaries never change the
-/// rows a predicate keeps, and one predicate reports in row order on any page.
+/// A Selection presents each runner batch to its predicates as one page (at
+/// most `BATCH_MAX_SIZE` rows), and ends a page early only before the row
+/// that would take its variable-width inputs past
+/// `tiforth_selection::PAGE_BYTES` (8 MiB). Pages used to hold 64 rows, as
+/// they still do when a NOT NULL input stores a NULL. Page boundaries never
+/// change the rows the predicates keep, and TiForth reports their conditions
+/// and first error in row order on any page.
 /// The warning-batch width check keeps its 64-row bound below, so every value
 /// it admitted before is still admitted: such a value, about 33.5 MB at most,
 /// forms a page of its own, and 64 of them still fill a 64-row page's offsets.
@@ -1020,21 +1020,22 @@ impl TypedInputs {
             .collect()
     }
 
-    /// Where a Selection's predicate pages over `rows` end, one page per
-    /// runner batch, counting the Arrow Binary bytes of each variable-width
-    /// input. A raw datum holds at least the bytes its Arrow value takes.
+    /// Where a Selection's predicate pages over `rows` end, at most
+    /// `max_rows` rows each (the runner batch), counting the Arrow Binary
+    /// bytes of each variable-width input. A raw datum holds at least the
+    /// bytes its Arrow value takes.
     pub(crate) fn page_ends(
         &self,
         columns: &LazyBatchColumnVec,
         rows: &[usize],
         schema: &Schema,
+        max_rows: usize,
         max_bytes: usize,
     ) -> Vec<usize> {
         let binary: Vec<_> = (0..self.native.len())
             .filter(|&i| schema.field(i).data_type() == &DataType::Binary)
             .map(|i| &columns[self.slots[i]])
             .collect();
-        let max_rows = crate::runner::BATCH_MAX_SIZE;
         crate::tiforth_selection::page_ends(rows, max_rows, max_bytes, |row| {
             binary
                 .iter()
@@ -1653,19 +1654,6 @@ impl BoundInputs {
     /// The statement snapshot the program evaluates under.
     pub(crate) fn statement(&self) -> Arc<StatementContext> {
         self.typed.statement.clone()
-    }
-
-    /// How many bound expressions may report a warning or an error under
-    /// this statement. TiForth proves one silent when no node in it can
-    /// report (`may_report`), or when its warning bound under the statement's
-    /// flags is zero, which also rules out every error (the proof
-    /// `warnings_only` reads).
-    pub(crate) fn reporting_expressions(&self) -> usize {
-        let flags = self.typed.statement.settings().flags;
-        self.bound
-            .iter()
-            .filter(|expr| expr.may_report() && expr.warning_bound_per_row(flags) != Some(0))
-            .count()
     }
 
     pub(crate) fn reporter(

@@ -460,12 +460,11 @@ fn fragment_error(error: ArrowError) -> Error {
 pub(crate) const PAGE_BYTES: usize = 8 << 20;
 
 /// The rows of a predicate page where the page can decide which diagnostic a
-/// batch reports. TiForth evaluates each predicate over the page before the
-/// next, so with two or more predicates that may report it decides how their
-/// conditions interleave across rows and which of two errors comes first. A
-/// NOT NULL input that stores a NULL fails the receipt check after its page,
-/// so the page also decides whether that check or a predicate's error comes
-/// first. Such a batch keeps the 64-row pages it has always read.
+/// batch reports. A NOT NULL input that stores a NULL fails the receipt check
+/// after its page, so the page decides whether that check or a predicate's
+/// error comes first. Such a batch keeps the 64-row pages it has always read.
+/// The predicates' own conditions and first error follow row order on any
+/// page (`with_row_major_batch`).
 pub(crate) const DIAGNOSTIC_PAGE_ROWS: usize = 64;
 
 /// Whether `column` stores a NULL at any of `rows`: a NULL datum, a decoded

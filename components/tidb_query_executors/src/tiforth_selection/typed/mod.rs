@@ -5,7 +5,7 @@
 //! comparisons bind on the integer route (`super::Plan`) first.
 //!
 //! Survivors are handed back one compacted page per evaluated page only when
-//! TiForth evaluates the page's whole mask (`with_predicate_major_batch`).
+//! TiForth evaluates the page's whole mask (`with_row_major_batch`).
 //! Row-ordered evaluation (a predicate that requires invocation services)
 //! still hands off one contiguous run at a time, and compacting never
 //! evaluates rows beyond the page TiKV presented: under a parent LIMIT the
@@ -44,8 +44,6 @@ pub(crate) struct Plan {
     /// Compiled once; each build opens a pipe with the request's tasks.
     plan: Arc<SelectionPlan>,
     expression: ExpressionConfig,
-    /// Two or more predicates may report: read 64-row pages.
-    reporting_pages: bool,
 }
 
 impl Plan {
@@ -99,19 +97,12 @@ impl Plan {
         let expression = ExpressionConfig::default()
             .context(inputs.statement())
             .diagnostics(inputs.reporter());
-        // Each predicate is evaluated over a page before the next. With at
-        // most one that may report, its conditions and its first error keep
-        // row order on any page, so a page is the runner batch. Two or more
-        // that may report keep 64-row pages: the page decides how their
-        // conditions interleave across rows and which error comes first.
-        let reporting_pages = inputs.reporting_expressions() > 1;
         Ok(Binding::Bound(Self {
             input: inputs.arrow,
             typed: inputs.typed,
             memory,
             plan,
             expression,
-            reporting_pages,
         }))
     }
 
@@ -122,14 +113,19 @@ impl Plan {
         _id: &str,
         tasks: NonZeroUsize,
     ) -> Result<SelectionExec<Src>> {
-        // Native BatchSelectionExecutor evaluates each condition over the
-        // page's surviving rows before the next one. Without this, a
-        // predicate that may report runs row by row (row-ordered handoff).
-        // Native Selection also keeps a page's survivors together, so hand
-        // off one compacted page per evaluated mask rather than one slice
-        // per run. Row-ordered evaluation still hands off one run at a time.
+        // Go's coprocessor Selection (unistore `processSelection`) evaluates
+        // one row at a time: each row's conditions in order up to the first
+        // that is not TRUE, and the first error ends the request. TiForth
+        // still evaluates each predicate over the page's survivors before
+        // the next, then reports their conditions and their first error in
+        // that row order, so a page's size changes neither. The whole mask
+        // is evaluated before rows leave; without this, a predicate that may
+        // report runs row by row (row-ordered handoff). Native Selection
+        // also keeps a page's survivors together, so hand off one compacted
+        // page per evaluated mask rather than one slice per run. Row-ordered
+        // evaluation still hands off one run at a time.
         let pipe = SelectionPipe::from_bound(self.plan, self.memory.clone(), tasks.get())
-            .with_predicate_major_batch()
+            .with_row_major_batch()
             .with_compacted_survivors()
             .with_config(self.expression)
             .map_err(diagnostic)?;
@@ -154,7 +150,7 @@ impl Plan {
             context: EvalContext::new(config),
             scan_pages: unary_warning_input::ScanPages::default(),
             direct: Default::default(),
-            reporting_pages: self.reporting_pages,
+            page_rows: crate::runner::BATCH_MAX_SIZE,
             page_bytes: super::PAGE_BYTES,
             #[cfg(feature = "testexport")]
             observer,
@@ -172,10 +168,10 @@ pub(crate) struct SelectionExec<Src> {
     scan_pages: unary_warning_input::ScanPages,
     /// The integer columns the scan decodes for this chain.
     direct: crate::tiforth_direct::DirectIntegers,
-    /// Two or more predicates may report: read 64-row pages, as before.
-    /// Otherwise a page is the runner batch, split by Arrow Binary bytes,
-    /// unless a NOT NULL input stores a NULL in it.
-    reporting_pages: bool,
+    /// The most rows one predicate page may hold: the runner batch. A page
+    /// is split by Arrow Binary bytes, and a NOT NULL input that stores a
+    /// NULL keeps 64-row pages.
+    page_rows: usize,
     /// The most Arrow Binary bytes one predicate page may hold.
     page_bytes: usize,
     #[cfg(feature = "testexport")]
@@ -187,6 +183,13 @@ impl<Src> SelectionExec<Src> {
     #[cfg(test)]
     pub(crate) fn with_page_bytes(mut self, page_bytes: usize) -> Self {
         self.page_bytes = page_bytes;
+        self
+    }
+
+    /// Hold at most `page_rows` rows per page, to compare page sizes.
+    #[cfg(test)]
+    pub(crate) fn with_page_rows(mut self, page_rows: usize) -> Self {
+        self.page_rows = page_rows;
         self
     }
 
@@ -245,29 +248,25 @@ impl<Src: BatchExecutor> SelectionExec<Src> {
             super::PAGE_BYTES,
             |_| 0,
         );
-        let ends = if self.reporting_pages {
-            before
-        } else {
-            let batch = self.typed.page_ends(
+        let batch = self.typed.page_ends(
+            &child.physical_columns,
+            &child.logical_rows,
+            &self.input,
+            self.page_rows,
+            self.page_bytes,
+        );
+        // Where the pages differ, a NOT NULL input that stores a NULL keeps
+        // those of before (`DIAGNOSTIC_PAGE_ROWS`).
+        let ends = if batch != before
+            && self.typed.stores_declared_null(
                 &child.physical_columns,
                 &child.logical_rows,
                 &self.input,
-                self.page_bytes,
-            );
-            // Where the pages differ, a NOT NULL input that stores a NULL
-            // keeps those of before (`DIAGNOSTIC_PAGE_ROWS`).
-            if batch != before
-                && self.typed.stores_declared_null(
-                    &child.physical_columns,
-                    &child.logical_rows,
-                    &self.input,
-                    direct,
-                )
-            {
-                before
-            } else {
-                batch
-            }
+                direct,
+            ) {
+            before
+        } else {
+            batch
         };
         if ends.len() > 1 {
             self.typed.decode_selection_batch(

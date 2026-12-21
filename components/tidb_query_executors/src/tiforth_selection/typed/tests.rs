@@ -593,16 +593,29 @@ fn predicate_pages(
     conditions: Vec<tipb::Expr>,
     flags: tidb_query_datatype::expr::Flag,
 ) -> (Result<Vec<usize>>, Vec<String>, usize, Vec<usize>) {
-    let mut integer: FieldType = FieldTypeTp::LongLong.into();
-    integer.set_flen(20);
-    predicate_pages_with(id, integer, nulls, texts, conditions, flags)
+    predicate_pages_of(id, None, nulls, texts, conditions, flags)
 }
 
-/// `predicate_pages` with column 0 declared as `integer`; it still stores
+/// `predicate_pages` with at most `page_rows` rows per predicate page.
+fn predicate_pages_of(
+    id: &str,
+    page_rows: Option<usize>,
+    nulls: &[usize],
+    texts: &[Vec<String>],
+    conditions: Vec<tipb::Expr>,
+    flags: tidb_query_datatype::expr::Flag,
+) -> (Result<Vec<usize>>, Vec<String>, usize, Vec<usize>) {
+    let mut integer: FieldType = FieldTypeTp::LongLong.into();
+    integer.set_flen(20);
+    predicate_pages_with(id, integer, page_rows, nulls, texts, conditions, flags)
+}
+
+/// `predicate_pages_of` with column 0 declared as `integer`; it still stores
 /// NULL at `nulls`.
 fn predicate_pages_with(
     id: &str,
     integer: FieldType,
+    page_rows: Option<usize>,
     nulls: &[usize],
     texts: &[Vec<String>],
     conditions: Vec<tipb::Expr>,
@@ -647,6 +660,9 @@ fn predicate_pages_with(
     let mut selected = plan
         .build(source, config, id, std::num::NonZeroUsize::MIN)
         .unwrap();
+    if let Some(page_rows) = page_rows {
+        selected = selected.with_page_rows(page_rows);
+    }
     let result = block_on(selected.next_batch(1024));
     let warnings = result
         .warnings
@@ -738,43 +754,54 @@ fn truncated(values: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn two_reporting_predicates_keep_their_64_row_pages() {
+fn two_reporting_predicates_report_by_row_on_any_page() {
     use tidb_query_datatype::expr::Flag;
     let warn = Flag::IN_SELECT_STMT | Flag::TRUNCATE_AS_WARNING | Flag::OVERFLOW_AS_WARNING;
     // In one 200-row batch the first cast warns at rows 10 and 100, the
-    // second at rows 20 and 70. Each 64-row page evaluates the first cast,
-    // then the second over its survivors. A page per batch would report 10x,
-    // 100x, 20x, 70x; reading one row at a time, 10x, 20x, 70x, 100x.
-    let (rows, warnings, count, pages) = predicate_pages(
-        "two-reporting-warn",
-        &[],
-        &[texts(&[10, 100]), texts(&[20, 70])],
-        vec![cast_text(1), cast_text(2)],
-        warn,
-    );
-    assert_eq!(rows.unwrap(), (0..200).collect::<Vec<_>>());
-    assert_eq!(warnings, truncated(&["10x", "20x", "100x", "70x"]));
-    assert_eq!(count, 4);
-    assert_eq!(pages, [64, 64, 64, 8]);
+    // second at rows 20 and 70. TiForth evaluates each cast over a page
+    // before the next, but reports by row, as Go's processSelection reads
+    // one row at a time: 10x, 20x, 70x, 100x, whether the page is the batch
+    // or 64 rows (cast by cast over 64-row pages was 10x, 20x, 100x, 70x).
+    for (page_rows, pages_read) in [(None, vec![200]), (Some(64), vec![64, 64, 64, 8])] {
+        let (rows, warnings, count, pages) = predicate_pages_of(
+            "two-reporting-warn",
+            page_rows,
+            &[],
+            &[texts(&[10, 100]), texts(&[20, 70])],
+            vec![cast_text(1), cast_text(2)],
+            warn,
+        );
+        assert_eq!(rows.unwrap(), (0..200).collect::<Vec<_>>(), "{page_rows:?}");
+        assert_eq!(
+            warnings,
+            truncated(&["10x", "20x", "70x", "100x"]),
+            "{page_rows:?}"
+        );
+        assert_eq!(count, 4, "{page_rows:?}");
+        assert_eq!(pages, pages_read, "{page_rows:?}");
+    }
 
-    // Strict: the second cast fails at row 70, in the second page, before
-    // the first cast reaches its failure at row 130 in the third. A page per
-    // batch would fail at 130x first.
-    let (rows, warnings, count, pages) = predicate_pages(
-        "two-reporting-error",
-        &[],
-        &[texts(&[130]), texts(&[70])],
-        vec![cast_text(1), cast_text(2)],
-        Flag::IN_SELECT_STMT,
-    );
-    let error = rows.unwrap_err().to_string();
-    assert!(
-        error.contains("'70x'") && !error.contains("130x"),
-        "{error}"
-    );
-    assert!(warnings.is_empty() && count == 0, "{warnings:?}");
-    // Only the first page completed.
-    assert_eq!(pages, [64]);
+    // Strict: the second cast fails at row 70, before the first cast
+    // reaches its failure at row 130, on either page size. Over the whole
+    // batch the first cast fails first; the page is read again by row.
+    for (page_rows, pages_read) in [(None, vec![]), (Some(64), vec![64])] {
+        let (rows, warnings, count, pages) = predicate_pages_of(
+            "two-reporting-error",
+            page_rows,
+            &[],
+            &[texts(&[130]), texts(&[70])],
+            vec![cast_text(1), cast_text(2)],
+            Flag::IN_SELECT_STMT,
+        );
+        let error = rows.unwrap_err().to_string();
+        assert!(
+            error.contains("'70x'") && !error.contains("130x"),
+            "{page_rows:?}: {error}"
+        );
+        assert!(warnings.is_empty() && count == 0, "{warnings:?}");
+        // Only the pages before the failure complete.
+        assert_eq!(pages, pages_read, "{page_rows:?}");
+    }
 }
 
 #[test]
@@ -837,9 +864,9 @@ fn one_reporting_predicate_reads_the_batch_as_one_page() {
     }
 
     // A cast can still overflow under IGNORE_TRUNCATE, but SQL truth over
-    // text reports only a truncated value. The statement's flags prove two
-    // such predicates silent, so they read one page; with
-    // TRUNCATE_AS_WARNING both may report, and they read 64-row pages.
+    // text reports only a truncated value: under IGNORE_TRUNCATE two such
+    // predicates report nothing. With TRUNCATE_AS_WARNING both report, by
+    // row. Either way they read one page.
     let bad = [texts(&[10, 100]), texts(&[20, 70])];
     for (id, flags, pages_read, reported) in [
         (
@@ -851,8 +878,8 @@ fn one_reporting_predicate_reads_the_batch_as_one_page() {
         (
             "reporting-truths",
             warn,
-            vec![64, 64, 64, 8],
-            vec!["'10x'", "'20x'", "'100x'", "'70x'"],
+            vec![200],
+            vec!["'10x'", "'20x'", "'70x'", "'100x'"],
         ),
     ] {
         let (rows, warnings, count, pages) =
@@ -911,6 +938,7 @@ fn a_stored_null_in_a_not_null_input_keeps_64_row_pages() {
         let (rows, _, _, pages) = predicate_pages_with(
             id,
             integer.clone(),
+            None,
             &[null],
             &[texts(&[bad])],
             vec![cast_text(1), same.clone()],
@@ -927,6 +955,7 @@ fn a_stored_null_in_a_not_null_input_keeps_64_row_pages() {
     let (rows, _, _, pages) = predicate_pages_with(
         "stored-null-filtered",
         integer.clone(),
+        None,
         &[5],
         &[text],
         vec![cast_text(1), same],
