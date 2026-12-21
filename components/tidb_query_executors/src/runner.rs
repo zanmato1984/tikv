@@ -536,18 +536,22 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     let executors_len = executor_descriptors.len();
     // The scan decodes the columns an all-TiForth chain reads into the
     // Arrow layout its stages bind (tiforth_direct, tiforth_scan): a
-    // TableScan (with any handle), paged or not, whose rows each executor in
-    // turn reads, with no intermediate output reading TiKV columns. A
-    // TiForth Projection, grouped COUNT, HashAgg or TopN ends such a chain.
+    // TableScan (with any handle) or an IndexScan, paged or not, whose rows
+    // each executor in turn reads, with no intermediate output reading TiKV
+    // columns. A TiForth Projection, grouped COUNT, HashAgg or TopN ends
+    // such a chain.
     let scan_chain = intermediate_output_descriptors.is_empty()
-        && executor_descriptors
-            .first()
-            .is_some_and(|scan| scan.get_tp() == ExecType::TypeTableScan)
+        && executor_descriptors.first().is_some_and(|scan| {
+            matches!(
+                scan.get_tp(),
+                ExecType::TypeTableScan | ExecType::TypeIndexScan
+            )
+        })
         && executor_descriptors
             .iter()
             .enumerate()
             .all(|(i, e)| e.get_parent_idx() == 0 || e.get_parent_idx() as usize == i + 1);
-    let direct = expression_quota
+    let mut direct = expression_quota
         .filter(|_| scan_chain && statement.is_some())
         .map(|quota| {
             (
@@ -632,21 +636,43 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     0,
                     executor_descriptors.as_slice(),
                 )?;
+            // IndexLookUp reads the scan's TiKV columns and handle keys.
+            if fill_extra_common_handles {
+                direct = None;
+            }
 
-            Box::new(
-                BatchIndexScanExecutor::<_, F>::new(
-                    storage,
-                    config.clone(),
-                    columns_info,
-                    ranges,
-                    primary_column_ids_len,
-                    descriptor.get_desc(),
-                    descriptor.get_unique(),
-                    is_scanned_range_aware,
-                    fill_extra_common_handles,
-                )?
-                .collect_summary(summary_slot_index),
-            )
+            if let Some((handle, quota)) = &direct {
+                Box::new(
+                    BatchIndexScanExecutor::<_, F, _>::new_with_sink(
+                        storage,
+                        config.clone(),
+                        columns_info,
+                        ranges,
+                        primary_column_ids_len,
+                        descriptor.get_desc(),
+                        descriptor.get_unique(),
+                        is_scanned_range_aware,
+                        fill_extra_common_handles,
+                        handle.sink(quota.host(), scan_capture.clone()),
+                    )?
+                    .collect_summary(summary_slot_index),
+                )
+            } else {
+                Box::new(
+                    BatchIndexScanExecutor::<_, F>::new(
+                        storage,
+                        config.clone(),
+                        columns_info,
+                        ranges,
+                        primary_column_ids_len,
+                        descriptor.get_desc(),
+                        descriptor.get_unique(),
+                        is_scanned_range_aware,
+                        fill_extra_common_handles,
+                    )?
+                    .collect_summary(summary_slot_index),
+                )
+            }
         }
         _ => {
             return Err(other_err!(
