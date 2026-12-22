@@ -863,6 +863,7 @@ fn restore_replaces_the_staged_key_datum() {
     assert!(sink.publish(2, &mut ctx).is_none());
     let mut page = handle.take(2).unwrap().unwrap();
     page.activate(0, &[0, 1], &mut ctx).unwrap();
+    assert_eq!(page.demand.as_ref().unwrap().decoded.capacity(), 0);
     let bytes = page.column(0).unwrap();
     let bytes = bytes.as_any().downcast_ref::<BinaryArray>().unwrap();
     assert_eq!(bytes.iter().collect::<Vec<_>>(), [Some(&b"a  "[..]), None]);

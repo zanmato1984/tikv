@@ -892,7 +892,9 @@ impl Demand {
                     bytes += (end - start) as u64;
                 }
                 #[cfg(test)]
-                self.decoded.push((index, row));
+                if self.capture.is_some() {
+                    self.decoded.push((index, row));
+                }
             }
         }
         #[cfg(any(test, feature = "testexport"))]
