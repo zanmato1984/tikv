@@ -1718,15 +1718,20 @@ impl Plan {
         }
         let memory = quota.into().host();
         attempt(id);
-        let pipe = ProjectionOperator::build_bound(&outputs, schema, memory.clone(), 0)
-            .map_err(diagnostic)?
-            .with_output_effect_order(OutputEffectOrder::RowMajor)
-            .with_config(
-                ExpressionConfig::default()
-                    .context(inputs.statement())
-                    .diagnostics(inputs.reporter()),
-            )
-            .map_err(diagnostic)?;
+        let output_nullable: Vec<_> = result
+            .iter()
+            .map(|field| wire(field).declared_nullable())
+            .collect();
+        let pipe =
+            ProjectionOperator::build_bound(&outputs, schema, memory.clone(), 0, &output_nullable)
+                .map_err(diagnostic)?
+                .with_output_effect_order(OutputEffectOrder::RowMajor)
+                .with_config(
+                    ExpressionConfig::default()
+                        .context(inputs.statement())
+                        .diagnostics(inputs.reporter()),
+                )
+                .map_err(diagnostic)?;
         Ok(Binding::Bound(Self {
             input: inputs.arrow,
             slots: inputs.typed.slots.clone(),

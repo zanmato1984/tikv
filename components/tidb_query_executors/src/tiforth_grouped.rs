@@ -415,8 +415,8 @@ impl BlockingPlan {
                 },
             })
             .collect();
-        let bound = TopN::bind_plan_with_source_validity(
-            schema,
+        let bound = TopN::bind_plan(
+            schema.clone(),
             OrderPlan {
                 order,
                 output: (0..native.len()).collect(),
@@ -432,7 +432,7 @@ impl BlockingPlan {
             bound.input_tasks(),
             false,
             memory.clone(),
-            bound.input_schema().clone(),
+            schema,
         ));
         let reader = input.clone();
         let sink = bound.sink::<HashAggTypes>(memory);
@@ -540,7 +540,7 @@ impl BlockingPlan {
         if config.paging_size.is_some() || config.max_keys_read.is_some() {
             shape.route = HashAggRoute::ResidentWithProgress;
         }
-        let bound = HashAgg::bind_with_native_source_validity(
+        let bound = HashAgg::bind(
             schema.clone(),
             logical,
             plan,
@@ -650,10 +650,6 @@ impl BlockingPlan {
                     ExecutorName::batch_top_n,
                     (rows.len() as u64).saturating_mul(*work_per_row),
                 );
-                let page = first
-                    .with_schema(self.input.schema.clone())
-                    .map_err(diagnostic)?;
-                return Ok(Some(Arc::new(page)));
             }
         }
         Ok(Some(Arc::new(first)))

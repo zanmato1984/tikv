@@ -205,15 +205,12 @@ pub(super) fn input_keys(
     let mut keys = ScalarLayout::<i64>::try_new(len, 0)
         .and_then(|layout| layout.try_allocate(memory, INPUT_KEYS))
         .map_err(diagnostic)?;
-    let mut validity = if nullable {
-        Some(
-            BitmapLayout::try_new(len, 0)
-                .and_then(|layout| layout.try_allocate(memory, INPUT_KEY_VALIDITY))
-                .map_err(diagnostic)?,
-        )
-    } else {
-        None
+    let allocate_validity = || {
+        BitmapLayout::try_new(len, 0)
+            .and_then(|layout| layout.try_allocate(memory, INPUT_KEY_VALIDITY))
+            .map_err(diagnostic)
     };
+    let mut validity = nullable.then(allocate_validity).transpose()?;
     for (index, (value, dest)) in values
         .zip(keys.as_mut_bytes().chunks_exact_mut(8))
         .enumerate()
@@ -225,8 +222,16 @@ pub(super) fn input_keys(
                     bits.as_mut_bytes()[index / 8] |= 1 << (index % 8);
                 }
             }
-            None if nullable => dest.fill(0),
-            None => return Err(diagnostic("NULL in non-null group column")),
+            None => {
+                dest.fill(0);
+                if validity.is_none() {
+                    let mut bitmap = allocate_validity()?;
+                    let (prefix, rest) = bitmap.as_mut_bytes().split_at_mut(index / 8);
+                    prefix.fill(u8::MAX);
+                    rest[0] = ((1u16 << (index % 8)) - 1) as u8;
+                    validity = Some(bitmap);
+                }
+            }
         }
     }
     Ok(Int64Array::new(

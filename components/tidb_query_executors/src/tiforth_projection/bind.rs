@@ -174,7 +174,13 @@ impl Plan {
             .into_iter()
             .unzip();
         let memory = quota.into().host();
-        let pipe = ProjectionOperator::build_bound(&outputs, logical, memory.clone(), 0).ok()?;
+        let output_nullable: Vec<_> = result
+            .iter()
+            .map(|field| crate::tiforth_field::wire(field).declared_nullable())
+            .collect();
+        let pipe =
+            ProjectionOperator::build_bound(&outputs, logical, memory.clone(), 0, &output_nullable)
+                .ok()?;
         let arrow = fields
             .iter()
             .map(|f| {
