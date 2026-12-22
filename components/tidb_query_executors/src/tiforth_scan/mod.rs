@@ -204,10 +204,10 @@ impl ArrowSink for NoSink {
     }
 }
 
-/// Phase B of the page a scan's `next_batch` returns. A decode error keeps
-/// the rows before it and replaces a successful drain status; a phase-A
-/// error the batch already carries stays the one reported. The warnings of
-/// the decode leave with the batch.
+/// Publish a scan batch to the executor. Native expression input decoding
+/// fails the whole batch if a stored cell cannot be decoded. The codec can
+/// retain a physical prefix for diagnosis, but none of it is eligible for
+/// evaluation. An existing phase-A error still wins.
 pub(crate) fn publish_page(
     sink: &mut impl ArrowSink,
     ctx: &mut EvalContext,
@@ -218,7 +218,7 @@ pub(crate) fn publish_page(
         for column in result.physical_columns.as_mut_slice() {
             column.truncate(kept);
         }
-        result.logical_rows.truncate(kept);
+        result.logical_rows.clear();
         if result.is_drained.is_ok() {
             result.is_drained = Err(error);
         }
@@ -791,6 +791,11 @@ impl ArrowSink for ScanSink {
                 });
             }
         }
+        if converted.failure.is_some() {
+            // This scan cannot reuse staging after a terminal decode failure.
+            // Release its grants even if the parent keeps the runner open.
+            self.slots = None;
+        }
         self.handle.publish(converted.page);
         converted.failure
     }
@@ -876,7 +881,9 @@ fn convert(
 
     let mut parts = Vec::with_capacity(ranges.len());
     for (start, len) in ranges {
-        if start > 0 && start >= limit {
+        // After a refusal at row zero, use the empty columns below. Even
+        // a zero-length variable array would otherwise request offsets.
+        if start >= limit {
             break;
         }
         let len = len.min(limit - start);

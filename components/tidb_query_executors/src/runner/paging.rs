@@ -41,6 +41,28 @@ fn build(
     .unwrap()
 }
 
+// The native runner starts afresh on each resumed request. Page and key
+// budgets stop the runner after a whole batch, even if that crosses a budget.
+// All fixtures here fit in one Arrow buffer per scan batch.
+fn scan_batches(demands: &[usize], widths: impl Iterator<Item = usize>, response: &SelectResponse) {
+    let scan = &response.get_execution_summaries()[0];
+    let mut remaining = scan.get_num_produced_rows() as usize;
+    let mut demand = 32;
+    let mut expected = Vec::new();
+    assert_eq!(demands.len(), scan.get_num_iterations() as usize);
+    for &actual in demands {
+        assert_eq!(actual, demand);
+        let rows = remaining.min(demand);
+        if rows != 0 {
+            expected.push(rows);
+        }
+        remaining -= rows;
+        demand = (2 * demand).min(BATCH_MAX_SIZE);
+    }
+    assert_eq!(remaining, 0);
+    assert_eq!(widths.collect::<Vec<_>>(), expected);
+}
+
 fn pages(
     request: &DagRequest,
     input: &[Vec<Datum>],
@@ -71,7 +93,11 @@ fn pages(
         assert_eq!(!trace.opens.is_empty(), enabled, "{id}");
         if enabled {
             assert!(!trace.source_pages.is_empty());
-            assert!(trace.source_pages.iter().all(|p| p.0 <= 64));
+            scan_batches(
+                &trace.child_demands,
+                trace.source_pages.iter().map(|p| p.0),
+                &response,
+            );
         }
         assert!(!response.has_error());
         assert_eq!(
@@ -322,13 +348,11 @@ fn paged_pair_never_buffers_warning_rows() {
                     assert_eq!(selection.child_demands, [32, 64, 128, 256]);
                 }
                 let page = decode(&response, 1);
-                let mut warnings = Vec::new();
-                for row in &page {
-                    let value = row[0].as_u64().unwrap();
-                    if [128, 129, 171, 257].contains(&value) {
-                        warnings.push(format!("Truncated incorrect INTEGER value: '{value}x'"));
-                    }
-                }
+                scan_batches(
+                    &selection.child_demands,
+                    selection.source_pages.iter().map(|p| p.0),
+                    &response,
+                );
                 let actual: Vec<_> = response
                     .get_warnings()
                     .iter()
@@ -337,32 +361,25 @@ fn paged_pair_never_buffers_warning_rows() {
                         w.get_msg().to_owned()
                     })
                     .collect();
-                assert_eq!(response.get_warning_count() as usize, 2 * warnings.len());
-                if paged {
-                    // Still by row within each batch, as with one-row reads.
-                    assert_eq!(
-                        actual,
-                        warnings
-                            .into_iter()
-                            .flat_map(|w| [w.clone(), w])
-                            .collect::<Vec<_>>()
-                    );
-                } else {
-                    // Unpaged warning batches report a whole Selection
-                    // before the corresponding Projection, in scan order.
-                    let mut expected = Vec::new();
-                    for batch in [0..32, 32..96, 96..224, 224..400] {
-                        let block: Vec<_> = page[batch]
-                            .iter()
-                            .map(|row| row[0].as_u64().unwrap())
-                            .filter(|value| [128, 129, 171, 257].contains(value))
-                            .map(|value| format!("Truncated incorrect INTEGER value: '{value}x'"))
-                            .collect();
-                        expected.extend(block.iter().cloned());
-                        expected.extend(block);
-                    }
-                    assert_eq!(actual, expected);
+                // All rows pass. Each batch evaluates Selection first and
+                // Projection second. The runner restarts at 32 on a resume.
+                let mut expected = Vec::new();
+                let mut rest = &page[..];
+                for &demand in &selection.child_demands {
+                    let (batch, next) = rest.split_at(demand.min(rest.len()));
+                    rest = next;
+                    let block: Vec<_> = batch
+                        .iter()
+                        .map(|row| row[0].as_u64().unwrap())
+                        .filter(|value| [128, 129, 171, 257].contains(value))
+                        .map(|value| format!("Truncated incorrect INTEGER value: '{value}x'"))
+                        .collect();
+                    expected.extend(block.iter().cloned());
+                    expected.extend(block);
                 }
+                assert!(rest.is_empty());
+                assert_eq!(response.get_warning_count() as usize, expected.len());
+                assert_eq!(actual, expected);
                 pages.push(page.len());
                 rows.extend(page);
                 let Some(scanned) = resume else { break };
@@ -386,11 +403,10 @@ fn paged_pair_never_buffers_warning_rows() {
 }
 
 #[test]
-fn paged_pair_matches_native_pages_and_reports_warnings_by_row() {
+fn paged_pair_matches_native_pages_and_reports_warnings_by_batch() {
     let id = "paged-pair-native";
     // Several warning rows share a native batch. Rows 40, 300 and 301 store
-    // NULL in the unread NOT NULL column, so their batches are evaluated one
-    // row at a time. Row 260 cannot be read as a string at all.
+    // NULL in an unread NOT NULL column. Row 260 cannot be read as a string.
     let bad = [0, 31, 32, 95, 96, 97, 150, 223, 224, 500, 501, 997];
     let odd = [40, 300, 301];
     let input = |error: Option<usize>| -> Vec<Vec<Datum>> {
@@ -426,7 +442,6 @@ fn paged_pair_matches_native_pages_and_reports_warnings_by_row() {
                     let mut range = first.clone();
                     let mut size = paging;
                     let mut pages = Vec::new();
-                    let mut single_rows = 0;
                     loop {
                         let watch = observe(id);
                         let output = observe(&format!("{id}-output"));
@@ -444,13 +459,10 @@ fn paged_pair_matches_native_pages_and_reports_warnings_by_row() {
                         let selection = watch.trace.lock().unwrap();
                         assert_eq!(selection.opens.len(), usize::from(enabled));
                         if enabled {
-                            // The runner's batches: 32 rows, doubling.
-                            let native = (0..6).map(|i| (32usize << i).min(BATCH_MAX_SIZE));
-                            let demands = &selection.child_demands;
-                            assert!(demands.iter().zip(native).all(|(a, b)| *a == b));
-                            assert_eq!(*demands, output.trace.lock().unwrap().child_demands);
-                            single_rows +=
-                                selection.source_pages.iter().filter(|p| p.0 == 1).count();
+                            assert_eq!(
+                                selection.child_demands,
+                                output.trace.lock().unwrap().child_demands
+                            );
                         }
                         let (response, resume) = match result {
                             Ok(page) => page,
@@ -460,7 +472,7 @@ fn paged_pair_matches_native_pages_and_reports_warnings_by_row() {
                             }
                         };
                         let rows = decode(&response, 1);
-                        let mut warnings: Vec<_> = response
+                        let warnings: Vec<_> = response
                             .get_warnings()
                             .iter()
                             .map(|w| {
@@ -471,26 +483,23 @@ fn paged_pair_matches_native_pages_and_reports_warnings_by_row() {
                                     .to_owned()
                             })
                             .collect();
-                        // Go reads one row at a time: Selection, then
-                        // Projection, for each row in scan order.
-                        let by_row: Vec<_> = rows
-                            .iter()
-                            .map(|row| row[0].as_u64().unwrap() as usize - 1)
-                            .filter(|i| bad.contains(i))
-                            .flat_map(|i| {
-                                let text =
-                                    format!("Truncated incorrect INTEGER value: '{}x'", i + 1);
-                                [text.clone(), text]
-                            })
-                            .collect();
                         if enabled {
-                            assert_eq!(warnings, by_row);
-                            assert_eq!(response.get_warning_count() as usize, by_row.len());
+                            scan_batches(
+                                &selection.child_demands,
+                                selection.source_pages.iter().map(|p| p.0),
+                                &response,
+                            );
+                            // Compare details in actual order against native below.
+                            // Native's total can count previous batches again.
+                            let count = 2 * rows
+                                .iter()
+                                .filter(|row| {
+                                    bad.contains(&(row[0].as_u64().unwrap() as usize - 1))
+                                })
+                                .count();
+                            assert_eq!(response.get_warning_count() as usize, count);
+                            assert_eq!(warnings.len(), count);
                         }
-                        // Native reports each batch's Selection warnings before
-                        // its Projection warnings (and its count repeats
-                        // earlier batches). Compare the same warnings.
-                        warnings.sort();
                         pages.push((resume.clone(), rows, warnings, None));
                         let Some(scanned) = resume else { break };
                         if desc {
@@ -501,11 +510,10 @@ fn paged_pair_matches_native_pages_and_reports_warnings_by_row() {
                         size = size.map(|s| s * 2);
                         assert!(pages.len() < 10);
                     }
-                    (pages, single_rows)
+                    pages
                 };
-                let (native, _) = run(false);
-                let (tiforth, single_rows) = run(true);
-                assert!(single_rows > 0);
+                let native = run(false);
+                let tiforth = run(true);
                 // The same rows, resume ranges and error, page by page.
                 assert_eq!(
                     tiforth, native,
@@ -528,14 +536,13 @@ fn paged_pair_matches_native_pages_and_reports_warnings_by_row() {
 }
 
 #[test]
-fn paged_pair_under_limit_reads_no_row_past_the_limit() {
+fn paged_pair_under_limit_reads_native_scan_batches() {
     let id = "paged-pair-limit";
     let bad = [0, 31, 32, 95, 96, 97, 150, 223, 224, 500, 501, 997];
     let odd = [40, 300, 301];
     // Selection drops every seventh row, so a block can hold fewer rows than
     // the limit still needs.
     let filtered = |i: usize| i % 7 == 3 && !bad.contains(&i);
-    let message = |i: usize| format!("Truncated incorrect INTEGER value: '{}x'", i + 1);
     let unreadable =
         "Error(Evaluate(Other(\"invalid data type: Unsupported datum flag 8 for Bytes vector\")))";
     for desc in [false, true] {
@@ -546,8 +553,8 @@ fn paged_pair_under_limit_reads_no_row_past_the_limit() {
         };
         let survivors: Vec<usize> = order.iter().copied().filter(|&i| !filtered(i)).collect();
         for limit in [0, 1, 100, 300, 2000] {
-            // Go reads one row at a time and stops at the row that fills the
-            // limit. LIMIT 0 still reads the first row, as before.
+            // Place errors on either side of the filling row. A non-scan
+            // LIMIT can see an error in the rest of the same input batch.
             let fill = match limit {
                 0 => Some(0),
                 n => survivors
@@ -622,11 +629,6 @@ fn paged_pair_under_limit_reads_no_row_past_the_limit() {
                                 let result = block_on(runner.handle_request());
                                 drop(runner);
                                 assert_eq!(quota.in_use(), 0);
-                                if enabled {
-                                    // No block reaches past the row that fills the limit.
-                                    let demands = &watch.trace.lock().unwrap().child_demands;
-                                    assert!(demands.iter().all(|&n| n <= count.max(1)));
-                                }
                                 let (response, resume) = match result {
                                     Ok(page) => page,
                                     Err(error) => {
@@ -641,7 +643,7 @@ fn paged_pair_under_limit_reads_no_row_past_the_limit() {
                                 };
                                 let rows = decode(&response, 1);
                                 delivered += rows.len();
-                                let mut warnings: Vec<_> = response
+                                let warnings: Vec<_> = response
                                     .get_warnings()
                                     .iter()
                                     .map(|w| {
@@ -652,25 +654,20 @@ fn paged_pair_under_limit_reads_no_row_past_the_limit() {
                                     })
                                     .collect();
                                 if enabled {
-                                    // Bad rows pass the filter, so every warning
-                                    // belongs to a returned row, in row order.
-                                    let mut read: Vec<_> = rows
-                                        .iter()
-                                        .map(|row| row[0].as_u64().unwrap() as usize - 1)
-                                        .collect();
-                                    if count == 0 {
-                                        // LIMIT 0 ends on its first page.
-                                        read.push(order[0]);
-                                    }
-                                    let by_row: Vec<_> = read
-                                        .into_iter()
-                                        .filter(|i| bad.contains(i) || Some(i) == past_bad)
-                                        .flat_map(|i| [message(i), message(i)])
-                                        .collect();
-                                    assert_eq!(warnings, by_row);
-                                    assert_eq!(response.get_warning_count() as usize, by_row.len());
+                                    // Selection and Projection separate LIMIT from Scan.
+                                    // Native runner.rs clears is_src_scan_executor, so
+                                    // limit_executor.rs forwards the full scan request.
+                                    let trace = watch.trace.lock().unwrap();
+                                    scan_batches(
+                                        &trace.child_demands,
+                                        trace.source_pages.iter().map(|p| p.0),
+                                        &response,
+                                    );
+                                    assert_eq!(
+                                        response.get_warning_count() as usize,
+                                        warnings.len()
+                                    );
                                 }
-                                warnings.sort();
                                 pages.push((resume.clone(), rows, warnings, None));
                                 let Some(scanned) = resume else { break };
                                 if desc {
@@ -692,26 +689,18 @@ fn paged_pair_under_limit_reads_no_row_past_the_limit() {
                             .map(|i| json!([i + 1]))
                             .collect();
                         let terminal = &tiforth.last().unwrap().3;
-                        if error_before {
+                        assert_eq!(
+                            tiforth, native,
+                            "desc {desc} limit {limit} {paging:?} {keys:?} {remaining} error {error:?}"
+                        );
+                        if error_before || terminal.is_some() {
+                            assert!(error.is_some());
                             assert_eq!(terminal.as_deref(), Some(unreadable));
-                            assert!(expected.starts_with(&rows));
+                            if remaining {
+                                assert!(expected.starts_with(&rows));
+                            }
                         } else if remaining {
-                            // The bad and unreadable rows past the limit stay unread.
-                            assert_eq!(*terminal, None);
                             assert_eq!(rows, expected);
-                        }
-                        // Native reads whole batches past the limit and can fail
-                        // on the unreadable row. Otherwise the pages agree. For
-                        // LIMIT 0 native reads nothing, TiForth its first row.
-                        if limit == 0 {
-                            assert_eq!(native, [(None, vec![], vec![], None)]);
-                        } else if native.last().unwrap().3.is_none() || error_before {
-                            assert_eq!(
-                                tiforth, native,
-                                "desc {desc} limit {limit} {paging:?} {keys:?} {remaining}"
-                            );
-                        } else {
-                            assert!(!error_before && error.is_some());
                         }
                     }
                 }
@@ -903,7 +892,7 @@ fn paged_selection_preserves_cross_slice_diagnostics() {
         let trace = watch.trace.lock().unwrap();
         assert_eq!(!trace.opens.is_empty(), enabled);
         if enabled {
-            // Only the second slice of the third pull failed.
+            // The failure lies in the second half of the third scan batch.
             assert_eq!(trace.child_demands, [32, 64, 128]);
             assert_eq!(
                 trace
@@ -911,7 +900,7 @@ fn paged_selection_preserves_cross_slice_diagnostics() {
                     .iter()
                     .map(|page| page.0)
                     .collect::<Vec<_>>(),
-                [32, 64, 64]
+                [32, 64, 128]
             );
         }
         let tidb_query_common::error::ErrorInner::Evaluate(e) = *error.0 else {
@@ -974,6 +963,16 @@ fn limit_matches_physical_resume_and_summary_in_both_directions() {
                         assert_eq!(trace.native, usize::from(!enabled));
                         if enabled {
                             assert_eq!(trace.opens, ["limit"]);
+                            // In contrast with a filtered input, LIMIT directly
+                            // on Scan bounds every request, including LIMIT 0.
+                            let mut left = budget as usize;
+                            let mut width = 32;
+                            for &demand in &trace.child_demands {
+                                assert!(left > 0);
+                                assert_eq!(demand, left.min(width));
+                                left -= demand;
+                                width = (2 * width).min(BATCH_MAX_SIZE);
+                            }
                         }
                         assert!(!response.has_error());
                         assert_eq!(response.get_warning_count(), 0);

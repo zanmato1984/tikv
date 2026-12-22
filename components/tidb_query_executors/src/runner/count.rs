@@ -249,20 +249,17 @@ pub(super) fn run() -> Vec<Value> {
     assert!(observation.take().is_none());
     assert_eq!(quota.in_use(), 0);
     let denied = observation.denial().unwrap();
-    // The scan decodes the COUNT keys straight from the row format into a
-    // page sized to the scan batch (tiforth_scan), so less of the quota is
-    // left when the table grows than with an exact copy of the keys: the
-    // first refused allocation is the key index's entry page (Core 0xa622,
-    // 4128 bytes) instead of the representative buffer (0xa624, 512
-    // two-word entries and 32 owner bytes). With more tasks each one builds
-    // its own partial table, so another allocation is the first refused;
-    // the request fails the same way.
+    // HostWordIndex grows its u64 key buffer by doubling. With the
+    // direct scan's staging and decoded page still live, the 32 KiB
+    // budget admits 128 keys and rejects the next allocation (256).
+    // Multiple tasks build separate partial tables.
     if crate::runner::harness_task_count().get() == 1 {
         assert_eq!(
             denied.site,
             ::tiforth_memory::SiteId::engine(::tiforth_memory::EngineSpace::Core, 0xa622)
         );
-        assert_eq!(denied.layout.charge(), 4128);
+        let next_charge = 256 * size_of::<u64>() + tiforth_functions::gather::OVERHEAD;
+        assert_eq!(denied.layout.charge(), next_charge);
     }
     assert_eq!(denied.attempts, 1);
     assert!(denied.in_use <= quota.capacity());

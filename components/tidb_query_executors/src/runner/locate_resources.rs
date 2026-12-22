@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 //! Read native unary batches at the TiKV runner's encoder boundary.
-use ::tiforth_memory::{ScalarLayout, SiteId};
+use ::tiforth_memory::ScalarLayout;
 use tikv_util::memory::OwnedAllocated;
 
 use super::*;
@@ -13,14 +13,8 @@ use super::*;
 fn dual_locate_refunds_first_input_when_second_is_denied() {
     const ORIGIN_CANARY: usize = 501;
     const OTHER_CANARY: usize = 607;
-    // The scan's staging, decoded offsets, payload and validity.
-    const SCAN_SITES: [SiteId; 4] = [
-        SiteId::host(0x4b19),
-        SiteId::host(0x4b17),
-        SiteId::host(0x4b18),
-        SiteId::host(0x4b16),
-    ];
-
+    // Both strings and the third argument are now imported by the
+    // scan. It decodes the integer position before packing string offsets.
     let input = fixture("locate/tikv/binary-literal.json");
     let mut case = binary_case("binary_overloads", &input, true);
     let root = case.dag.mut_executors().last_mut().unwrap();
@@ -97,7 +91,7 @@ fn dual_locate_refunds_first_input_when_second_is_denied() {
         assert_eq!(warnings.warning_cnt, 0);
 
         let denial = memory.denial().expect("a scan block rejected by TiKV");
-        assert!(SCAN_SITES.contains(&denial.site), "{:?}", denial.site);
+        assert_eq!(denial.site, crate::tiforth_scan::INT_VALUES);
         assert_eq!(denial.attempts, 1);
         assert!(denial.in_use >= ORIGIN_CANARY);
         assert!(denial.in_use <= cap);
