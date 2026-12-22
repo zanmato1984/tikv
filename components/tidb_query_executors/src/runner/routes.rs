@@ -4,27 +4,36 @@
 //! executor's slot in the execution summary. It exists even when TiDB omits
 //! every executor_id, and survives a new request for the next page.
 
-use std::{
-    borrow::Cow,
-    sync::{Arc, Mutex},
-};
+use std::borrow::Cow;
+#[cfg(any(test, feature = "testexport"))]
+use std::sync::{Arc, Mutex};
 
+#[cfg(any(test, feature = "testexport"))]
 use serde_json::{Value, json};
-use tipb::{ExecType, Executor};
+use tipb::ExecType;
+#[cfg(any(test, feature = "testexport"))]
+use tipb::Executor;
 
+#[cfg(any(test, feature = "testexport"))]
+pub(crate) mod boundary;
+
+#[cfg(any(test, feature = "testexport"))]
 /// Scope a capture to one SQL statement and storage fragment. Share the same
 /// capture for all pages. Independent fragments use different names even if
 /// they happen to have the same executor IDs.
 #[derive(Clone)]
 pub struct RouteCapture(Arc<Capture>);
 
+#[cfg(any(test, feature = "testexport"))]
 struct Capture {
     stmt: String,
     fragment: String,
     opens: Mutex<Vec<Value>>,
+    closes: Mutex<Vec<Value>>,
     boundary: Mutex<Vec<BoundaryReceipt>>,
 }
 
+#[cfg(any(test, feature = "testexport"))]
 /// One boundary record per native batch and direction. Each conversion
 /// interval has two clock reads. Row remapping is outside these intervals.
 ///
@@ -42,18 +51,28 @@ pub struct BoundaryReceipt {
     pub bytes: u64,
 }
 
+#[cfg(any(test, feature = "testexport"))]
 impl RouteCapture {
     pub fn new(stmt: String, fragment: String) -> Self {
         Self(Arc::new(Capture {
             stmt,
             fragment,
             opens: Mutex::new(Vec::new()),
+            closes: Mutex::new(Vec::new()),
             boundary: Mutex::new(Vec::new()),
         }))
     }
 
     pub fn take(&self) -> Vec<Value> {
         std::mem::take(&mut *self.0.opens.lock().unwrap())
+    }
+
+    /// Drain after dropping the runner. Keep opens in construction order
+    /// and collect the root closes separately from per-scan diagnostics.
+    pub fn take_records(&self) -> Vec<Value> {
+        let mut rows = self.take();
+        rows.append(&mut *self.0.closes.lock().unwrap());
+        rows
     }
 
     pub fn take_boundary(&self) -> Vec<BoundaryReceipt> {
@@ -68,11 +87,13 @@ impl RouteCapture {
 #[derive(Clone, Default)]
 pub(crate) struct Routes {
     enabled: bool,
+    #[cfg(any(test, feature = "testexport"))]
     plan: Option<Arc<CapturedPlan>>,
 }
 
 // Keep these links local to this DAG. The capture can outlive a page,
 // while a lookup may open its table scan after the builder has returned.
+#[cfg(any(test, feature = "testexport"))]
 struct CapturedPlan {
     capture: RouteCapture,
     children: Vec<Vec<String>>,
@@ -92,7 +113,11 @@ impl Engine {
 }
 
 impl Routes {
-    pub(crate) fn new(enabled: bool, input: Option<(RouteCapture, &[Executor])>) -> Self {
+    pub(crate) fn new(
+        enabled: bool,
+        #[cfg(any(test, feature = "testexport"))] input: Option<(RouteCapture, &[Executor])>,
+    ) -> Self {
+        #[cfg(any(test, feature = "testexport"))]
         let plan = input.map(|(capture, dag)| {
             let mut children = vec![Vec::new(); dag.len()];
             // Same parent convention as build_executor_tree. Leave malformed
@@ -108,7 +133,11 @@ impl Routes {
             }
             Arc::new(CapturedPlan { capture, children })
         });
-        Self { enabled, plan }
+        Self {
+            enabled,
+            #[cfg(any(test, feature = "testexport"))]
+            plan,
+        }
     }
 
     pub(crate) fn scan(&self, slot: usize, tp: ExecType) {
@@ -149,6 +178,7 @@ impl Routes {
                 }),
             ),
         };
+        #[cfg(any(test, feature = "testexport"))]
         if let Some(plan) = &self.plan {
             let capture = &plan.capture;
             let suffix = if forward.is_some() {
@@ -176,7 +206,9 @@ impl Routes {
                 row["reason"] = Value::String(code.into_owned());
             }
             capture.0.opens.lock().unwrap().push(row);
-        } else {
+            return;
+        }
+        {
             // A normal storage request has no replay case ID. Keep its
             // observation in the request log without inventing an SQL ID.
             if let Some(owner) = owner {

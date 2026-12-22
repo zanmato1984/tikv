@@ -466,6 +466,18 @@ fn native_grouped_count_preserves_each_equivalent_call_ordinal() {
             (usize::from(enabled), usize::from(!enabled))
         );
         drop(runner);
+        let records = capture.take_records();
+        let closed = records
+            .iter()
+            .filter(|row| row["record"] == "close")
+            .collect::<Vec<_>>();
+        assert_eq!(closed.len(), usize::from(enabled));
+        if enabled {
+            assert_eq!(closed[0]["plan_id"], "count/1");
+            assert_eq!(closed[0]["imports"], 1);
+            assert_eq!(closed[0]["exports"], 1);
+            assert_eq!(closed[0]["export_pages"], receipts.len());
+        }
         assert_eq!(quota.in_use(), 0);
         println!(
             "enabled={enabled} inputs={} result_rows={} output_offsets={:?}",

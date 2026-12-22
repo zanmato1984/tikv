@@ -148,8 +148,24 @@ fn tiforth_resolved_calls_through_endpoint() {
                 outer.get_region_error()
             );
             let expected = &runner[mode];
-            let routes = json!(capture.take());
-            assert_eq!(routes, expected["executor_routes"], "{id}/{mode}");
+            let routes = json!(capture.take_records());
+            // The runner and endpoint execute independently. Only their two
+            // measured intervals can differ. Preserve both raw receipts.
+            fn counts(mut rows: Value) -> Value {
+                for row in rows.as_array_mut().unwrap() {
+                    if row["record"] == "close" {
+                        for key in ["import_ns", "export_ns"] {
+                            assert!(row.as_object_mut().unwrap().remove(key).unwrap().is_u64());
+                        }
+                    }
+                }
+                rows
+            }
+            assert_eq!(
+                counts(routes.clone()),
+                counts(expected["executor_routes"].clone()),
+                "{id}/{mode}"
+            );
             if id == "locate/native_convert_using" && expected["phase"] == "planning_error" {
                 // The Go planner keeps CONVERT at the SQL root. This synthetic
                 // request checks that native TiKV rejects it with either setting.

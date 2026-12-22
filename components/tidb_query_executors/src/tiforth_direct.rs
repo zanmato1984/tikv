@@ -24,8 +24,9 @@ use tidb_query_common::Result;
 use tiforth_memory::HostMemory;
 use tiforth_types::IntegerStorage;
 
+#[cfg(any(test, feature = "testexport"))]
+use crate::runner::RouteCapture;
 use crate::{
-    runner::RouteCapture,
     tiforth_scan::{ScanSink, ScanTarget, Staged},
     tiforth_wire::{ArrowOutput, ArrowPage, StoredCells, WriteBack},
 };
@@ -90,8 +91,17 @@ impl DirectColumns {
 
     /// The sink the scan stages into, metering at `memory`; the conversion
     /// of each page is recorded at `capture`.
-    pub fn sink(&self, memory: HostMemory, capture: Option<RouteCapture>) -> ScanSink {
-        ScanSink::new(self.clone(), memory, capture)
+    pub fn sink(
+        &self,
+        memory: HostMemory,
+        #[cfg(any(test, feature = "testexport"))] capture: Option<RouteCapture>,
+    ) -> ScanSink {
+        ScanSink::new(
+            self.clone(),
+            memory,
+            #[cfg(any(test, feature = "testexport"))]
+            capture,
+        )
     }
 
     /// The scan publishes a page.

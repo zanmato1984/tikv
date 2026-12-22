@@ -388,15 +388,21 @@ impl InputProjection {
         memory: &HostMemory,
         warnings: &mut EvalWarnings,
         mut direct: Option<&mut crate::tiforth_direct::DirectPage>,
+        #[cfg(any(test, feature = "testexport"))]
+        input_page: &mut crate::runner::routes::boundary::InputPage,
     ) -> Result<RecordBatch> {
         let result = (|| {
-            let arrays = self.typed.columns.bound_arrays(
-                columns,
-                rows,
-                &self.raw,
-                memory,
-                direct.as_deref_mut(),
-            );
+            let arrays = {
+                #[cfg(any(test, feature = "testexport"))]
+                let _interval = input_page.interval(!self.typed.columns.slots.is_empty());
+                self.typed.columns.bound_arrays(
+                    columns,
+                    rows,
+                    &self.raw,
+                    memory,
+                    direct.as_deref_mut(),
+                )
+            };
             warnings.merge(&mut self.typed.columns.context.take_warnings());
             let arrays = arrays?;
             let schema = crate::tiforth_bigint::observed_schema(&self.raw, &arrays);
@@ -879,6 +885,8 @@ impl BlockingPlan {
             emitted: 0,
             has_input: false,
             arrow: None,
+            #[cfg(any(test, feature = "testexport"))]
+            boundary: Default::default(),
             direct: Default::default(),
             #[cfg(feature = "testexport")]
             observer,
@@ -891,6 +899,8 @@ impl BlockingPlan {
         rows: &[usize],
         warnings: &mut EvalWarnings,
         mut direct: Option<&mut crate::tiforth_direct::DirectPage>,
+        #[cfg(any(test, feature = "testexport"))]
+        input_page: &mut crate::runner::routes::boundary::InputPage,
     ) -> Result<Option<Page>> {
         if rows.is_empty() {
             return Ok(None);
@@ -909,6 +919,8 @@ impl BlockingPlan {
             &self.input.memory,
             warnings,
             direct.as_deref_mut(),
+            #[cfg(any(test, feature = "testexport"))]
+            input_page,
         )?;
         match &mut self.result {
             Output::Scalar(_) | Output::Ordered => {}
@@ -917,7 +929,15 @@ impl BlockingPlan {
                 // Charge before even decoding a separate argument column.
                 record_executor_work(ExecutorName::batch_fast_hash_aggr, rows.len() as u64);
                 if let Some(args) = &mut self.arguments {
-                    let rest = args.project(columns, rows, &self.input.memory, warnings, direct)?;
+                    let rest = args.project(
+                        columns,
+                        rows,
+                        &self.input.memory,
+                        warnings,
+                        direct,
+                        #[cfg(any(test, feature = "testexport"))]
+                        input_page,
+                    )?;
                     let arrays = first
                         .columns()
                         .iter()
@@ -981,6 +1001,8 @@ pub(crate) struct BlockingExec<Src: BatchExecutor> {
     /// runner encodes them (`take_arrow_output`).
     arrow: Option<ArrowOutput>,
     /// The scan columns this operator reads as Arrow (`tiforth_scan`).
+    #[cfg(any(test, feature = "testexport"))]
+    boundary: crate::runner::routes::boundary::Boundary,
     direct: crate::tiforth_direct::DirectColumns,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
@@ -1000,6 +1022,15 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
             needs.extend(arguments.typed.columns.direct_needs(&arguments.raw));
         }
         needs
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub(crate) fn with_boundary(
+        mut self,
+        boundary: crate::runner::routes::boundary::Boundary,
+    ) -> Self {
+        self.boundary = boundary;
+        self
     }
 
     pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectColumns) -> Self {
@@ -1101,7 +1132,11 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                         .map_err(|_| crate::tiforth_memory::quota_error())?;
                 }
             }
-            let mut values = crate::tiforth_projection::output_columns(&page, &self.plan.output)?;
+            let mut values = {
+                #[cfg(any(test, feature = "testexport"))]
+                let _export = self.boundary.export(1);
+                crate::tiforth_projection::output_columns(&page, &self.plan.output)?
+            };
             if result.columns_len() == 0 {
                 result = if count == expected {
                     values
@@ -1144,8 +1179,11 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                     if let Some(arrow) = &mut self.arrow {
                         arrow.push(page);
                     } else {
-                        let mut next =
-                            crate::tiforth_projection::output_columns(&page, &self.plan.output)?;
+                        let mut next = {
+                            #[cfg(any(test, feature = "testexport"))]
+                            let _export = self.boundary.export(1);
+                            crate::tiforth_projection::output_columns(&page, &self.plan.output)?
+                        };
                         if result.columns_len() == 0 {
                             result = next;
                         } else {
@@ -1211,7 +1249,11 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                         arrow.push(page);
                         LazyBatchColumnVec::empty()
                     }
-                    None => crate::tiforth_projection::output_columns(&page, &self.plan.output)?,
+                    None => {
+                        #[cfg(any(test, feature = "testexport"))]
+                        let _export = self.boundary.export(1);
+                        crate::tiforth_projection::output_columns(&page, &self.plan.output)?
+                    }
                 };
                 return Ok((columns, BatchExecIsDrain::Remain));
             }
@@ -1229,6 +1271,8 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
             &child.logical_rows,
             warnings,
             direct.as_mut(),
+            #[cfg(any(test, feature = "testexport"))]
+            &mut self.boundary.input(),
         )?;
         let budget = matches!(self.plan.result, Output::Groups(Some(_)));
         self.plan.input.place(page, !budget && drained.stop());
@@ -1374,7 +1418,12 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
     }
 
     fn take_arrow_output(&mut self) -> Option<ArrowOutput> {
-        self.arrow.as_mut().and_then(ArrowOutput::take)
+        let output = self.arrow.as_mut()?;
+        #[cfg(any(test, feature = "testexport"))]
+        {
+            output.boundary = self.boundary.clone();
+        }
+        output.take()
     }
 }
 
