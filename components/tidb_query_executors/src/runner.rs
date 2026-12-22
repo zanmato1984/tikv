@@ -475,17 +475,27 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     // records K35, including a LIMIT that would forward the same page.
     let mut refused = None;
     let statement = if operator_memory.is_some() {
+        use tiforth_functions::cast::CivilTimeZone;
+
         use crate::tiforth_resolved::{needs_time_zone, request_zone, settings_in_zone};
-        // The DAG's own offset matters only where the zone is read.
-        let dag = dag_zone.filter(|_| executor_descriptors.iter().any(needs_time_zone));
-        match request_zone(&config, dag) {
-            Ok(zone) => Some(settings_in_zone(&config, zone).map_err(|reason| {
-                tidb_query_common::error::EvaluateError::Other(reason.to_string())
-            })?),
-            Err(decline) => {
-                refused = Some(decline);
-                None
+        // Validate flags even if the zone will prevent binding. Only a plan
+        // that cannot observe the time zone can use the default below.
+        let mut settings = settings_in_zone(&config, CivilTimeZone::UTC).map_err(|reason| {
+            tidb_query_common::error::EvaluateError::Other(reason.to_string())
+        })?;
+        if executor_descriptors.iter().any(needs_time_zone) {
+            match request_zone(&config, dag_zone) {
+                Ok(zone) => {
+                    settings.time_zone = zone;
+                    Some(settings)
+                }
+                Err(decline) => {
+                    refused = Some(decline);
+                    None
+                }
             }
+        } else {
+            Some(settings)
         }
     } else {
         None

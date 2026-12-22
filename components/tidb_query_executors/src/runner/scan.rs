@@ -891,3 +891,31 @@ fn timestamp_routes_bind_only_in_a_zone_tiforth_holds() {
         }
     }
 }
+
+/// The same name and offset refused above cannot affect a pure integer DAG.
+#[test]
+fn integer_selection_does_not_bind_an_unused_zone() {
+    let fields = &fields()[..2];
+    let entries = table_entries(fields);
+    let mut request = dag(
+        vec![
+            scan(fields),
+            selection(vec![not_null(ScalarFuncSig::IntIsNull, 1, fields)]),
+        ],
+        vec![0, 1],
+        EncodeType::TypeChunk,
+    );
+    for (name, offset) in [("US/Pacific-New", -25_200), ("", (1_i64 << 32) + 3600)] {
+        request.set_time_zone_name(name.into());
+        request.set_time_zone_offset(offset);
+        let capture = RouteCapture::new("integer:1".into(), "unused zone".into());
+        let quota = Some(Arc::new(MemoryQuota::new(64 << 20)));
+        let native = pages(&request, &entries, table_range(), None, None, None);
+        assert!(rows(&native) > 0);
+        let tiforth = pages(&request, &entries, table_range(), None, quota, Some(capture.clone()));
+        assert_eq!(tiforth, native);
+        let routes = capture.take();
+        assert_eq!(routes[1]["operator"], "TypeSelection");
+        assert_eq!(routes[1]["engine"], "tiforth");
+    }
+}
