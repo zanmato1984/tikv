@@ -10,7 +10,7 @@ use super::*;
 use crate::{
     runner::routes::Routes,
     tiforth_count::{
-        Budget, CountPlan,
+        BlockingPlan, Budget, CountPlan,
         product::{Error as ProductError, Types},
     },
     tiforth_memory::OperatorMemory,
@@ -18,17 +18,32 @@ use crate::{
 
 pub(super) struct Pending {
     slot: usize,
-    count: CountPlan,
-    quota: OperatorMemory,
-    tasks: NonZeroUsize,
-    budget: Budget,
+    producer: Producer,
+}
+
+enum Producer {
+    Count {
+        plan: CountPlan,
+        quota: OperatorMemory,
+        tasks: NonZeroUsize,
+        budget: Budget,
+    },
+    General {
+        plan: Box<BlockingPlan>,
+        tp: ExecType,
+        #[cfg(feature = "testexport")]
+        id: String,
+    },
 }
 
 impl Pending {
     pub(super) fn physical(&self, slot: usize) -> usize {
-        // CountPlan maps SQL slots to [count, key]. The result source
-        // carries [key, count] and can serve multiple references to either.
-        usize::from(self.count.slots[slot] == 0)
+        match &self.producer {
+            // The dedicated COUNT source emits [key, count] and maps
+            // multiple SQL references to either physical slot.
+            Producer::Count { plan, .. } => usize::from(plan.slots[slot] == 0),
+            Producer::General { .. } => slot,
+        }
     }
 }
 
@@ -60,10 +75,26 @@ impl Builder {
         let mut builder = Self::new(&count.schema, config, quota.host(), NonZeroUsize::MIN);
         builder.result = Some(Box::new(Pending {
             slot,
-            count,
-            quota,
-            tasks,
-            budget,
+            producer: Producer::Count {
+                plan: count,
+                quota,
+                tasks,
+                budget,
+            },
+        }));
+        builder
+    }
+
+    pub(crate) fn after_blocker(slot: usize, tp: ExecType, plan: BlockingPlan, _id: &str) -> Self {
+        let mut builder = plan.result_builder();
+        builder.result = Some(Box::new(Pending {
+            slot,
+            producer: Producer::General {
+                plan: Box::new(plan),
+                tp,
+                #[cfg(feature = "testexport")]
+                id: _id.to_owned(),
+            },
         }));
         builder
     }
@@ -77,23 +108,11 @@ impl Builder {
         let Some(pending) = self.result.take() else {
             return Ok(Box::new(self.finish(src, chain, routes)?));
         };
-        let Pending {
-            slot,
-            mut count,
-            quota,
-            tasks,
-            budget,
-        } = *pending;
+        let Pending { slot, producer } = *pending;
         let root = self
             .nodes
             .last()
             .map_or(slot, |n| n.summary.get_output_index());
-        count.schema = self.fields;
-        if self.projected {
-            count.slots.clear();
-        } else if let Some(aliases) = self.aliases {
-            count.slots = aliases.iter().map(|&i| count.slots[i]).collect();
-        }
         let tail = (root != slot).then(|| {
             Box::new(ResultStages {
                 stages: self.stages,
@@ -103,31 +122,80 @@ impl Builder {
                 rows: Arc::default(),
             })
         });
-        let exec = count.build_result(src, quota, tasks, budget, tail)?;
-        let exec = match chain.and_then(|c| c.replace(exec.direct_needs(), true)) {
-            Some(handle) => exec.read_direct(handle),
-            None => exec,
-        };
-        routes.stream(slot, ExecType::TypeAggregation, root);
-        #[cfg(any(test, feature = "testexport"))]
-        let exec = exec.with_boundary(routes.boundary(root));
-        if let Some(result) = &exec.result {
-            for node in &result.nodes {
-                routes.stream(node.summary.get_output_index(), node.tp, root);
+        let record = |tp, tail: Option<&ResultStages>| {
+            routes.stream(slot, tp, root);
+            if let Some(result) = tail {
+                for node in &result.nodes {
+                    routes.stream(node.summary.get_output_index(), node.tp, root);
+                }
             }
-            Ok(Box::new(exec))
-        } else {
-            Ok(Box::new(exec.collect_summary(slot)))
+        };
+        match producer {
+            Producer::Count {
+                mut plan,
+                quota,
+                tasks,
+                budget,
+            } => {
+                plan.schema = self.fields;
+                if self.projected {
+                    plan.slots.clear();
+                } else if let Some(aliases) = self.aliases {
+                    plan.slots = aliases.iter().map(|&i| plan.slots[i]).collect();
+                }
+                let exec = plan.build_result(src, quota, tasks, budget, tail)?;
+                let exec = match chain.and_then(|c| c.replace(exec.direct_needs(), true)) {
+                    Some(handle) => exec.read_direct(handle),
+                    None => exec,
+                };
+                #[cfg(any(test, feature = "testexport"))]
+                let exec = exec.with_boundary(routes.boundary(root));
+                record(ExecType::TypeAggregation, exec.result.as_deref());
+                if exec.result.is_some() {
+                    Ok(Box::new(exec))
+                } else {
+                    Ok(Box::new(exec.collect_summary(slot)))
+                }
+            }
+            Producer::General {
+                mut plan,
+                tp,
+                #[cfg(feature = "testexport")]
+                id,
+            } => {
+                #[cfg(feature = "testexport")]
+                let id = id.as_str();
+                #[cfg(not(feature = "testexport"))]
+                let id = "";
+                plan.output(self.fields, self.aliases, self.projected)?;
+                let exec = plan.build_result(src, id, tail);
+                let exec = match chain.and_then(|c| c.replace(exec.direct_needs(), false)) {
+                    Some(handle) => exec.read_direct(handle),
+                    None => exec,
+                };
+                #[cfg(any(test, feature = "testexport"))]
+                let exec = exec.with_boundary(routes.boundary(root));
+                record(tp, exec.result.as_deref());
+                if exec.result.is_some() {
+                    Ok(Box::new(exec))
+                } else {
+                    Ok(Box::new(exec.collect_summary(slot)))
+                }
+            }
         }
     }
+}
+
+#[cfg(feature = "testexport")]
+pub(crate) struct CountTrace {
+    pub(crate) observer: Option<crate::tiforth_projection_test::Observer>,
+    pub(crate) quota: Arc<tikv_util::memory::MemoryQuota>,
 }
 
 struct FromResult {
     rows: Arc<AtomicUsize>,
     #[cfg(feature = "testexport")]
-    observer: Option<crate::tiforth_projection_test::Observer>,
-    #[cfg(feature = "testexport")]
-    quota: Arc<tikv_util::memory::MemoryQuota>,
+    count: Option<CountTrace>,
 }
 
 // Stage already owns the streaming pipe and its continuation. Only the
@@ -152,7 +220,7 @@ impl PipeOperator<Types> for ResultPipe {
         if let (Some(first), Some(batch)) = (&self.first, &input) {
             first.rows.fetch_add(batch.len(), Ordering::Relaxed);
             #[cfg(feature = "testexport")]
-            {
+            if let Some(first) = &first.count {
                 let page = batch.page();
                 if let Some(counts) = page.column(1).as_any().downcast_ref::<Int64Array>() {
                     crate::tiforth_count_test::capture(&first.quota, counts);
@@ -185,8 +253,7 @@ pub(crate) struct ResultStages {
 impl ResultStages {
     pub(crate) fn pipes(
         &mut self,
-        #[cfg(feature = "testexport")] observer: Option<crate::tiforth_projection_test::Observer>,
-        #[cfg(feature = "testexport")] quota: Arc<tikv_util::memory::MemoryQuota>,
+        #[cfg(feature = "testexport")] count: Option<CountTrace>,
     ) -> Vec<SharedPipeOp<Types>> {
         #[cfg(feature = "testexport")]
         for node in &self.nodes {
@@ -201,9 +268,7 @@ impl ResultStages {
         let mut first = Some(FromResult {
             rows: self.rows.clone(),
             #[cfg(feature = "testexport")]
-            observer,
-            #[cfg(feature = "testexport")]
-            quota,
+            count,
         });
         let ctx = Arc::new(context(()));
         std::mem::take(&mut self.stages)
@@ -216,6 +281,10 @@ impl ResultStages {
                 }) as SharedPipeOp<Types>
             })
             .collect()
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.rows.load(Ordering::Relaxed)
     }
 
     pub(crate) fn satisfied(&self) -> bool {

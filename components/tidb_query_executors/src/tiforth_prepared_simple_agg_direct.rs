@@ -217,7 +217,8 @@ fn integer_sum_avg_arguments_declare_decimal_65_0_from_the_native_rewrite() {
     )
     .unwrap()
     .into_option()
-    .expect("scalar aggregate bound");
+    .expect("scalar aggregate bound")
+    .state;
     assert!(matches!(plan.result, Output::Scalar(2)));
     assert!(plan.first.projection.is_none());
     assert_eq!(plan.output, declared);

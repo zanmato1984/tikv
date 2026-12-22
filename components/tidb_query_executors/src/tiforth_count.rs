@@ -155,9 +155,10 @@ impl CountPlan {
         let pipes = result.as_mut().map_or_else(Vec::new, |result| {
             result.pipes(
                 #[cfg(feature = "testexport")]
-                self.observer.clone(),
-                #[cfg(feature = "testexport")]
-                quota.pool().clone(),
+                Some(crate::tiforth_stream::linear::CountTrace {
+                    observer: self.observer.clone(),
+                    quota: quota.pool().clone(),
+                }),
             )
         });
         let pull = product::serial(

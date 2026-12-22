@@ -10,6 +10,8 @@ mod result;
 #[cfg(test)]
 mod selection;
 mod split;
+#[cfg(feature = "testexport")]
+pub(crate) use result::CountTrace;
 pub(crate) use result::ResultStages;
 #[cfg(test)]
 mod typed;
