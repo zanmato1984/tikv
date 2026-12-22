@@ -1371,3 +1371,54 @@ fn value_returning_special_form_condition_stays_native() {
         }
     }
 }
+
+#[test]
+fn the_first_mask_rejects_diagnostics_from_a_nested_operand() {
+    use crate::tiforth_projection::resolved::BoundInputs;
+
+    let mut bigint = FieldType::from(FieldTypeTp::LongLong);
+    bigint.set_flen(20);
+    let mut boolean = bigint.clone();
+    boolean.set_flen(1);
+    let config = Arc::new(EvalConfig::default());
+    let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+    for nested in [false, true] {
+        let column = Expr::column_ref(0, bigint.clone());
+        let left = if nested {
+            Expr::scalar_func(ScalarFuncSig::PlusInt, bigint.clone())
+                .push_child(column)
+                .push_child(Expr::constant_int(i64::MAX))
+        } else {
+            column
+        };
+        let comparison = Expr::scalar_func(ScalarFuncSig::GtInt, boolean.clone())
+            .push_child(left)
+            .push_child(Expr::column_ref(1, bigint.clone()))
+            .build();
+        // Bypass IntegerPredicate::read, which currently accepts leaves only.
+        let inputs = BoundInputs::new(
+            &[comparison],
+            &[bigint.clone(), bigint.clone()],
+            config.clone(),
+            &settings,
+            "first-mask",
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let fields = BoundInputs::fields(&inputs.logical);
+        let logical = inputs.logical_schema(&fields).unwrap();
+        let predicate = &inputs.bound[0];
+        assert_eq!(predicate.may_report(), nested);
+        assert_eq!(predicate.result_type().sql_type.kind, SqlKind::Boolean);
+        // Both trees can be compiled by a general Selection.
+        SelectionPlan::compile_local(std::slice::from_ref(predicate), logical).unwrap();
+        match ordered::compile_first_mask(predicate.clone(), logical) {
+            Err(ArrowError::NotYetImplemented(message)) if nested => {
+                assert!(message.contains("rows before a first-predicate diagnostic"));
+            }
+            Ok(_) if !nested => {}
+            _ => panic!("wrong complete-mask decision, nested={nested}"),
+        }
+    }
+}

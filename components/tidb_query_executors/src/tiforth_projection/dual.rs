@@ -13,7 +13,7 @@ use tiforth_functions::{
 };
 use tiforth_host_binding::{CallMetadata, OperandNode, WireCall, WireOperand};
 use tiforth_memory::HostMemory;
-use tiforth_operator::{Batch, TiForthTypes, batch_rows::materialize};
+use tiforth_operator::{Batch, TiForthTypes, batch_rows::input_origin};
 use tiforth_types::{
     BatchView, LogicalField, LogicalSchema, OccurrenceSelection, RecordBatchLayout, SqlType,
     mysql::FieldPurpose,
@@ -285,10 +285,10 @@ impl PipeOperator<TiForthTypes> for DualProjection {
     ) -> Result<OpOutput<Batch>, ArrowError> {
         let input =
             input.ok_or_else(|| ArrowError::ComputeError("missing binary LOCATE input".into()))?;
-        let input = materialize(&input, &self.memory)?;
+        let origin = input_origin(&input, &self.memory)?;
         let columns = self
             .layout
-            .with_view(&input, |view| {
+            .with_rows_view(input.page(), input.rows(), |view| {
                 let two = self.evaluate(0, view, [CallArg::Column(0), CallArg::Column(1)])?;
                 let three = self.evaluate(
                     1,
@@ -299,6 +299,10 @@ impl PipeOperator<TiForthTypes> for DualProjection {
             })
             .map_err(|e| ArrowError::SchemaError(e.to_string()))??;
         let result = RecordBatch::try_new(self.output.clone(), columns)?;
-        Ok(OpOutput::PipeEven(Batch::all(Arc::new(result))))
+        let output = Batch::all(Arc::new(result))
+            .with_origin(origin)
+            .map_err(|e| ArrowError::ComputeError(e.to_string()))?
+            .with_deferred_error(input.deferred_error().cloned());
+        Ok(OpOutput::PipeEven(output))
     }
 }

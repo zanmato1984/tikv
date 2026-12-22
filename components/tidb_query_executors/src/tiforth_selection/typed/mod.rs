@@ -170,7 +170,7 @@ pub(crate) struct SelectionExec<Src> {
 impl<Src> SelectionExec<Src> {
     /// What each input slot needs from the scan (see `tiforth_direct`).
     pub(crate) fn direct_needs(&self) -> Vec<crate::tiforth_direct::Need> {
-        self.typed.direct_needs(&self.input)
+        self.typed.columns.direct_needs(&self.input)
     }
 
     pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectColumns) -> Self {
@@ -190,7 +190,7 @@ impl<Src: BatchExecutor> SelectionExec<Src> {
         direct: Option<&crate::tiforth_direct::DirectPage>,
     ) -> Result<RecordBatch> {
         let rows = &child.logical_rows;
-        let mut arrays = self.typed.arrays(
+        let mut arrays = self.typed.columns.arrays(
             &mut child.physical_columns,
             rows,
             &self.input,
@@ -217,7 +217,7 @@ impl<Src: BatchExecutor> SelectionExec<Src> {
         direct: Option<&crate::tiforth_direct::DirectPage>,
     ) -> Result<()> {
         if child.logical_rows.len() > SELECTION_BATCH_ROWS {
-            self.typed.decode_selection_batch(
+            self.typed.columns.decode_selection_batch(
                 &mut child.physical_columns,
                 &child.logical_rows,
                 &self.input,

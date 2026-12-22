@@ -274,6 +274,7 @@ impl InputProjection {
         let result = (|| {
             let arrays = self
                 .typed
+                .columns
                 .arrays(columns, rows, &self.raw, memory, direct)?;
             let schema = crate::tiforth_bigint::observed_schema(&self.raw, &arrays);
             let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(rows.len()));
@@ -654,9 +655,14 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
     /// What each input slot of the keys and arguments needs from the scan
     /// (see `tiforth_direct`).
     pub(crate) fn direct_needs(&self) -> Vec<crate::tiforth_direct::Need> {
-        let mut needs = self.plan.first.typed.direct_needs(&self.plan.first.raw);
+        let mut needs = self
+            .plan
+            .first
+            .typed
+            .columns
+            .direct_needs(&self.plan.first.raw);
         if let Some(arguments) = &self.plan.arguments {
-            needs.extend(arguments.typed.direct_needs(&arguments.raw));
+            needs.extend(arguments.typed.columns.direct_needs(&arguments.raw));
         }
         needs
     }

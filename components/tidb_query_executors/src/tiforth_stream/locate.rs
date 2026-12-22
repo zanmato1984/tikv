@@ -1,133 +1,8 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! The admitted binary LOCATE always has one scan, one project-expressions and
-//! one sink. Compile that topology once per task count. Every opening creates
-//! its own execution state and expression.
-use std::{
-    num::NonZeroUsize,
-    sync::{Arc, OnceLock},
-};
+//! Prepared binary LOCATE uses the same streaming fragment as other calls.
+use super::*;
 
-use arrow_schema::ArrowError;
-use broken_pipeline::{
-    CompileError, PipeOperator, Pipeline, PipelineChannel, PipelineExec, PipelineTypes,
-    SinkOperator, SourceOperator, TaskContext, compile,
-};
-use tiforth_operator::projection::Projection as ProjectionOperator;
-use tiforth_pipeline::types::{Batch, Page};
-
-use super::{Delivery, Driver, Input, MAX_TASKS, Output, Sink, context};
-
-pub(crate) enum LocateTypes {}
-
-impl PipelineTypes for LocateTypes {
-    type Batch = Batch;
-    type Error = ArrowError;
-    type Context = Invocation;
-
-    /// As `TiForthTypes`: a protocol violation fails the request.
-    fn protocol_error(message: &str) -> Option<ArrowError> {
-        Some(ArrowError::InvalidArgumentError(format!(
-            "operator protocol violation: {message}"
-        )))
-    }
-}
-
-pub(crate) struct Invocation {
-    source: Input,
-    expression: ProjectionOperator<LocateTypes>,
-    sink: Sink,
-}
-
-// The graph owns only these stateless operators. Its callbacks always receive
-// the driving request's context, including when the scan wakes a parked task.
-struct Operators;
-
-impl SourceOperator<LocateTypes> for Operators {
-    fn name(&self) -> &str {
-        "TiKV scan"
-    }
-    fn source(&self, ctx: &TaskContext<LocateTypes>, _: usize) -> Output {
-        ctx.context().source.next(ctx)
-    }
-}
-
-impl PipeOperator<LocateTypes> for Operators {
-    fn name(&self) -> &str {
-        "projection"
-    }
-    fn pipe(&self, ctx: &TaskContext<LocateTypes>, task: usize, input: Option<Batch>) -> Output {
-        ctx.context().expression.pipe(ctx, task, input)
-    }
-}
-
-impl SinkOperator<LocateTypes> for Operators {
-    fn name(&self) -> &str {
-        "TiKV result"
-    }
-    fn sink(&self, ctx: &TaskContext<LocateTypes>, _: usize, page: Option<Batch>) -> Output {
-        ctx.context().sink.accept(page)
-    }
-}
-
-type Topology = Result<PipelineExec<LocateTypes>, CompileError>;
-
-static TOPOLOGIES: [OnceLock<Topology>; MAX_TASKS] = [const { OnceLock::new() }; MAX_TASKS];
-
-fn topology(tasks: NonZeroUsize) -> Result<&'static PipelineExec<LocateTypes>, ArrowError> {
-    let compiled = TOPOLOGIES
-        .get(tasks.get() - 1)
-        .ok_or_else(|| ArrowError::InvalidArgumentError(format!("{tasks} TiForth tasks")))?
-        .get_or_init(|| {
-            let ops = Arc::new(Operators);
-            compile(
-                &Pipeline::new(
-                    "TiKV binary LOCATE",
-                    vec![PipelineChannel::new(ops.clone(), vec![ops.clone()])],
-                    ops,
-                ),
-                tasks.get(),
-            )
-        });
-    compiled.as_ref().map_err(|e| {
-        ArrowError::InvalidArgumentError(format!("BP rejected the TiKV LOCATE topology: {e}"))
-    })
-}
-
-pub(crate) struct LocateFragment {
-    context: TaskContext<LocateTypes>,
-    driver: Driver<LocateTypes>,
-}
-
-impl LocateFragment {
-    pub(crate) fn new(
-        expression: ProjectionOperator<LocateTypes>,
-        tasks: NonZeroUsize,
-    ) -> Result<Self, ArrowError> {
-        let topology = topology(tasks)?;
-        Ok(Self {
-            context: context(Invocation {
-                source: Input::default(),
-                expression,
-                sink: Sink::default(),
-            }),
-            driver: Driver::new(topology),
-        })
-    }
-
-    pub(crate) fn push(&mut self, page: Option<Page>, last: bool) -> Result<Delivery, ArrowError> {
-        let invocation = self.context.context();
-        self.driver.push(
-            &self.context,
-            &invocation.source,
-            &invocation.sink,
-            page,
-            last,
-        )
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use arrow_array::{ArrayRef, BinaryArray, Int64Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
@@ -142,7 +17,7 @@ mod tests {
 
     use super::*;
 
-    fn open(needle: &[u8], quota: &Arc<MemoryQuota>) -> LocateFragment {
+    fn open(needle: &[u8], quota: &Arc<MemoryQuota>) -> Fragment {
         open_with_schedule(
             needle,
             crate::tiforth_memory::host_memory(quota.clone()),
@@ -154,7 +29,7 @@ mod tests {
         needle: &[u8],
         memory: HostMemory,
         schedule: ExpressionSchedule,
-    ) -> LocateFragment {
+    ) -> Fragment {
         let collation = Collation::semantics(63, CollationMode::New).unwrap();
         let ty = SqlType::new(SqlKind::Binary(collation)).unwrap();
         let field = [LogicalField {
@@ -219,7 +94,8 @@ mod tests {
             schedule,
         )
         .unwrap();
-        LocateFragment::new(expression, std::num::NonZeroUsize::MIN).expect("valid LOCATE topology")
+        Fragment::new(Arc::new(expression), std::num::NonZeroUsize::MIN)
+            .expect("valid LOCATE topology")
     }
 
     fn input(hay: &[u8]) -> Page {

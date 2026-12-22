@@ -10,7 +10,11 @@
 //! accepts another one. One page is in flight, so output leaves in source
 //! page order without a reorder buffer, and a task's host state for its page
 //! (inputs, warnings, receipts) is never shared with another page.
-pub(crate) mod locate;
+pub(crate) mod linear;
+#[cfg(all(test, feature = "testexport"))]
+mod locate;
+#[cfg(all(test, feature = "testexport"))]
+pub(crate) mod probe;
 use std::{
     any::Any,
     num::NonZeroUsize,
@@ -83,6 +87,8 @@ impl Sink {
 #[derive(Default)]
 pub(crate) struct Delivery {
     pub pages: Vec<Batch>,
+    // A row failure can follow pages already accepted by the sink.
+    pub error: Option<ArrowError>,
     #[cfg(feature = "testexport")]
     pub finished: bool,
     #[cfg(feature = "testexport")]
@@ -111,6 +117,30 @@ impl Fragment {
         tasks: NonZeroUsize,
         #[cfg(feature = "testexport")] observer: Option<&crate::tiforth_projection_test::Observer>,
     ) -> Result<Self, ArrowError> {
+        #[cfg(feature = "testexport")]
+        let watched = observer.map(|o| (pipes.len() - 1, o));
+        Self::compile_pipes(
+            pipes,
+            tasks,
+            #[cfg(feature = "testexport")]
+            watched.as_slice(),
+        )
+    }
+
+    fn compile_pipes(
+        pipes: Vec<SharedPipeOp<TiForthTypes>>,
+        tasks: NonZeroUsize,
+        #[cfg(feature = "testexport")] observers: &[(
+            usize,
+            &crate::tiforth_projection_test::Observer,
+        )],
+    ) -> Result<Self, ArrowError> {
+        #[cfg(all(test, feature = "testexport"))]
+        let probe = observers
+            .iter()
+            .find_map(|(_, watch)| watch.lock().unwrap().stream.clone());
+        #[cfg(all(test, feature = "testexport"))]
+        let pipes = probe::observe(pipes, &probe);
         let source = Arc::new(Input::default());
         let sink = Arc::new(Sink::default());
         let pipeline = Pipeline::new(
@@ -121,22 +151,25 @@ impl Fragment {
         let compiled = compile(&pipeline, tasks.get())
             .map_err(|e| invalid(&format!("BP rejected the TiKV streaming DAG: {e}")))?;
         #[cfg(feature = "testexport")]
-        if let Some(watch) = observer {
+        for &(index, watch) in observers {
             let stage = &compiled.pipelinexes()[0];
             let pipes = stage.channels()[0].pipes();
             let mut trace = watch.lock().unwrap();
-            trace.opens.push(pipes.last().unwrap().name().to_owned());
+            trace.opens.push(pipes[index].name().to_owned());
             trace.selection_fragments.push((
                 compiled.pipelinexes().len(),
                 stage.pipe_exec().task_group().num_tasks(),
                 pipes.iter().map(|pipe| pipe.name().to_owned()).collect(),
             ));
         }
+        let driver = Driver::new(&compiled);
+        #[cfg(all(test, feature = "testexport"))]
+        let driver = Driver { probe, ..driver };
         Ok(Self {
             source,
             sink,
             context: context(()),
-            driver: Driver::new(&compiled),
+            driver,
         })
     }
 
@@ -144,6 +177,13 @@ impl Fragment {
     /// per-task host state for that page under this index.
     pub fn next_task(&self) -> usize {
         self.driver.next
+    }
+
+    /// Keep the sink's pages even when this turn ends by raising a row
+    /// error. Only the producing pipe resumes and takes its deferred error.
+    pub(crate) fn feed(&mut self, batch: Option<Batch>, last: bool) -> Delivery {
+        self.driver
+            .feed(&self.context, &self.source, &self.sink, batch, last)
     }
 
     pub fn push(&mut self, page: Option<Page>, last: bool) -> Result<Delivery, ArrowError> {
@@ -164,6 +204,8 @@ fn context<T: PipelineTypes<Error = ArrowError>>(state: T::Context) -> TaskConte
 }
 
 struct Driver<T: PipelineTypes> {
+    #[cfg(all(test, feature = "testexport"))]
+    probe: Option<probe::Watch>,
     task: Task<T>,
     tasks: usize,
     /// Each task's park for its next page.
@@ -180,6 +222,8 @@ impl<T: PipelineTypes<Batch = Batch, Error = ArrowError> + 'static> Driver<T> {
         let group = stage.pipe_exec().task_group();
         let tasks = group.num_tasks();
         Self {
+            #[cfg(all(test, feature = "testexport"))]
+            probe: None,
             task: group.task().clone(),
             tasks,
             waiting: vec![None; tasks],
@@ -195,33 +239,48 @@ impl<T: PipelineTypes<Batch = Batch, Error = ArrowError> + 'static> Driver<T> {
         page: Option<Page>,
         last: bool,
     ) -> Result<Delivery, ArrowError> {
-        // TiKV keeps no column of a scan page outside the fragment.
-        let page = page.map(Batch::all);
-        let input = match (page, last) {
-            (page, true) => OpOutput::Finished(page),
-            (Some(page), false) => OpOutput::SourcePipeHasMore(page),
-            (None, false) => return Ok(Delivery::default()),
+        let mut delivery = self.feed(ctx, source, sink, page.map(Batch::all), last);
+        match delivery.error.take() {
+            Some(error) => Err(error),
+            None => Ok(delivery),
+        }
+    }
+
+    fn feed(
+        &mut self,
+        ctx: &TaskContext<T>,
+        source: &Input,
+        sink: &Sink,
+        batch: Option<Batch>,
+        last: bool,
+    ) -> Delivery {
+        let input = match (batch, last) {
+            (batch, true) => OpOutput::Finished(batch),
+            (Some(batch), false) => OpOutput::SourcePipeHasMore(batch),
+            (None, false) => return Delivery::default(),
         };
         let task = self.next;
         #[cfg(feature = "testexport")]
         let resumed = self.waiting[task].is_some();
-        self.advance(ctx, source, task, input, last)?;
-        if last {
-            // The source has ended for every task. A task that never received
-            // a page sees the end as its first input.
-            for other in (0..self.tasks).filter(|&other| other != task) {
-                self.advance(ctx, source, other, OpOutput::Finished(None), true)?;
+        let result = self.advance(ctx, source, task, input, last).and_then(|()| {
+            if last {
+                // Every other lane may have parked, or never received a page.
+                for other in (0..self.tasks).filter(|&other| other != task) {
+                    self.advance(ctx, source, other, OpOutput::Finished(None), true)?;
+                }
+            } else {
+                self.next = (task + 1) % self.tasks;
             }
-        } else {
-            self.next = (task + 1) % self.tasks;
-        }
-        Ok(Delivery {
+            Ok(())
+        });
+        Delivery {
             pages: std::mem::take(&mut *sink.0.lock().unwrap()),
             #[cfg(feature = "testexport")]
-            finished: last,
+            finished: last && result.is_ok(),
             #[cfg(feature = "testexport")]
             resumed,
-        })
+            error: result.err(),
+        }
     }
 
     /// Hand `input` to `task` and run it until it parks for its next page, or
@@ -237,6 +296,15 @@ impl<T: PipelineTypes<Batch = Batch, Error = ArrowError> + 'static> Driver<T> {
         *source.0.lock().unwrap() = Some(input);
         if let Some(waiting) = self.waiting[task].take() {
             waiting.resume();
+            #[cfg(all(test, feature = "testexport"))]
+            if let Some(probe) = &self.probe {
+                assert!(waiting.is_resumed());
+                probe
+                    .lock()
+                    .unwrap()
+                    .waits
+                    .push((task, true, Arc::downgrade(&waiting)));
+            }
         }
         loop {
             match self.task.run(ctx, task)? {
@@ -249,10 +317,25 @@ impl<T: PipelineTypes<Batch = Batch, Error = ArrowError> + 'static> Driver<T> {
                     if source.0.lock().unwrap().is_some() {
                         return Err(invalid("BP task parked before taking its page"));
                     }
+                    #[cfg(all(test, feature = "testexport"))]
+                    if let Some(probe) = &self.probe {
+                        assert!(!demand.0.is_resumed());
+                        probe
+                            .lock()
+                            .unwrap()
+                            .waits
+                            .push((task, false, Arc::downgrade(&demand.0)));
+                    }
                     self.waiting[task] = Some(demand.0.clone());
                     return Ok(());
                 }
-                TaskStatus::Finished if last => return Ok(()),
+                TaskStatus::Finished if last => {
+                    #[cfg(all(test, feature = "testexport"))]
+                    if let Some(probe) = &self.probe {
+                        probe.lock().unwrap().finished.push(task);
+                    }
+                    return Ok(());
+                }
                 _ => return Err(invalid("unexpected BP task status")),
             }
         }
@@ -342,5 +425,71 @@ mod tests {
         let end = fragment.push(None, true).unwrap();
         assert!(end.pages.is_empty() && end.finished);
         assert_eq!(*tag.0.lock().unwrap(), [(0, 0)]);
+    }
+
+    /// Behaves like a predicate with a row failure after all but its last
+    /// input row. Resume once, after the downstream LIMIT has had its turn.
+    struct Prefix(tiforth_types::DeferredError);
+
+    impl PipeOperator<TiForthTypes> for Prefix {
+        fn name(&self) -> &str {
+            "prefix"
+        }
+        fn pipe(&self, _: &Context, _: usize, input: Option<Batch>) -> Output {
+            match input {
+                Some(batch) => Ok(OpOutput::SourcePipeHasMore(
+                    batch
+                        .narrow(0, batch.len() - 1)
+                        .unwrap()
+                        .with_deferred_error(Some(self.0.clone())),
+                )),
+                None if self.0.is_settled() => Ok(OpOutput::PipeSinkNeedsMore),
+                None => Err(self.0.take()),
+            }
+        }
+    }
+
+    #[test]
+    fn collecting_the_prefix_never_takes_or_revives_its_error() {
+        use tiforth_operator::limit::Limit;
+        use tiforth_types::{DeferredError, Origin};
+        for last in [false, true] {
+            for count in [1, 2, 3] {
+                let raised = DeferredError::new(invalid("row 2"));
+                let mut pipe = Fragment::with_pipes(
+                    vec![
+                        Arc::new(Prefix(raised.clone())),
+                        Arc::new(Limit::new(0, count)),
+                    ],
+                    NonZeroUsize::new(2).unwrap(),
+                    None,
+                )
+                .unwrap();
+                let input = page(10);
+                let output = pipe.feed(Some(Batch::input(input.clone())), last);
+                assert_eq!(output.pages.len(), 1);
+                let rows = &output.pages[0];
+                assert!(Arc::ptr_eq(&input, rows.page()));
+                assert!(matches!(rows.origin(), Origin::Input));
+                assert_eq!(rows.len(), count.min(2) as usize);
+                if count > 2 {
+                    assert_eq!(
+                        output.error.unwrap().to_string(),
+                        invalid("row 2").to_string()
+                    );
+                    assert!(raised.inspect(|e| e.is_none()));
+                    assert!(!raised.is_settled());
+                } else {
+                    assert!(output.error.is_none());
+                    assert!(raised.is_settled());
+                    assert!(rows.deferred_error().is_none());
+                    assert!(raised.inspect(|e| e.is_some()));
+                    if !last {
+                        let eof = pipe.feed(None, true);
+                        assert!(eof.finished && eof.pages.is_empty() && eof.error.is_none());
+                    }
+                }
+            }
+        }
     }
 }

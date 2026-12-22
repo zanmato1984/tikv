@@ -75,7 +75,7 @@ pub(crate) type Rows<'a> = Option<&'a [u32]>;
 /// One Arrow result page and the rows of it the response holds.
 pub(crate) struct ArrowPage {
     pub(crate) batch: Batch,
-    pub(crate) rows: Option<Arc<[u32]>>,
+    pub(crate) rows: Option<arrow_buffer::ScalarBuffer<u32>>,
     /// The stored cells of the scan slots the response copies (a scan page
     /// at the root).
     pub(crate) stored: Option<StoredCells>,
@@ -109,7 +109,7 @@ impl ArrowPage {
     /// Keep the first `rows` rows.
     fn limit(&mut self, rows: usize) {
         match &mut self.rows {
-            Some(selected) => *selected = Arc::from(&selected[..rows]),
+            Some(selected) => *selected = selected.slice(0, rows),
             None => self.batch = Arc::new(self.batch.slice(0, rows)),
         }
     }
@@ -192,6 +192,22 @@ impl ArrowOutput {
     pub(crate) fn permuted(mut self, permutation: Arc<[usize]>) -> Self {
         self.permutation = Some(permutation);
         self
+    }
+
+    /// Hand through the Arrow traversal. A slice and a gather both share
+    /// storage with the producing operator.
+    pub(crate) fn push_selected(&mut self, batch: tiforth_types::Batch) {
+        use tiforth_types::RecordBatchRows;
+        let (page, rows) = batch.into_parts();
+        match rows {
+            RecordBatchRows::All => self.push(page),
+            RecordBatchRows::Slice { offset, len } => self.push(Arc::new(page.slice(offset, len))),
+            RecordBatchRows::Gather(indices) => self.pages.push(ArrowPage {
+                batch: page,
+                rows: Some(indices.values().clone()),
+                stored: None,
+            }),
+        }
     }
 
     /// Append every row of a page.

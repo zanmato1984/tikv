@@ -249,6 +249,11 @@ fn routes_use_summary_slots_and_count_only_successful_opens() {
             assert_eq!(row["stmt"], "routing:1");
             assert_eq!(row["plan_id"], format!("left/{index}"));
             assert_eq!(row["operator"], *operator);
+            if enabled && (1..=2).contains(&index) {
+                assert_eq!(row["folded_into"], "left/3");
+            } else {
+                assert!(row.get("folded_into").is_none());
+            }
             assert_eq!(row["switch"], if enabled { "on" } else { "off" });
             if index == 0 || enabled {
                 assert_eq!(row["engine"], if index == 0 { "host" } else { "tiforth" });
@@ -261,7 +266,10 @@ fn routes_use_summary_slots_and_count_only_successful_opens() {
         let mut invalid = request.clone();
         invalid.mut_executors()[2].mut_projection().mut_exprs()[0].set_val(Vec::new());
         assert!(build(invalid).is_err());
-        assert_eq!(capture.take(), &records[..2]);
+        // The malformed projection prevents the entire streaming pipeline
+        // from opening. In the native arm Selection opens independently.
+        let opened = if enabled { 1 } else { 2 };
+        assert_eq!(capture.take(), &records[..opened]);
     }
 }
 
@@ -364,12 +372,12 @@ fn projection_reads_integers_from_row_format() {
 }
 
 /// A TiForth Selection below the Projection reads the same decoded columns;
-/// the Projection gathers the survivors from them.
+/// only the visit list changes when survivors reach the Projection.
 #[test]
 fn selection_and_projection_share_decoded_columns() {
     let fields = fields();
     let width = fields.len();
-    let request = dag(
+    let mut request = dag(
         vec![
             scan(&fields),
             selection(vec![call(
@@ -381,10 +389,31 @@ fn selection_and_projection_share_decoded_columns() {
         ],
         (0..width as u32).collect(),
     );
+    let filter_id = "direct shared filter";
+    let output_id = "direct shared output";
+    request.mut_executors()[1].set_executor_id(filter_id.into());
+    request.mut_executors()[2].set_executor_id(output_id.into());
+    let filter = crate::tiforth_projection_test::observe(filter_id);
+    let output = crate::tiforth_projection_test::observe(output_id);
     let (rows, watch) = both(request, width, false);
     assert!(!rows.is_empty() && rows.len() < ROWS as usize);
     assert!(watch.grants(DIRECT) > 0);
-    assert!(watch.grants(GATHER) > 0);
+    assert_eq!(watch.grants(GATHER), 0);
+    // Column 1 is the filter's sole input. Every output page that read
+    // it must reference the same allocation, even on sparse batches.
+    // Weak pointers keep the allocation identities distinct after close
+    // without retaining any buffers against the statement quota.
+    let filter = filter.trace.lock().unwrap();
+    let output = output.trace.lock().unwrap();
+    assert!(!output.stage_inputs.is_empty());
+    for columns in &output.stage_inputs {
+        assert!(
+            filter
+                .stage_inputs
+                .iter()
+                .any(|page| page[0].ptr_eq(&columns[1]))
+        );
+    }
     assert_eq!(watch.grants(DATUM_VALUES), 0);
 }
 

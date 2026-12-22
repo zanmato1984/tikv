@@ -33,6 +33,8 @@ use tipb::{ColumnInfo, Executor, Expr, ExprType, IndexScan, ScalarFuncSig};
 use super::*;
 use crate::tiforth_count_test::observe_first_page;
 
+mod fragment;
+
 #[path = "integer_fixture.rs"]
 #[allow(dead_code)]
 mod integer_fixture;
@@ -297,6 +299,7 @@ struct Page {
     resume: Option<IntervalRange>,
     chunks: Vec<Vec<u8>>,
     warnings: Vec<(i32, String)>,
+    scanned: Vec<i64>,
     summaries: Vec<(u64, u64)>,
     error: Option<String>,
 }
@@ -311,6 +314,41 @@ fn pages(
     quota: Option<Arc<MemoryQuota>>,
     capture: Option<RouteCapture>,
 ) -> Vec<Page> {
+    run_pages(
+        request,
+        entries,
+        range,
+        Budget {
+            rows: paging,
+            ..Budget::default()
+        },
+        TiforthOptions {
+            quota,
+            capture,
+            ..TiforthOptions::default()
+        },
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Budget {
+    rows: Option<u64>,
+    keys: Option<u64>,
+    bytes: Option<u64>,
+}
+
+fn run_pages(
+    request: &DagRequest,
+    entries: &[(Vec<u8>, Vec<u8>)],
+    range: KeyRange,
+    budget: Budget,
+    options: TiforthOptions,
+) -> Vec<Page> {
+    let scan = &request.get_executors()[0];
+    let desc = match scan.get_tp() {
+        ExecType::TypeIndexScan => scan.get_idx_scan().get_desc(),
+        _ => scan.get_tbl_scan().get_desc(),
+    };
     let store = FixtureStorage::from(entries.to_vec());
     let mut range = range;
     let mut pages = Vec::new();
@@ -323,6 +361,7 @@ fn pages(
             resume: None,
             chunks: vec![],
             warnings: vec![],
+            scanned: vec![],
             summaries: vec![],
             error: Some(error),
         }
@@ -336,18 +375,18 @@ fn pages(
             Deadline::from_now(Duration::from_secs(300)),
             1024,
             false,
-            paging,
-            None,
-            None,
+            budget.rows,
+            budget.keys,
+            budget.bytes,
             Arc::new(QuotaLimiter::default()),
             TiforthOptions {
-                quota: quota.clone(),
-                capture: capture.clone(),
-                ..TiforthOptions::default()
+                quota: options.quota.clone(),
+                capture: options.capture.clone(),
+                task_count: options.task_count,
             },
         );
         let outcome = runner.and_then(|mut runner| block_on(runner.handle_request()));
-        if let Some(quota) = &quota {
+        if let Some(quota) = &options.quota {
             assert_eq!(quota.in_use(), 0);
         }
         let (response, resume) = match outcome {
@@ -369,6 +408,7 @@ fn pages(
                 .iter()
                 .map(|w| (w.get_code(), w.get_msg().to_owned()))
                 .collect(),
+            scanned: response.get_output_counts().to_vec(),
             summaries: response
                 .get_execution_summaries()
                 .iter()
@@ -381,8 +421,15 @@ fn pages(
         let Some(scanned) = resume else {
             return pages;
         };
-        assert!(paging.is_some());
-        range.set_start(scanned.upper_exclusive);
+        assert!(budget.rows.or(budget.keys).or(budget.bytes).is_some());
+        assert!(pages.len() <= entries.len());
+        if desc {
+            assert!(scanned.lower_inclusive.as_slice() < range.get_end());
+            range.set_end(scanned.lower_inclusive);
+        } else {
+            assert!(scanned.upper_exclusive.as_slice() > range.get_start());
+            range.set_start(scanned.upper_exclusive);
+        }
     }
 }
 

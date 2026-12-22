@@ -119,6 +119,7 @@ fn imported(
     let field = bound.arrow.fields()[0].clone();
     let array = bound
         .typed
+        .columns
         .arrays(&mut columns, &rows, &bound.arrow, &memory(), None)
         .map(|mut arrays| arrays.remove(0))
         .map_err(|e| e.to_string());

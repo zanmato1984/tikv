@@ -15,7 +15,7 @@ use arrow_schema::{ArrowError, DataType, Schema};
 use async_trait::async_trait;
 pub(crate) use binary::BinaryLocate;
 pub(crate) use bind::Plan;
-use broken_pipeline::PipeOperator;
+use broken_pipeline::{PipeOperator, SharedPipeOp};
 pub(crate) use column_values::{
     civil_cell, civil_column, civil_time, coefficient, decimal_digits, fitted_decimal, json_cell,
     working_decimal, working_decimal_cell,
@@ -37,18 +37,11 @@ use tiforth_types::{DecimalIntermediateLayout, IntegerStorage, binary_json::Json
 use tipb::FieldType;
 
 use crate::{
-    interface::*,
-    tiforth_bigint::input_column,
-    tiforth_stream::{
-        Delivery, Fragment,
-        locate::{LocateFragment, LocateTypes},
-    },
-    tiforth_wire::WriteBack,
+    interface::*, tiforth_bigint::input_column, tiforth_stream::Fragment, tiforth_wire::WriteBack,
 };
 
 enum BoundPipe {
     Projection(ProjectionOperator<TiForthTypes>),
-    Locate(ProjectionOperator<LocateTypes>),
     Dual(dual::DualProjection),
 }
 
@@ -56,7 +49,6 @@ impl BoundPipe {
     fn name(&self) -> &str {
         match self {
             Self::Projection(op) => op.name(),
-            Self::Locate(op) => op.name(),
             Self::Dual(op) => op.name(),
         }
     }
@@ -66,39 +58,21 @@ impl BoundPipe {
     fn tasks(&self, tasks: NonZeroUsize) -> NonZeroUsize {
         let ordered = match self {
             Self::Projection(op) => op.requires_ordered_lane(),
-            Self::Locate(op) => op.requires_ordered_lane(),
             Self::Dual(_) => false,
         };
         if ordered { NonZeroUsize::MIN } else { tasks }
     }
 
-    fn open(self, tasks: NonZeroUsize) -> std::result::Result<ProjectionFragment, ArrowError> {
-        let tasks = self.tasks(tasks);
-        Ok(match self {
-            Self::Projection(op) => {
-                ProjectionFragment::General(Fragment::new(Arc::new(op), tasks)?)
-            }
-            Self::Locate(op) => ProjectionFragment::Locate(LocateFragment::new(op, tasks)?),
-            Self::Dual(op) => ProjectionFragment::General(Fragment::new(Arc::new(op), tasks)?),
-        })
-    }
-}
-
-enum ProjectionFragment {
-    General(Fragment),
-    Locate(LocateFragment),
-}
-
-impl ProjectionFragment {
-    fn push(
-        &mut self,
-        page: Option<Page>,
-        last: bool,
-    ) -> std::result::Result<Delivery, ArrowError> {
+    fn share(self) -> SharedPipeOp<TiForthTypes> {
         match self {
-            Self::General(fragment) => fragment.push(page, last),
-            Self::Locate(fragment) => fragment.push(page, last),
+            Self::Projection(op) => Arc::new(op),
+            Self::Dual(op) => Arc::new(op),
         }
+    }
+
+    fn open(self, tasks: NonZeroUsize) -> std::result::Result<Fragment, ArrowError> {
+        let tasks = self.tasks(tasks);
+        Fragment::new(self.share(), tasks)
     }
 }
 
@@ -107,6 +81,36 @@ pub(crate) fn diagnostic(error: impl std::fmt::Display) -> Error {
 }
 
 impl Plan {
+    pub(crate) fn into_pipe(
+        self,
+        _id: &str,
+        tasks: &mut NonZeroUsize,
+    ) -> (
+        Arc<Schema>,
+        Vec<usize>,
+        Vec<FieldType>,
+        SharedPipeOp<TiForthTypes>,
+        Option<resolved::TypedInputs>,
+    ) {
+        let pipe = self.pipe;
+        #[cfg(feature = "testexport")]
+        let pipe = match pipe {
+            BoundPipe::Dual(mut dual) => {
+                dual.observe(crate::tiforth_projection_test::lookup(_id));
+                BoundPipe::Dual(dual)
+            }
+            other => other,
+        };
+        *tasks = pipe.tasks(*tasks);
+        (
+            self.input,
+            self.slots,
+            self.result,
+            pipe.share(),
+            self.typed,
+        )
+    }
+
     pub(crate) fn build<Src: BatchExecutor>(
         self,
         src: Src,
@@ -156,7 +160,7 @@ pub(crate) struct ProjectionExec<Src> {
     dual_binary: Option<Box<[binary::BinaryInput; 2]>>,
     result: Vec<FieldType>,
     memory: HostMemory,
-    fragment: ProjectionFragment,
+    fragment: Fragment,
     /// The scan columns this projection reads as Arrow (`tiforth_scan`).
     direct: crate::tiforth_direct::DirectColumns,
     /// The pages of this batch when the projection is the DAG root; the
@@ -172,7 +176,7 @@ impl<Src> ProjectionExec<Src> {
     pub(crate) fn direct_needs(&self) -> Vec<crate::tiforth_direct::Need> {
         let field = |i: usize| Some(self.input.fields()[i].clone());
         if let Some(typed) = &self.typed {
-            typed.direct_needs(&self.input)
+            typed.columns.direct_needs(&self.input)
         } else if self.binary.is_some() {
             vec![(self.slots[0], field(0))]
         } else if self.dual_binary.is_some() {
@@ -363,7 +367,9 @@ impl<Src: BatchExecutor> ProjectionExec<Src> {
                     .map(|page| page.read(slot, rows, field.data_type(), &self.memory))
             };
             let arrays = if let Some(typed) = &mut self.typed {
-                typed.arrays(columns, rows, &self.input, &self.memory, direct)?
+                typed
+                    .columns
+                    .arrays(columns, rows, &self.input, &self.memory, direct)?
             } else if let Some(binary) = &mut self.binary {
                 let slot = self.slots[0];
                 vec![match scan(slot, self.input.field(0)) {
@@ -452,27 +458,7 @@ impl<Src: BatchExecutor> ProjectionExec<Src> {
         if let Some(observer) = &self.observer {
             let mut stats = observer.lock().unwrap();
             if let Some(page) = &page {
-                stats.pages.push((page.num_rows(), last));
-                if stats.arrow_types.is_empty() {
-                    stats.arrow_types = page
-                        .columns()
-                        .iter()
-                        .map(|col| col.data_type().clone())
-                        .collect();
-                    stats.arrow_nullable = page
-                        .schema()
-                        .fields()
-                        .iter()
-                        .map(|f| f.is_nullable())
-                        .collect();
-                    stats.shared_columns = (0..page.num_columns())
-                        .flat_map(|i| {
-                            (i + 1..page.num_columns()).filter_map(move |j| {
-                                Arc::ptr_eq(page.column(i), page.column(j)).then_some((i, j))
-                            })
-                        })
-                        .collect();
-                }
+                stats.observe_projection(page, page.num_rows(), last);
             }
             stats.finishes += usize::from(output.finished);
         }

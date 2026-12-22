@@ -127,7 +127,7 @@ fn arrow_output(writer: WriteBack, pages: Pages) -> ArrowOutput {
         .into_iter()
         .map(|(batch, rows)| ArrowPage {
             batch,
-            rows: rows.map(Arc::from),
+            rows: rows.map(Into::into),
             stored: None,
         })
         .collect();

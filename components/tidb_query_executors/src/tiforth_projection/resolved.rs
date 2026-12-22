@@ -647,7 +647,15 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
         record_decline(self.id, decline);
     }
 
-    fn on_bound(&mut self, _: &'a Expr, bound: &NodeBinding) -> Result<()> {
+    fn on_bound(&mut self, _node: &'a Expr, bound: &NodeBinding) -> Result<()> {
+        #[cfg(all(test, feature = "testexport"))]
+        if let Some(observer) = crate::tiforth_projection_test::lookup(self.id) {
+            observer
+                .lock()
+                .unwrap()
+                .resolved_calls
+                .push(_node.get_sig());
+        }
         // A call that would wait for session services stays an error.
         if bound.call.requirements().may_suspend() {
             return Err(binding_error(self.id, LocalBindError::RequiresWait));
@@ -886,9 +894,7 @@ pub(crate) struct TypedInputs {
     may_report: bool,
     warnings_only: bool,
     ordered_with_child: bool,
-    slots: Vec<usize>,
-    native: Vec<FieldType>,
-    context: EvalContext,
+    pub(crate) columns: SourceColumns,
     conditions: Arc<Mutex<Conditions>>,
     /// A paged pair's Projection: the Selection whose warnings it reports.
     selection: Option<Arc<Mutex<Conditions>>>,
@@ -999,6 +1005,18 @@ impl TypedInputs {
 
     /// What each input slot needs from the scan: its column decoded into
     /// the Arrow field this stage binds (`tiforth_scan`).
+    pub(crate) fn slots(&self) -> &[usize] {
+        &self.columns.slots
+    }
+}
+
+pub(crate) struct SourceColumns {
+    pub(crate) slots: Vec<usize>,
+    pub(crate) native: Vec<FieldType>,
+    pub(crate) context: EvalContext,
+}
+
+impl SourceColumns {
     pub(crate) fn direct_needs(&self, schema: &Schema) -> Vec<crate::tiforth_direct::Need> {
         self.slots
             .iter()
@@ -1420,6 +1438,20 @@ impl BoundInputs {
         config: Arc<EvalConfig>,
         settings: &StatementSettings,
         id: &str,
+        predicate: bool,
+    ) -> Result<Binding<Self>> {
+        Self::bind_inputs(exprs, native, config, settings, id, predicate, predicate)
+    }
+
+    /// In a fragment, Selection retains the batch's own row traversal.
+    /// Only the standalone offset writer requires a synthetic last column.
+    pub(crate) fn bind_inputs(
+        exprs: &[Expr],
+        native: &[FieldType],
+        config: Arc<EvalConfig>,
+        settings: &StatementSettings,
+        id: &str,
+        predicate: bool,
         anchor: bool,
     ) -> Result<Binding<Self>> {
         if let Some(decline) = uncarried(exprs, native) {
@@ -1491,7 +1523,7 @@ impl BoundInputs {
             .map(|e| -> LowerResult<_> {
                 // Native TiKV separates scalar JSON truth from vector JSON
                 // truth. The common predicate has only one truth contract.
-                if anchor && matches!(declared_type(e, native)?.kind, SqlKind::Json(_)) {
+                if predicate && matches!(declared_type(e, native)?.kind, SqlKind::Json(_)) {
                     attempt(id);
                     return Err(diagnostic(
                         "bare JSON predicates have distinct native scalar and vector truth rules",
@@ -1503,7 +1535,7 @@ impl BoundInputs {
                     schema,
                     &columns,
                     id,
-                    anchor,
+                    predicate,
                     statement.settings(),
                     &mut lowering,
                 )
@@ -1530,7 +1562,7 @@ impl BoundInputs {
         }));
         let may_report = bound.iter().any(BoundExpression::may_report);
         let warnings_only = if may_report
-            && (!anchor || bound.len() == 1)
+            && (!predicate || bound.len() == 1)
             && fields.iter().all(warning_batch_input_fits)
             && exprs.iter().all(unary_warning_templates_supported)
         {
@@ -1546,9 +1578,11 @@ impl BoundInputs {
             may_report,
             warnings_only,
             ordered_with_child: false,
-            slots,
-            native: fields,
-            context: lowering.context,
+            columns: SourceColumns {
+                slots,
+                native: fields,
+                context: lowering.context,
+            },
             conditions,
             selection: None,
             #[cfg(feature = "testexport")]
@@ -1727,7 +1761,7 @@ impl Plan {
             .map_err(diagnostic)?;
         Ok(Binding::Bound(Self {
             input: inputs.arrow,
-            slots: inputs.typed.slots.clone(),
+            slots: inputs.typed.slots().to_vec(),
             result,
             binary: None,
             dual_binary: None,

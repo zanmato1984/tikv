@@ -94,6 +94,16 @@ impl Routes {
     }
 
     pub(super) fn open(&self, slot: usize, tp: ExecType, engine: Engine) {
+        self.record(slot, tp, engine, None);
+    }
+
+    /// A compiled pipeline has one TiKV executor at its root. Each
+    /// other operator still has its own physical summary slot.
+    pub(crate) fn stream(&self, slot: usize, tp: ExecType, root: usize) {
+        self.record(slot, tp, Engine::Tiforth, (slot != root).then_some(root));
+    }
+
+    fn record(&self, slot: usize, tp: ExecType, engine: Engine, owner: Option<usize>) {
         let switch = if self.enabled { "on" } else { "off" };
         let mut forward = None;
         let (name, reason) = match engine {
@@ -131,6 +141,9 @@ impl Routes {
                 "switch": switch,
                 "engine": name,
             });
+            if let Some(owner) = owner {
+                row["folded_into"] = format!("{}/{owner}", capture.0.fragment).into();
+            }
             if let Some((limit, paging_size)) = forward {
                 row["limit"] = limit.into();
                 row["paging_size"] = paging_size.into();
@@ -142,7 +155,11 @@ impl Routes {
         } else {
             // A normal storage request has no replay case ID. Keep its
             // observation in the request log without inventing an SQL ID.
-            if let Some((limit, paging_size)) = forward {
+            if let Some(owner) = owner {
+                tikv_util::debug!("DAG executor opened"; "host" => "tikv",
+                    "plan_id" => slot, "operator" => ?tp, "switch" => switch,
+                    "engine" => name, "folded_into" => owner);
+            } else if let Some((limit, paging_size)) = forward {
                 tikv_util::debug!("DAG executor opened"; "host" => "tikv",
                     "plan_id" => %format_args!("{slot}/page-forward"), "operator" => ?tp,
                     "switch" => switch, "engine" => name, "limit" => limit, "paging_size" => paging_size);

@@ -134,7 +134,7 @@ impl Plan {
         quota: Arc<MemoryQuota>,
     ) -> Option<Self> {
         let statement = crate::tiforth_resolved::statement_settings(&EvalConfig::default()).ok()?;
-        Self::bind_request(desc, native, quota, &statement)
+        Self::bind_request(desc, native, quota, &statement, "")
     }
 
     pub(crate) fn bind_request(
@@ -142,6 +142,7 @@ impl Plan {
         native: &[FieldType],
         quota: impl Into<crate::tiforth_memory::OperatorMemory>,
         statement: &StatementSettings,
+        id: &str,
     ) -> Option<Self> {
         #[cfg(test)]
         tests::BoundEvent::Plan.record();
@@ -158,9 +159,9 @@ impl Plan {
             Some(expr) => Some(IntegerPredicate::read(expr, native)?),
             None => None,
         };
-        let first = first.bind(native, second.is_none(), statement)?;
+        let first = first.bind(native, second.is_none(), statement, id)?;
         let second = match second {
-            Some(comparison) => Some(comparison.bind(native, true, statement)?),
+            Some(comparison) => Some(comparison.bind(native, true, statement, id)?),
             None => None,
         };
         let memory = quota.into().host();
@@ -287,6 +288,7 @@ impl<'a> IntegerPredicate<'a> {
         native: &[FieldType],
         include_offsets: bool,
         statement: &StatementSettings,
+        id: &str,
     ) -> Option<Condition> {
         let slots = self.slots;
         let [(a, a_null), (b, b_null)] = self.operands;
@@ -357,7 +359,13 @@ impl<'a> IntegerPredicate<'a> {
         if predicate.result_type().sql_type.kind != SqlKind::Boolean {
             return None;
         }
-        let predicate = SelectionPlan::compile_local(&[predicate], logical).ok()?;
+        let predicate = if include_offsets {
+            SelectionPlan::compile_local(&[predicate], logical)
+        } else {
+            ordered::compile_first_mask(predicate, logical)
+        }
+        .inspect_err(|e| crate::tiforth_resolved::record_reason(id, || e.to_string()))
+        .ok()?;
         #[cfg(test)]
         tests::BoundEvent::CompileExpression.record();
         let arrow = fields

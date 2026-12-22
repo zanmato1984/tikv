@@ -15,6 +15,22 @@ use tiforth_operator::{Batch, batch_rows::Page};
 
 use super::*;
 
+/// OrderedInput obtains one complete mask before reading the next predicate.
+/// Today the first call only compares BIGINT leaves or combines them with
+/// AND/OR. Check the entire tree here so a new operand that can report a row
+/// condition goes through the regular Selection pipe with its valid prefix.
+pub(super) fn compile_first_mask(
+    predicate: BoundExpression,
+    logical: LogicalSchema<'_>,
+) -> std::result::Result<Arc<SelectionPlan>, ArrowError> {
+    if predicate.may_report() {
+        return Err(ArrowError::NotYetImplemented(
+            "a complete mask cannot preserve the rows before a first-predicate diagnostic".into(),
+        ));
+    }
+    SelectionPlan::compile_local(&[predicate], logical)
+}
+
 pub(super) struct NativePage {
     context: EvalContext,
     columns: LazyBatchColumnVec,
