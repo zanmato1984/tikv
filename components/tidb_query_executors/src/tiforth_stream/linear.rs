@@ -4,8 +4,10 @@
 //! Only the source reads TiKV columns. Between operators, a slot mapping
 //! changes the view of the Arrow arrays, preserving the batch's traversal,
 //! input origin and error. Selection passes the full page to its parent.
+mod feed;
 #[cfg(test)]
 mod limits;
+pub(crate) use feed::{Feed, InputView};
 mod result;
 #[cfg(test)]
 mod selection;
@@ -107,6 +109,32 @@ struct SourceBatch {
     failure: Option<tidb_query_common::error::Error>,
 }
 
+/// Resolve only active visits when a new source column becomes live.
+/// A ready column uses the Arrow traversal without allocating row IDs.
+fn active_rows<'a>(
+    physical: &'a [usize],
+    ready: &[Option<ArrayRef>],
+    slots: &[usize],
+    rows: &RecordBatchRows,
+    gathered: &'a mut HostVec<usize>,
+) -> Result<&'a [usize]> {
+    Ok(match rows {
+        RecordBatchRows::All => physical,
+        RecordBatchRows::Slice { offset, len } => &physical[*offset..*offset + *len],
+        RecordBatchRows::Gather(indices) => {
+            if slots.iter().any(|&i| ready[i].is_none()) {
+                gathered.try_reserve(indices.len()).map_err(diagnostic)?;
+                for &row in indices.values() {
+                    gathered
+                        .try_push(physical[row as usize])
+                        .map_err(diagnostic)?;
+                }
+            }
+            &gathered[..]
+        }
+    })
+}
+
 impl SourceBatch {
     fn input_page(
         &mut self,
@@ -136,21 +164,13 @@ impl SourceBatch {
         let slots = &view.slots;
         let mut gathered =
             tiforth_memory::HostVec::new(self.memory.clone(), SiteId::host(0x4b04), 0);
-        let active = match batch.rows() {
-            RecordBatchRows::All => &self.physical[..],
-            RecordBatchRows::Slice { offset, len } => &self.physical[*offset..*offset + *len],
-            RecordBatchRows::Gather(indices) => {
-                if slots.iter().any(|&i| self.ready[i].is_none()) {
-                    gathered.try_reserve(indices.len()).map_err(diagnostic)?;
-                    for &row in indices.values() {
-                        gathered
-                            .try_push(self.physical[row as usize])
-                            .map_err(diagnostic)?;
-                    }
-                }
-                &gathered[..]
-            }
-        };
+        let active = active_rows(
+            &self.physical,
+            &self.ready,
+            slots,
+            batch.rows(),
+            &mut gathered,
+        )?;
 
         for &i in view.reads.as_deref().unwrap_or(slots) {
             if self.ready[i].is_none() {

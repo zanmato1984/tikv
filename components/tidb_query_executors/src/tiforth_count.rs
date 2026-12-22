@@ -228,7 +228,7 @@ pub(crate) fn count_columns(page: &RecordBatch) -> Result<LazyBatchColumnVec> {
 enum Slot {
     Empty,
     Waiting(SharedResumer),
-    Page { keys: Page, last: bool },
+    Page { keys: Batch, last: bool },
     Consumed { rows: usize, last: bool },
     Eof,
 }
@@ -338,6 +338,10 @@ impl Input {
     /// task's park. The last page also ends every other task's input and
     /// resumes the tasks parked for it.
     fn place(&self, page: Option<Page>, last: bool) {
+        self.place_batch(page.map(Batch::all), last)
+    }
+
+    fn place_batch(&self, page: Option<Batch>, last: bool) {
         let mut turn = self.turn.lock().unwrap();
         let placed = page.is_some();
         *self.slots[*turn].lock().unwrap() = match page {
@@ -390,10 +394,10 @@ impl SourceOperator<HashAggTypes> for Input {
         let waiter = match std::mem::replace(&mut *slot, Slot::Empty) {
             Slot::Page { keys, last } => {
                 *slot = Slot::Consumed {
-                    rows: keys.num_rows(),
+                    rows: keys.len(),
                     last,
                 };
-                return Ok(OpOutput::SourcePipeHasMore(Batch::all(keys)));
+                return Ok(OpOutput::SourcePipeHasMore(keys));
             }
             Slot::Consumed { rows, last } => {
                 // A task reaches its source again only after its sink has
