@@ -61,10 +61,11 @@ pub(crate) use grouped::{AggregateKind, BlockingPlan};
 #[path = "tiforth_budget.rs"]
 mod budget;
 #[path = "tiforth_product_hash_agg.rs"]
-mod product;
+pub(crate) mod product;
 pub(crate) use budget::Budget;
 #[path = "tiforth_resolved_count.rs"]
-mod resolved;
+pub(crate) mod resolved;
+use crate::tiforth_stream::linear::ResultStages;
 
 pub(crate) struct CountPlan {
     time_zone: tiforth_functions::cast::CivilTimeZone,
@@ -74,8 +75,8 @@ pub(crate) struct CountPlan {
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
     key: usize,
-    slots: Vec<usize>,
-    schema: Vec<FieldType>,
+    pub(crate) slots: Vec<usize>,
+    pub(crate) schema: Vec<FieldType>,
 }
 
 impl CountPlan {
@@ -103,14 +104,25 @@ impl CountPlan {
         })
     }
 
-    pub(crate) fn build<Src: BatchExecutor>(
+    #[cfg(test)]
+    fn build<Src: BatchExecutor>(
         self,
         src: Src,
         quota: impl Into<crate::tiforth_memory::OperatorMemory>,
         tasks: NonZeroUsize,
         budget: Budget,
     ) -> Result<CountExec<Src>> {
-        let quota = quota.into();
+        self.build_result(src, quota.into(), tasks, budget, None)
+    }
+
+    pub(crate) fn build_result<Src: BatchExecutor>(
+        self,
+        src: Src,
+        quota: crate::tiforth_memory::OperatorMemory,
+        tasks: NonZeroUsize,
+        budget: Budget,
+        mut result: Option<Box<ResultStages>>,
+    ) -> Result<CountExec<Src>> {
         let memory = quota.host();
         let input = Arc::new(Input::new(
             tasks,
@@ -140,12 +152,21 @@ impl CountPlan {
             output.field(1).clone(),
         ]));
         let reader = input.clone();
+        let pipes = result.as_mut().map_or_else(Vec::new, |result| {
+            result.pipes(
+                #[cfg(feature = "testexport")]
+                self.observer.clone(),
+                #[cfg(feature = "testexport")]
+                quota.pool().clone(),
+            )
+        });
         let pull = product::serial(
             "TiKV grouped count",
             &input.budget,
-            product::prepare_count(aggregate, reader, memory),
+            product::prepare_count(aggregate, reader, memory, pipes),
         );
         Ok(CountExec {
+            result,
             #[cfg(feature = "testexport")]
             observer: self.observer,
             src,
@@ -399,6 +420,7 @@ impl SourceOperator<HashAggTypes> for Input {
 }
 
 pub(crate) struct CountExec<Src> {
+    pub(crate) result: Option<Box<ResultStages>>,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
     src: Src,
@@ -457,6 +479,9 @@ async fn poll_next(
     poll_fn(|cx| match next.as_mut().poll(cx) {
         Poll::Ready(page) => Poll::Ready(
             page.map_err(|error| match error {
+                HashAggError::Stream(error) => crate::tiforth_projection::diagnostic(
+                    crate::tiforth_resolved::projection_failure(error),
+                ),
                 HashAggError::Deadline(error) => error.into(),
                 HashAggError::Ordering(error) => other_err!("TiForth TopN: {}", error),
                 HashAggError::Operator(tiforth_operator::aggregate::AggregateError::Distinct(
@@ -490,6 +515,9 @@ impl<Src: BatchExecutor> CountExec<Src> {
         &mut self,
         warnings: &mut EvalWarnings,
     ) -> Result<(LazyBatchColumnVec, BatchExecIsDrain)> {
+        if self.result.as_deref().is_some_and(ResultStages::satisfied) {
+            return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain));
+        }
         let mut step = poll_next(&mut self.pull, &self.input, COUNT_OUTPUT_ROWS).await?;
         if let Step::Input(waiter) = step {
             let mut input = self.src.next_batch(BATCH_MAX_SIZE).await;
@@ -522,11 +550,21 @@ impl<Src: BatchExecutor> CountExec<Src> {
                 Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain))
             }
             Step::Output(Some(page)) => {
-                tiforth_types::check_declared_at(&self.declared_output, &page, 0..page.num_rows())
+                // A computed projection has already checked its own declaration.
+                // A permutation can remove the non-null key from host delivery.
+                if !self.slots.is_empty() {
+                    tiforth_types::check_declared_at(
+                        &self.declared_output,
+                        &page,
+                        0..page.num_rows(),
+                    )
                     .map_err(diagnostic)?;
+                }
                 #[cfg(feature = "testexport")]
-                if let Some(counts) = page.column(1).as_any().downcast_ref::<Int64Array>() {
-                    crate::tiforth_count_test::capture(&self.quota, counts);
+                if self.result.is_none() {
+                    if let Some(counts) = page.column(1).as_any().downcast_ref::<Int64Array>() {
+                        crate::tiforth_count_test::capture(&self.quota, counts);
+                    }
                 }
                 let columns = match &mut self.arrow {
                     Some(arrow) => {
@@ -536,7 +574,11 @@ impl<Src: BatchExecutor> CountExec<Src> {
                     None => {
                         #[cfg(any(test, feature = "testexport"))]
                         let _export = self.boundary.export(1);
-                        count_columns(&page)?
+                        if self.slots.is_empty() {
+                            crate::tiforth_projection::output_columns(&page, &self.schema)?
+                        } else {
+                            count_columns(&page)?
+                        }
                     }
                 };
                 Ok((columns, BatchExecIsDrain::Remain))
@@ -567,10 +609,14 @@ impl<Src: BatchExecutor> BatchExecutor for CountExec<Src> {
             arrow.clear();
         }
         let mut warnings = EvalWarnings::default();
-        let (columns, status) = match self.step(&mut warnings).await {
+        let start = self.result.as_mut().map(|result| result.begin());
+        let (columns, mut status) = match self.step(&mut warnings).await {
             Ok((columns, drained)) => (columns, Ok(drained)),
             Err(e) => (LazyBatchColumnVec::empty(), Err(e)),
         };
+        if let (Some(result), Some(start)) = (&mut self.result, start) {
+            result.finish(start, &mut warnings, &mut status);
+        }
         let rows = match &mut self.arrow {
             Some(arrow) if status.is_err() => {
                 arrow.clear();
@@ -580,19 +626,29 @@ impl<Src: BatchExecutor> BatchExecutor for CountExec<Src> {
             None => columns.rows_len(),
         };
         #[cfg(feature = "testexport")]
-        match &self.arrow {
-            Some(arrow) => resolved::observe_arrow_handoff(
-                &self.observer,
-                arrow,
-                matches!(status, Ok(BatchExecIsDrain::Drain)),
-            ),
-            None => resolved::observe_handoff(
-                &self.observer,
-                &columns,
-                matches!(status, Ok(BatchExecIsDrain::Drain)),
-            ),
+        if self.result.is_some() {
+            if let Some(observer) = &self.observer {
+                observer.lock().unwrap().finishes +=
+                    usize::from(matches!(status, Ok(BatchExecIsDrain::Drain)));
+            }
+        } else {
+            match &self.arrow {
+                Some(arrow) => resolved::observe_arrow_handoff(
+                    &self.observer,
+                    arrow,
+                    matches!(status, Ok(BatchExecIsDrain::Drain)),
+                ),
+                None => resolved::observe_handoff(
+                    &self.observer,
+                    &columns,
+                    matches!(status, Ok(BatchExecIsDrain::Drain)),
+                ),
+            }
         }
-        let columns = if columns.columns_len() > 0 && self.slots.as_slice() != [0, 1] {
+        let columns = if columns.columns_len() > 0
+            && !self.slots.is_empty()
+            && self.slots.as_slice() != [0, 1]
+        {
             self.slots
                 .iter()
                 .map(|&slot| columns[slot].clone())
@@ -610,6 +666,9 @@ impl<Src: BatchExecutor> BatchExecutor for CountExec<Src> {
     }
 
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
+        if let Some(result) = &mut self.result {
+            result.collect(dest);
+        }
         self.src.collect_exec_stats(dest)
     }
     fn collect_storage_stats(&mut self, dest: &mut Self::StorageStats) {
@@ -631,6 +690,10 @@ impl<Src: BatchExecutor> BatchExecutor for CountExec<Src> {
         // TiKV's write-back builds `[count, key]` from page columns 1 and 0,
         // and each result slot reads one of them. Read the page column
         // instead of cloning the column.
+        if self.slots.is_empty() {
+            self.arrow = Some(ArrowOutput::new(WriteBack::Projection));
+            return true;
+        }
         let permutation = self.slots.iter().map(|&slot| usize::from(slot == 0));
         self.arrow = Some(ArrowOutput::new(WriteBack::Count).permuted(permutation.collect()));
         true

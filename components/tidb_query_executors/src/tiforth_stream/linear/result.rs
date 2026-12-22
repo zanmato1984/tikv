@@ -1,0 +1,261 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! Bind the consumers of a blocking operator before installing its result
+//! source. Its BP output channel runs on one task, independent of feed lanes.
+use arrow_array::{Int64Array, types::UInt64Type};
+use arrow_schema::DataType;
+use tikv_util::time::Instant;
+
+use super::*;
+use crate::{
+    runner::routes::Routes,
+    tiforth_count::{
+        Budget, CountPlan,
+        product::{Error as ProductError, Types},
+    },
+    tiforth_memory::OperatorMemory,
+};
+
+pub(super) struct Pending {
+    slot: usize,
+    count: CountPlan,
+    quota: OperatorMemory,
+    tasks: NonZeroUsize,
+    budget: Budget,
+}
+
+impl Pending {
+    pub(super) fn physical(&self, slot: usize) -> usize {
+        // CountPlan maps SQL slots to [count, key]. The result source
+        // carries [key, count] and can serve multiple references to either.
+        usize::from(self.count.slots[slot] == 0)
+    }
+}
+
+// The grouped count subtotal is a nonnegative Int64 word. TiKV names
+// the same word unsigned for an unsigned COUNT operand of the next pipe.
+pub(super) fn column(array: &ArrayRef, field: &FieldRef) -> ArrayRef {
+    if field.data_type() == &DataType::UInt64 {
+        if let Some(input) = array.as_any().downcast_ref::<Int64Array>() {
+            return Arc::new(input.reinterpret_cast::<UInt64Type>());
+        }
+    }
+    array.clone()
+}
+
+impl Builder {
+    pub(crate) fn after_count(
+        slot: usize,
+        count: CountPlan,
+        config: Arc<EvalConfig>,
+        quota: OperatorMemory,
+        tasks: NonZeroUsize,
+        budget: Budget,
+    ) -> Self {
+        let mut builder = Self::new(&count.schema, config, quota.host(), NonZeroUsize::MIN);
+        builder.result = Some(Box::new(Pending {
+            slot,
+            count,
+            quota,
+            tasks,
+            budget,
+        }));
+        builder
+    }
+
+    pub(crate) fn finish_dag<Src: BatchExecutor + 'static>(
+        mut self,
+        src: Src,
+        chain: Option<&mut DirectChain>,
+        routes: &Routes,
+    ) -> Result<Box<dyn BatchExecutor<StorageStats = Src::StorageStats>>> {
+        let Some(pending) = self.result.take() else {
+            return Ok(Box::new(self.finish(src, chain, routes)?));
+        };
+        let Pending {
+            slot,
+            mut count,
+            quota,
+            tasks,
+            budget,
+        } = *pending;
+        let root = self
+            .nodes
+            .last()
+            .map_or(slot, |n| n.summary.get_output_index());
+        count.schema = self.fields;
+        if self.projected {
+            count.slots.clear();
+        } else if let Some(aliases) = self.aliases {
+            count.slots = aliases.iter().map(|&i| count.slots[i]).collect();
+        }
+        let tail = (root != slot).then(|| {
+            Box::new(ResultStages {
+                stages: self.stages,
+                nodes: self.nodes,
+                limits: self.limits,
+                summary: ExecSummaryCollectorEnabled::new(slot),
+                rows: Arc::default(),
+            })
+        });
+        let exec = count.build_result(src, quota, tasks, budget, tail)?;
+        let exec = match chain.and_then(|c| c.replace(exec.direct_needs(), true)) {
+            Some(handle) => exec.read_direct(handle),
+            None => exec,
+        };
+        routes.stream(slot, ExecType::TypeAggregation, root);
+        #[cfg(any(test, feature = "testexport"))]
+        let exec = exec.with_boundary(routes.boundary(root));
+        if let Some(result) = &exec.result {
+            for node in &result.nodes {
+                routes.stream(node.summary.get_output_index(), node.tp, root);
+            }
+            Ok(Box::new(exec))
+        } else {
+            Ok(Box::new(exec.collect_summary(slot)))
+        }
+    }
+}
+
+struct FromResult {
+    rows: Arc<AtomicUsize>,
+    #[cfg(feature = "testexport")]
+    observer: Option<crate::tiforth_projection_test::Observer>,
+    #[cfg(feature = "testexport")]
+    quota: Arc<tikv_util::memory::MemoryQuota>,
+}
+
+// Stage already owns the streaming pipe and its continuation. Only the
+// context and error types differ from the blocker's PipelineTypes.
+struct ResultPipe {
+    first: Option<FromResult>,
+    stage: SharedPipeOp<TiForthTypes>,
+    context: Arc<Context>,
+}
+
+impl PipeOperator<Types> for ResultPipe {
+    fn name(&self) -> &str {
+        self.stage.name()
+    }
+
+    fn pipe(
+        &self,
+        _: &TaskContext<Types>,
+        task: usize,
+        input: Option<Batch>,
+    ) -> std::result::Result<OpOutput<Batch>, ProductError> {
+        if let (Some(first), Some(batch)) = (&self.first, &input) {
+            first.rows.fetch_add(batch.len(), Ordering::Relaxed);
+            #[cfg(feature = "testexport")]
+            {
+                let page = batch.page();
+                if let Some(counts) = page.column(1).as_any().downcast_ref::<Int64Array>() {
+                    crate::tiforth_count_test::capture(&first.quota, counts);
+                }
+                if first.observer.is_some() {
+                    let mut output = ArrowOutput::new(WriteBack::Count);
+                    output.push(page.clone());
+                    crate::tiforth_count::resolved::observe_arrow_handoff(
+                        &first.observer,
+                        &output,
+                        false,
+                    );
+                }
+            }
+        }
+        self.stage
+            .pipe(&self.context, task, input)
+            .map_err(ProductError::Stream)
+    }
+}
+
+pub(crate) struct ResultStages {
+    stages: Vec<SharedPipeOp<TiForthTypes>>,
+    nodes: Vec<Node>,
+    limits: Vec<Arc<Limit>>,
+    summary: ExecSummaryCollectorEnabled,
+    rows: Arc<AtomicUsize>,
+}
+
+impl ResultStages {
+    pub(crate) fn pipes(
+        &mut self,
+        #[cfg(feature = "testexport")] observer: Option<crate::tiforth_projection_test::Observer>,
+        #[cfg(feature = "testexport")] quota: Arc<tikv_util::memory::MemoryQuota>,
+    ) -> Vec<SharedPipeOp<Types>> {
+        #[cfg(feature = "testexport")]
+        for node in &self.nodes {
+            if let Some(watch) = &node.observer {
+                watch
+                    .lock()
+                    .unwrap()
+                    .opens
+                    .push(self.stages[node.stage].name().to_owned());
+            }
+        }
+        let mut first = Some(FromResult {
+            rows: self.rows.clone(),
+            #[cfg(feature = "testexport")]
+            observer,
+            #[cfg(feature = "testexport")]
+            quota,
+        });
+        let ctx = Arc::new(context(()));
+        std::mem::take(&mut self.stages)
+            .into_iter()
+            .map(|stage| {
+                Arc::new(ResultPipe {
+                    first: first.take(),
+                    stage,
+                    context: ctx.clone(),
+                }) as SharedPipeOp<Types>
+            })
+            .collect()
+    }
+
+    pub(crate) fn satisfied(&self) -> bool {
+        self.limits.iter().any(|limit| limit.remaining_input() == 0)
+    }
+
+    pub(crate) fn begin(&mut self) -> Instant {
+        for node in &mut self.nodes {
+            node.summary.on_start_iterate();
+        }
+        self.summary.on_start_iterate()
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        start: Instant,
+        warnings: &mut EvalWarnings,
+        status: &mut Result<BatchExecIsDrain>,
+    ) {
+        self.summary
+            .on_finish_iterate(start, self.rows.swap(0, Ordering::Relaxed));
+        if self.satisfied() && status.is_ok() {
+            *status = Ok(BatchExecIsDrain::Drain);
+        }
+        for node in &mut self.nodes {
+            let rows = node.produced.swap(0, Ordering::Relaxed);
+            node.summary.on_finish_iterate(start, rows);
+            for typed in &node.typed {
+                typed.take_warnings(warnings);
+                if let Some(error) = typed.take_error() {
+                    *status = Err(error);
+                }
+            }
+            #[cfg(feature = "testexport")]
+            if let Some(watch) = &node.observer {
+                watch.lock().unwrap().finishes +=
+                    usize::from(matches!(status, Ok(BatchExecIsDrain::Drain)));
+            }
+        }
+    }
+
+    pub(crate) fn collect(&mut self, dest: &mut ExecuteStats) {
+        self.summary.collect(&mut dest.summary_per_executor);
+        for node in &mut self.nodes {
+            node.summary.collect(&mut dest.summary_per_executor);
+        }
+    }
+}
