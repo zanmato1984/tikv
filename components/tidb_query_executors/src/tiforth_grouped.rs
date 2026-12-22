@@ -298,6 +298,7 @@ impl InputProjection {
 
 pub(crate) struct BlockingPlan {
     output: Vec<FieldType>,
+    declared_output: Arc<Schema>,
     first: InputProjection,
     arguments: Option<Box<InputProjection>>,
     input: Arc<Input>,
@@ -308,6 +309,12 @@ pub(crate) struct BlockingPlan {
 }
 
 impl BlockingPlan {
+    fn output_columns(&self, page: &RecordBatch) -> Result<LazyBatchColumnVec> {
+        tiforth_types::check_declared_at(&self.declared_output, page, 0..page.num_rows())
+            .map_err(diagnostic)?;
+        crate::tiforth_projection::output_columns(page, &self.output)
+    }
+
     fn projection(
         inputs: &BoundInputs,
         memory: &HostMemory,
@@ -320,16 +327,20 @@ impl BlockingPlan {
             .enumerate()
             .map(|(i, b)| (format!("input_{}", offset + i), b.clone()))
             .collect::<Vec<_>>();
-        let projection: Projection =
-            Projection::build_bound(&outputs, inputs.logical_schema(&fields)?, memory.clone(), 0)
-                .map_err(diagnostic)?
-                .with_output_effect_order(tiforth_expression::OutputEffectOrder::RowMajor)
-                .with_config(
-                    ExpressionConfig::default()
-                        .context(inputs.statement())
-                        .diagnostics(inputs.reporter()),
-                )
-                .map_err(diagnostic)?;
+        let projection: Projection = Projection::build_bound_for_fragment(
+            &outputs,
+            inputs.logical_schema(&fields)?,
+            memory.clone(),
+            0,
+        )
+        .map_err(diagnostic)?
+        .with_output_effect_order(tiforth_expression::OutputEffectOrder::RowMajor)
+        .with_config(
+            ExpressionConfig::default()
+                .context(inputs.statement())
+                .diagnostics(inputs.reporter()),
+        )
+        .map_err(diagnostic)?;
         let schema = Arc::new(
             Projection::<tiforth_operator::TiForthTypes>::bound_output_schema(&outputs)
                 .map_err(diagnostic)?,
@@ -404,8 +415,8 @@ impl BlockingPlan {
                 },
             })
             .collect();
-        let bound = TopN::bind_plan(
-            schema.clone(),
+        let bound = TopN::bind_plan_with_source_validity(
+            schema,
             OrderPlan {
                 order,
                 output: (0..native.len()).collect(),
@@ -416,11 +427,12 @@ impl BlockingPlan {
             tasks,
         )
         .map_err(diagnostic)?;
+        let declared_output = host_output_schema(bound.output_schema(), native)?;
         let input = Arc::new(Input::new(
             bound.input_tasks(),
             false,
             memory.clone(),
-            schema,
+            bound.input_schema().clone(),
         ));
         let reader = input.clone();
         let sink = bound.sink::<HashAggTypes>(memory);
@@ -429,6 +441,7 @@ impl BlockingPlan {
         });
         Ok(Binding::Bound(Self {
             output: native.to_vec(),
+            declared_output,
             first: InputProjection::new(inputs, projection),
             arguments: None,
             input,
@@ -527,7 +540,7 @@ impl BlockingPlan {
         if config.paging_size.is_some() || config.max_keys_read.is_some() {
             shape.route = HashAggRoute::ResidentWithProgress;
         }
-        let bound = HashAgg::bind(
+        let bound = HashAgg::bind_with_native_source_validity(
             schema.clone(),
             logical,
             plan,
@@ -536,6 +549,7 @@ impl BlockingPlan {
             NonZeroUsize::new(BATCH_MAX_SIZE).unwrap(),
         )
         .map_err(diagnostic)?;
+        let declared_output = host_output_schema(bound.output_schema(), &output)?;
         let input = Arc::new(Input::new(tasks, false, memory.clone(), schema));
         let reader = input.clone();
         let (sink, progress) = if shape.route == HashAggRoute::ResidentWithProgress {
@@ -554,6 +568,7 @@ impl BlockingPlan {
         });
         Ok(Binding::Bound(Self {
             output,
+            declared_output,
             first: InputProjection::new(keys, key_projection),
             arguments: arguments
                 .zip(arg_projection)
@@ -616,8 +631,12 @@ impl BlockingPlan {
                         .chain(rest.columns())
                         .cloned()
                         .collect();
-                    let page = RecordBatch::try_new(self.input.schema.clone(), arrays)
-                        .map_err(diagnostic)?;
+                    let page = tiforth_types::record_batch_with_source_validity(
+                        &self.input.schema,
+                        arrays,
+                        first.num_rows(),
+                    )
+                    .map_err(diagnostic)?;
                     return Ok(Some(Arc::new(page)));
                 }
             }
@@ -631,10 +650,35 @@ impl BlockingPlan {
                     ExecutorName::batch_top_n,
                     (rows.len() as u64).saturating_mul(*work_per_row),
                 );
+                let page = first
+                    .with_schema(self.input.schema.clone())
+                    .map_err(diagnostic)?;
+                return Ok(Some(Arc::new(page)));
             }
         }
         Ok(Some(Arc::new(first)))
     }
+}
+
+fn with_field_nullability(schema: &Schema, nullable: impl Fn(usize) -> bool) -> Arc<Schema> {
+    Arc::new(Schema::new_with_metadata(
+        schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(slot, field)| field.as_ref().clone().with_nullable(nullable(slot)))
+            .collect::<Vec<_>>(),
+        schema.metadata().clone(),
+    ))
+}
+
+fn host_output_schema(physical: &Schema, output: &[FieldType]) -> Result<Arc<Schema>> {
+    if physical.fields().len() != output.len() {
+        return Err(diagnostic("unexpected blocking result count"));
+    }
+    Ok(with_field_nullability(physical, |slot| {
+        crate::tiforth_field::wire(&output[slot]).declared_nullable()
+    }))
 }
 
 pub(crate) struct BlockingExec<Src: BatchExecutor> {
@@ -709,7 +753,7 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                         .map_err(|_| crate::tiforth_memory::quota_error())?;
                 }
             }
-            let mut values = crate::tiforth_projection::output_columns(&page, &self.plan.output)?;
+            let mut values = self.plan.output_columns(&page)?;
             if result.columns_len() == 0 {
                 result = if count == expected {
                     values
@@ -742,10 +786,7 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         let waiter = match step {
             Step::Input(waiter) => waiter,
             Step::Output(Some(page)) => {
-                return Ok((
-                    crate::tiforth_projection::output_columns(&page, &self.plan.output)?,
-                    BatchExecIsDrain::Remain,
-                ));
+                return Ok((self.plan.output_columns(&page)?, BatchExecIsDrain::Remain));
             }
             Step::Output(None) => {
                 return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain));

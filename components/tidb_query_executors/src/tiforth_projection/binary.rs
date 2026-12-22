@@ -171,6 +171,7 @@ impl Shape {
         literal: Vec<u8>,
         schema: LogicalSchema<'_>,
         memory: HostMemory,
+        output_nullable: bool,
     ) -> Result<ProductProjection<T>> {
         locate_projection(
             self.call.clone(),
@@ -179,6 +180,7 @@ impl Shape {
             schema,
             memory,
             ExpressionSchedule::default(),
+            output_nullable,
         )
         .map_err(diagnostic)
     }
@@ -193,6 +195,7 @@ pub(crate) fn locate_projection<T>(
     schema: LogicalSchema<'_>,
     memory: HostMemory,
     schedule: ExpressionSchedule,
+    output_nullable: bool,
 ) -> std::result::Result<ProductProjection<T>, String> {
     let needle = BoundExpression::runtime_input(RuntimeInputKind::Parameter, 0, needle)
         .map_err(|e| format!("{e:?}"))?;
@@ -202,9 +205,15 @@ pub(crate) fn locate_projection<T>(
     let config = ExpressionConfig::default()
         .bindings(vec![Scalar::OwnedBytes(literal.into())], Vec::new())
         .schedule(schedule);
-    ProductProjection::build_bound(&[("out_0".to_owned(), locate)], schema, memory, 0)
-        .and_then(|pipe| pipe.with_config(config))
-        .map_err(|e| e.to_string())
+    ProductProjection::build_bound(
+        &[("out_0".to_owned(), locate)],
+        schema,
+        memory,
+        0,
+        &[output_nullable],
+    )
+    .and_then(|pipe| pipe.with_config(config))
+    .map_err(|e| e.to_string())
 }
 
 impl BinaryLocate {
@@ -285,7 +294,12 @@ impl BinaryLocate {
         let schema = LogicalSchema::new(&fields).map_err(diagnostic)?;
         let literal = call.mut_children()[0].take_val();
         let memory = quota.into().host();
-        let pipe = shape.bind(literal, schema, memory.clone())?;
+        let pipe = shape.bind(
+            literal,
+            schema,
+            memory.clone(),
+            wire(call.get_field_type()).declared_nullable(),
+        )?;
         Ok(Plan {
             input: shape.input.clone(),
             slots: vec![self.slot],
