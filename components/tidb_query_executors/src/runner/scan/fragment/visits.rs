@@ -1,0 +1,247 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! Real operators on a batch handed over by a native child. The order in
+//! which rows are visited need not be the physical order of the columns.
+use tidb_query_datatype::codec::{batch::LazyBatchColumnVec, data_type::VectorValue};
+
+use super::*;
+use crate::{tiforth_stream::linear::Builder, util::mock_executor::MockExecutor};
+
+struct Case {
+    id: &'static str,
+    physical: Vec<[Option<i64>; 2]>,
+    visits: Vec<usize>,
+    add: bool,
+    limit: Option<usize>,
+    native_limit: bool,
+}
+
+impl Case {
+    fn run(&self) -> (Vec<Datum>, Option<String>) {
+        let fields = vec![field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::empty()); 2];
+        let config = Arc::new(EvalConfig::default());
+        let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+        let plus = |slot, n| {
+            let mut expr = call(ScalarFuncSig::PlusInt, column(slot, &fields), literal(n));
+            expr.mut_field_type().set_flen(20);
+            expr
+        };
+        let filter = selection(vec![call(ScalarFuncSig::GtInt, plus(1, 1), literal(0))]);
+        let second = if self.add {
+            plus(0, 17)
+        } else {
+            call(ScalarFuncSig::LtInt, column(0, &fields), literal(64))
+        };
+        let projection = project(vec![column(0, &fields), second]);
+        let output_id = format!("{}-project", self.id);
+        let watch = observe(self.id);
+        let output = observe(&output_id);
+        let quota = Arc::new(MemoryQuota::new(1 << 20));
+        let memory = OperatorMemory::from(quota.clone());
+        let values = |i: usize| {
+            VectorValue::Int(
+                self.physical
+                    .iter()
+                    .map(|row| row[i])
+                    .collect::<Vec<_>>()
+                    .into(),
+            )
+        };
+        let source = MockExecutor::new(
+            fields.clone(),
+            vec![BatchExecuteResult {
+                physical_columns: LazyBatchColumnVec::from(vec![values(0), values(1)]),
+                logical_rows: self.visits.clone(),
+                warnings: EvalWarnings::default(),
+                is_drained: Ok(BatchExecIsDrain::Drain),
+            }],
+        );
+        let mut builder = Builder::new(
+            &fields,
+            config.clone(),
+            memory.host(),
+            NonZeroUsize::new(2).unwrap(),
+        );
+        let binding = builder
+            .selection(
+                1,
+                self.id,
+                filter.get_selection(),
+                config.clone(),
+                &settings,
+            )
+            .unwrap();
+        assert!(matches!(binding, Binding::Bound(())));
+        let plan = crate::tiforth_projection::Plan::bind_for_runner(
+            projection.get_projection(),
+            &fields,
+            memory,
+            config.clone(),
+            &settings,
+            &output_id,
+        )
+        .unwrap()
+        .into_option()
+        .expect("bind the computed projection");
+        builder.projection(2, &output_id, plan);
+        if let Some(n) = self.limit {
+            if !self.native_limit {
+                builder.limit(3, "limit-visits", n as u64, false);
+            }
+        }
+        let capture = RouteCapture::new(self.id.into(), "after-cut".into());
+        let routes = Routes::new(true, Some(capture.clone()));
+        let stream = builder.finish(source, None, &routes).unwrap();
+        let opened = capture.take();
+        let width = if self.limit.is_some() && !self.native_limit {
+            3
+        } else {
+            2
+        };
+        assert_eq!(opened.len(), width);
+        for (i, route) in opened.iter().enumerate() {
+            assert_eq!(route["engine"], "tiforth");
+            assert_eq!(route["plan_id"], format!("after-cut/{}", i + 1));
+            if i + 1 < width {
+                assert_eq!(route["folded_into"], format!("after-cut/{width}"));
+            } else {
+                assert!(route.get("folded_into").is_none());
+            }
+        }
+        let schema = stream.schema().to_vec();
+        let mut result = if self.native_limit {
+            let mut native =
+                crate::BatchLimitExecutor::new(stream, self.limit.unwrap(), false).unwrap();
+            block_on(native.next_batch(128))
+        } else {
+            let mut stream = stream;
+            block_on(stream.next_batch(128))
+        };
+        assert_eq!(quota.in_use(), 0);
+        let mut encoded = Vec::new();
+        if !result.logical_rows.is_empty() {
+            result
+                .physical_columns
+                .encode(
+                    &result.logical_rows,
+                    &[0, 1],
+                    &schema,
+                    &mut encoded,
+                    &mut EvalContext::default(),
+                )
+                .unwrap();
+        }
+        let rows = prefix_chunks(&[encoded]);
+        let error = match result.is_drained {
+            Ok(BatchExecIsDrain::Drain) => None,
+            Err(err) => {
+                let ErrorInner::Evaluate(e) = *err.0 else {
+                    panic!("expected a SQL error")
+                };
+                assert_eq!(e.code(), 1690);
+                Some(e.to_string())
+            }
+            other => panic!("expected one terminal batch, got {other:?}"),
+        };
+        let filter_trace = watch.trace.lock().unwrap();
+        let output_trace = output.trace.lock().unwrap();
+        assert_eq!(filter_trace.child_demands, [128]);
+        if !self.add {
+            assert_eq!(filter_trace.gathers, [(2, vec![1, 0, 1])]);
+        }
+        assert_eq!(result.warnings.warning_cnt, 0);
+        // At a native cut the child has already reported its own error.
+        // Inside BP the satisfied Limit prevents that report altogether.
+        let reports = filter_trace
+            .sql_conditions
+            .iter()
+            .chain(&output_trace.sql_conditions)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reports.len(),
+            usize::from(error.is_some() || self.native_limit),
+            "{reports:?}"
+        );
+        if let Some(msg) = &error {
+            assert_eq!(&reports[0].4, msg);
+            assert_eq!(reports[0].2, 1690);
+            assert_eq!(reports[0].3, "22003");
+        }
+        (rows, error)
+    }
+
+    fn check(&self, expected: Vec<Datum>, delta: Option<i64>) {
+        let (rows, error) = self.run();
+        assert_eq!(
+            rows, expected,
+            "lost a visit or exposed rows beyond the first error"
+        );
+        assert_eq!(
+            error,
+            delta.map(|n| format!("BIGINT value is out of range in '(Column#0 + {n})'"))
+        );
+    }
+}
+
+#[test]
+fn native_cut_preserves_every_visit_through_filter_and_projection() {
+    for (middle, expected) in [
+        (0, vec![74, 0, 1, 1, 74, 0]),
+        (-1, vec![74, 0, 74, 0]),
+        (i64::MAX, vec![74, 0]),
+    ] {
+        let case = Case {
+            id: "gather-at-native-cut",
+            physical: vec![
+                [None, Some(i64::MAX)],
+                [Some(1), Some(middle)],
+                [None, None],
+                [None, None],
+                [Some(74), Some(0)],
+            ],
+            visits: vec![4, 1, 4],
+            add: false,
+            limit: None,
+            native_limit: false,
+        };
+        case.check(
+            expected.into_iter().map(Datum::I64).collect(),
+            (middle == i64::MAX).then_some(1),
+        );
+    }
+}
+
+#[test]
+fn only_the_first_reachable_overflow_is_reported() {
+    for (filter, projection, delta) in [(70, 66, 17), (66, 70, 1)] {
+        let mut case = Case {
+            id: "competing-overflows",
+            physical: (0..128)
+                .map(|i| {
+                    [
+                        Some(if i == projection { i64::MAX } else { i }),
+                        Some(if i == filter { i64::MAX } else { -(i % 2) }),
+                    ]
+                })
+                .collect(),
+            visits: (0..128).collect(),
+            add: true,
+            limit: None,
+            native_limit: false,
+        };
+        let before = || {
+            (0..66)
+                .step_by(2)
+                .flat_map(|i| [Datum::I64(i), Datum::I64(i + 17)])
+                .collect()
+        };
+        case.check(before(), Some(delta));
+        for native in [false, true] {
+            case.native_limit = native;
+            for n in [33, 34] {
+                case.limit = Some(n);
+                case.check(before(), (n == 34).then_some(delta));
+            }
+        }
+    }
+}

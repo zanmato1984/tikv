@@ -317,9 +317,23 @@
 ## Max time to handle Coprocessor requests before timeout.
 # end-point-request-max-handle-duration = "60s"
 
-## Memory usage limit for TiKV handling coprocessor requests.
+## Admission limit for coprocessor requests and their read-pool futures.
 ## By default, it will be set to 12.5% of the available memory of TiKV.
 # end-point-memory-quota = "0B"
+
+## Limit for TiForth operator allocations across requests on this endpoint.
+## Defaults independently to 12.5% of available memory, at least 500 MiB.
+## Both quotas may be in use at the same time. Changes apply to new charges.
+## An explicit zero denies all nonempty charges. When a charge fails, TiKV
+## returns code 8001 in SelectResponse.Error. TiDB may translate this
+## code for the client. There is no region-busy retry or native fallback.
+# end-point-tiforth-memory-quota = "500MiB"
+
+## One routing switch per endpoint. False selects native execution.
+# end-point-enable-tiforth = true
+## Number of TiForth tasks per coprocessor request (1 to 16). The tasks are
+## polled inline in the request's own future; a paged request uses one task.
+# end-point-tiforth-task-count = 1
 
 ## Maximum number of concurrently running background-limited Analyze tasks.
 ## Leave unset (or set to 0) to share the ordinary coprocessor semaphore.
