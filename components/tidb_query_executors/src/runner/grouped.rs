@@ -1,0 +1,656 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! A completed scan batch is indivisible even if it crosses a page boundary.
+use super::*;
+
+fn grouped(fields: &[FieldType], keys: &[usize], calls: Vec<Expr>) -> DagRequest {
+    let mut agg = Executor::default();
+    agg.set_tp(ExecType::TypeAggregation);
+    for &key in keys {
+        agg.mut_aggregation()
+            .mut_group_by()
+            .push(column(key, fields));
+    }
+    let width = (keys.len() + calls.len()) as u32;
+    agg.mut_aggregation().set_agg_func(calls.into());
+    let mut request = dag(vec![scan(fields), agg], (0..width).collect());
+    request.set_flags(482);
+    request
+}
+
+fn count(arg: Expr) -> Expr {
+    let mut count = Expr::default();
+    count.set_tp(ExprType::Count);
+    count.set_field_type(field(
+        FieldTypeTp::LongLong,
+        20,
+        FieldTypeFlag::UNSIGNED.bits(),
+    ));
+    count.mut_children().push(arg);
+    count.set_agg_func_mode(tipb::AggFunctionMode::Partial1Mode);
+    count
+}
+
+struct Reply {
+    rows: Vec<Value>,
+    range: Option<tidb_query_common::storage::IntervalRange>,
+    scanned: i64,
+    routes: Vec<Value>,
+}
+
+fn forwards(exec: &Executor, page: Option<u64>) -> bool {
+    exec.get_tp() == ExecType::TypeTopN
+        && page.is_some_and(|size| size < exec.get_top_n().get_limit())
+}
+
+fn execute(
+    request: &DagRequest,
+    store: &FixtureStorage,
+    range: &KeyRange,
+    page: Option<u64>,
+    keys: Option<u64>,
+    enabled: bool,
+) -> Reply {
+    let reply = run_page(request, store, range, page, keys, enabled);
+    let routes = &reply.routes;
+    let last = routes.last().unwrap();
+    let bypass = forwards(request.get_executors().last().unwrap(), page);
+    assert_eq!(
+        last["engine"],
+        if bypass {
+            "host"
+        } else if !enabled {
+            "native"
+        } else {
+            "tiforth"
+        },
+        "{routes:?}"
+    );
+    reply
+}
+
+type PageResult = tidb_query_common::Result<(
+    SelectResponse,
+    Option<tidb_query_common::storage::IntervalRange>,
+)>;
+
+fn submit_page(
+    request: &DagRequest,
+    store: &FixtureStorage,
+    range: &KeyRange,
+    page: Option<u64>,
+    keys: Option<u64>,
+    enabled: bool,
+) -> (PageResult, Vec<Value>) {
+    let capture = RouteCapture::new("group:1".into(), "dag".into());
+    let quota = Arc::new(MemoryQuota::new(64 << 20));
+    let opts = TiforthOptions {
+        quota: enabled.then(|| quota.clone()),
+        capture: Some(capture.clone()),
+        task_count: NonZeroUsize::new(4).unwrap(),
+    };
+    let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
+        request.clone(),
+        vec![range.clone()],
+        store.clone(),
+        StubAccessor::none(),
+        Deadline::from_now(Duration::from_secs(300)),
+        1024,
+        false,
+        page,
+        keys,
+        None,
+        Arc::new(QuotaLimiter::default()),
+        opts,
+    )
+    .unwrap();
+    let result = block_on(runner.handle_request());
+    drop(runner);
+    assert_eq!(quota.in_use(), 0);
+    (result, capture.take())
+}
+
+fn run_page(
+    request: &DagRequest,
+    store: &FixtureStorage,
+    range: &KeyRange,
+    page: Option<u64>,
+    keys: Option<u64>,
+    enabled: bool,
+) -> Reply {
+    let (result, routes) = submit_page(request, store, range, page, keys, enabled);
+    let (response, range) = result.unwrap();
+    assert!(!response.has_error());
+    assert_eq!(response.get_warning_count(), 0);
+    let last = routes.last().unwrap();
+    let last_exec = request.get_executors().last().unwrap();
+    assert_eq!(last["operator"], format!("{:?}", last_exec.get_tp()));
+    let top = last_exec.get_tp() == ExecType::TypeTopN;
+    let bypass = forwards(last_exec, page);
+    let mut rows = decode(&response, request.get_output_offsets().len());
+    if bypass {
+        assert_eq!(last["plan_id"], "dag/1/page-forward");
+        assert_eq!(last["limit"], last_exec.get_top_n().get_limit());
+        assert_eq!(last["paging_size"], page.unwrap());
+        assert!(last.get("reason").is_none());
+    } else if top {
+        assert_eq!(last["plan_id"], "dag/1");
+        assert!(last.get("limit").is_none() && last.get("paging_size").is_none());
+    }
+    if top {
+        let summaries = response.get_execution_summaries();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[1].get_num_produced_rows(), rows.len() as u64);
+        if bypass {
+            assert_eq!(
+                summaries[0].get_num_iterations(),
+                summaries[1].get_num_iterations()
+            );
+            assert_eq!(
+                summaries[0].get_num_produced_rows(),
+                summaries[1].get_num_produced_rows()
+            );
+        }
+    } else {
+        rows.sort_by_cached_key(Value::to_string);
+    }
+    Reply {
+        routes,
+        rows,
+        range,
+        scanned: response.get_output_counts().iter().sum(),
+    }
+}
+
+#[test]
+fn string_group_and_first() {
+    for coll in [-45, -46] {
+        let mut key = field(FieldTypeTp::VarChar, 20, 0);
+        key.set_collate(coll);
+        key.set_charset("utf8mb4".into());
+        let fields = [key, field(FieldTypeTp::LongLong, 20, 0)];
+        let mut first = Expr::default();
+        first.set_tp(ExprType::First);
+        first.set_agg_func_mode(tipb::AggFunctionMode::Partial1Mode);
+        first.set_field_type(fields[1].clone());
+        first.mut_children().push(column(1, &fields));
+        let mut representative = first.clone();
+        representative.set_field_type(fields[0].clone());
+        representative.mut_children()[0] = column(0, &fields);
+        let request = grouped(
+            &fields,
+            &[0],
+            vec![
+                count(literal(1)),
+                first,
+                representative,
+                count(column(1, &fields)),
+            ],
+        );
+        let input = vec![
+            vec![Datum::Bytes(b"A".to_vec()), Datum::Null],
+            vec![Datum::Bytes(b"a".to_vec()), Datum::I64(10)],
+            vec![Datum::Bytes(b"B".to_vec()), Datum::I64(20)],
+            vec![Datum::Bytes(b"B".to_vec()), Datum::I64(30)],
+        ];
+        let (store, range) = fixture_storage(&request, &input);
+        for page in [None, Some(128), Some(1)] {
+            let on = execute(&request, &store, &range, page, None, true);
+            let off = execute(&request, &store, &range, page, None, false);
+            assert_eq!(on.rows, off.rows);
+            assert_eq!(on.range, off.range);
+            assert_eq!(on.range.is_some(), page == Some(1));
+            assert_eq!(on.scanned, 4);
+            assert_eq!(on.rows.len(), if coll == -45 { 2 } else { 3 });
+            if coll == -45 {
+                assert!(on.rows.contains(&json!([2, null, "41", 1, "41"])));
+            }
+        }
+    }
+}
+
+#[test]
+fn whole_batch_before_resume() {
+    let fields = [field(FieldTypeTp::LongLong, 20, 0)];
+    let request = grouped(&fields, &[0], vec![count(literal(1))]);
+    let input = (0..2049).map(|i| vec![Datum::I64(i)]).collect::<Vec<_>>();
+    let (store, range) = fixture_storage(&request, &input);
+    for page in [1, 128, 1023, 1024, 1025] {
+        let expected = if page <= 1024 { 1024 } else { 2048 };
+        let on = execute(&request, &store, &range, Some(page), None, true);
+        let off = execute(&request, &store, &range, Some(page), None, false);
+        assert_eq!(on.scanned, expected);
+        assert_eq!(on.rows.len(), expected as usize);
+        assert_eq!(on.rows, off.rows);
+        assert_eq!(on.range, off.range);
+        let mut suffix = range.clone();
+        suffix.set_start(on.range.unwrap().upper_exclusive);
+        let last = execute(&request, &store, &suffix, None, None, true);
+        assert_eq!(last.scanned, 2049 - expected);
+        assert_eq!(last.rows.len(), (2049 - expected) as usize);
+        assert!(last.range.is_none());
+        // Native may stop on an empty Remain at the key boundary (#124).
+        let budget = execute(&request, &store, &range, None, Some(page), true);
+        assert_eq!(budget.rows, on.rows);
+        assert_eq!(budget.range, off.range);
+    }
+    let (store, range) = fixture_storage(&request, &input[..1024]);
+    for page in [Some(1), None] {
+        let exact = execute(&request, &store, &range, page, Some(1024), true);
+        assert_eq!(exact.rows.len(), 1024);
+        let mut suffix = range.clone();
+        suffix.set_start(exact.range.unwrap().upper_exclusive);
+        let empty = execute(&request, &store, &suffix, page, Some(1), true);
+        assert!(empty.rows.is_empty() && empty.range.is_none());
+        assert_eq!(empty.scanned, 0);
+    }
+}
+
+#[test]
+fn distinct_and_key_only() {
+    let fields = [
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, 0),
+    ];
+    let input = [1, 2]
+        .into_iter()
+        .flat_map(|i| {
+            [10, 20, 20]
+                .into_iter()
+                .map(move |x| vec![Datum::I64(i), Datum::I64(x)])
+        })
+        .collect::<Vec<_>>();
+    let mut distinct = count(column(1, &fields));
+    distinct.set_has_distinct(true);
+    distinct.set_agg_func_mode(tipb::AggFunctionMode::CompleteMode);
+    let direct = grouped(&fields, &[0], vec![distinct]);
+    let pairs = grouped(&fields, &[0, 1], vec![]);
+    for request in [&direct, &pairs] {
+        let (store, range) = fixture_storage(request, &input);
+        for page in [None, Some(1), Some(128)] {
+            let on = execute(request, &store, &range, page, None, true);
+            let off = execute(request, &store, &range, page, None, false);
+            if request.get_executors()[1]
+                .get_aggregation()
+                .get_agg_func()
+                .is_empty()
+            {
+                assert_eq!(
+                    on.rows,
+                    vec![
+                        json!([1, 10]),
+                        json!([1, 20]),
+                        json!([2, 10]),
+                        json!([2, 20])
+                    ]
+                );
+                assert_eq!(on.rows, off.rows);
+            } else {
+                // Go counts distinct values, native ignores the modifier (#112).
+                assert_eq!(on.rows, vec![json!([2, 1]), json!([2, 2])]);
+                assert_eq!(off.rows, vec![json!([3, 1]), json!([3, 2])]);
+            }
+            assert_eq!(on.range, off.range);
+        }
+    }
+}
+
+#[test]
+fn distinct_decimal_uses_the_live_fraction_at_consumption() {
+    let decimal = |precision, scale| {
+        let mut ty = field(FieldTypeTp::NewDecimal, precision, 0);
+        ty.set_decimal(scale);
+        ty
+    };
+    let fields = [field(FieldTypeTp::LongLong, 20, 0), decimal(17, 16)];
+    let request = |arg| {
+        let mut agg = count(arg);
+        agg.set_has_distinct(true);
+        agg.set_agg_func_mode(tipb::AggFunctionMode::CompleteMode);
+        grouped(&fields, &[0], vec![agg])
+    };
+    let col = column(1, &fields);
+    let mut square = call(ScalarFuncSig::MultiplyDecimal, col.clone(), col.clone());
+    square.set_field_type(decimal(65, 30));
+    let raw = request(col);
+    let product = request(square);
+    let row = |value: &str| vec![Datum::I64(7), Datum::Dec(value.parse().unwrap())];
+    let input = vec![
+        row("0.5000000000000000"),
+        row("0.5000000000000000"),
+        vec![Datum::I64(7), Datum::Null],
+    ];
+    let (store, range) = fixture_storage(&raw, &input);
+    for page in [None, Some(128)] {
+        for request in [&raw, &product] {
+            // Native COUNT ignores the DISTINCT modifier. Go counts one value.
+            let off = execute(request, &store, &range, page, None, false);
+            let on = execute(request, &store, &range, page, None, true);
+            assert_eq!(off.rows, vec![json!([2, 7])]);
+            assert_eq!(on.rows, vec![json!([1, 7])]);
+            assert_eq!(off.range, on.range);
+        }
+    }
+
+    // A nonzero digit in the last live word makes MyDecimal.ToHashKey
+    // fail. The very same plan above succeeds until this row arrives.
+    let input = vec![row("0.0000000000000000"), row("0.0000000000000001")];
+    let (store, range) = fixture_storage(&product, &input);
+    for page in [None, Some(128)] {
+        let off = execute(&product, &store, &range, page, None, false);
+        assert_eq!(off.rows, vec![json!([2, 7])]);
+        let (result, routes) = submit_page(&product, &store, &range, page, None, true);
+        assert_eq!(routes.last().unwrap()["engine"], "tiforth", "{routes:?}");
+        let err = result.unwrap_err();
+        let tidb_query_common::error::ErrorInner::Evaluate(err) = *err.0 else {
+            panic!("expected an evaluation error")
+        };
+        let reply = crate::runner::evaluation_response(&err);
+        println!(
+            "DISTINCT_DECIMAL {}",
+            json!({
+                "dag_hex": json_datum(&Datum::Bytes(product.write_to_bytes().unwrap())),
+                "page": page,
+                "off": {"routes":off.routes,"rows":off.rows},
+                "on": {"routes":routes,"code":err.code(),"message":err.to_string(),
+                       "select_response_hex":json_datum(&Datum::Bytes(reply.write_to_bytes().unwrap()))},
+            })
+        );
+        let mut expected = SelectResponse::default();
+        expected.mut_error().set_code(8029);
+        expected.mut_error().set_msg("Bad Number".into());
+        assert_eq!(reply, expected);
+    }
+}
+
+#[test]
+fn integer_sum_and_avg_subtotals() {
+    let fields = [
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, FieldTypeFlag::UNSIGNED.bits()),
+    ];
+    let input = vec![
+        vec![Datum::I64(1), Datum::I64(i64::MIN), Datum::U64(u64::MAX)],
+        vec![Datum::I64(2), Datum::Null, Datum::Null],
+        vec![Datum::I64(1), Datum::I64(i64::MAX), Datum::U64(u64::MAX)],
+    ];
+    for mode in [
+        None,
+        Some(tipb::AggFunctionMode::CompleteMode),
+        Some(tipb::AggFunctionMode::Partial1Mode),
+    ] {
+        let subtotal = |tp, slot| {
+            let mut call = Expr::default();
+            call.set_tp(tp);
+            call.mut_field_type().set_tp(FieldTypeTp::NewDecimal as i32);
+            if let Some(mode) = mode {
+                call.set_agg_func_mode(mode);
+                call.mut_field_type().set_flen(65);
+                call.mut_field_type().set_decimal(0);
+            }
+            call.mut_children().push(column(slot, &fields));
+            call
+        };
+        let mut request = grouped(
+            &fields,
+            &[0],
+            vec![
+                subtotal(ExprType::Sum, 1),
+                subtotal(ExprType::Avg, 1),
+                subtotal(ExprType::Sum, 2),
+                subtotal(ExprType::Avg, 2),
+            ],
+        );
+        request.set_output_offsets((0..7).collect());
+        let (store, range) = fixture_storage(&request, &input);
+        for computed in [false, true] {
+            if computed {
+                let mut key = call(ScalarFuncSig::PlusInt, column(0, &fields), literal(10));
+                key.set_field_type(fields[0].clone());
+                request.mut_executors()[1].mut_aggregation().mut_group_by()[0] = key;
+            }
+            let first = if computed { 11 } else { 1 };
+            for page in [None, Some(128), Some(1)] {
+                let off = execute(&request, &store, &range, page, None, false);
+                let on = execute(&request, &store, &range, page, None, true);
+                assert_eq!(on.rows, off.rows, "{mode:?} {computed} {page:?}");
+                assert_eq!(on.range, off.range);
+                assert_eq!(on.rows.len(), 2);
+                assert!(on.rows.contains(&json!([
+                    {"decimal":"-1"}, 2, {"decimal":"-1"},
+                    {"decimal":"36893488147419103230"}, 2, {"decimal":"36893488147419103230"}, first
+                ])));
+                assert!(
+                    on.rows
+                        .contains(&json!([null, 0, null, null, 0, null, first + 1]))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_count_phase() {
+    let fields = [field(FieldTypeTp::LongLong, 20, 0)];
+    for mode in [
+        None,
+        Some(tipb::AggFunctionMode::CompleteMode),
+        Some(tipb::AggFunctionMode::Partial1Mode),
+    ] {
+        let mut call = count(column(0, &fields));
+        // DagSelect::aggr_col copies the input field onto the COUNT.
+        call.set_field_type(fields[0].clone());
+        if let Some(mode) = mode {
+            call.set_agg_func_mode(mode);
+        } else {
+            call.clear_agg_func_mode();
+        }
+        let request = grouped(&fields, &[], vec![call]);
+        for input in [
+            vec![],
+            vec![vec![Datum::Null]],
+            vec![vec![Datum::I64(5)], vec![Datum::Null], vec![Datum::I64(7)]],
+        ] {
+            let (store, range) = fixture_storage(&request, &input);
+            let off = execute(&request, &store, &range, None, None, false);
+            let on = execute(&request, &store, &range, None, None, true);
+            assert_eq!(on.rows, off.rows);
+            let expected = match input.len() {
+                0 => vec![],
+                1 => vec![json!([0])],
+                _ => vec![json!([2])],
+            };
+            assert_eq!(on.rows, expected);
+            assert_eq!(on.scanned, input.len() as i64);
+        }
+    }
+}
+
+fn ordered(fields: &[FieldType], keys: &[(usize, bool)], limit: u64) -> DagRequest {
+    let mut exec = Executor::default();
+    exec.set_tp(ExecType::TypeTopN);
+    for &(slot, desc) in keys {
+        let mut by = tipb::ByItem::default();
+        by.set_expr(column(slot, fields));
+        by.set_desc(desc);
+        exec.mut_top_n().mut_order_by().push(by);
+    }
+    exec.mut_top_n().set_limit(limit);
+    let mut request = dag(vec![scan(fields), exec], (0..fields.len() as u32).collect());
+    request.set_flags(482);
+    request
+}
+
+#[test]
+fn top_n_mixed_sort_and_payload() {
+    let mut name = field(FieldTypeTp::VarChar, 20, 0);
+    name.set_collate(-46);
+    name.set_charset("utf8mb4".into());
+    let fields = [
+        field(FieldTypeTp::LongLong, 20, 0),
+        name,
+        field(FieldTypeTp::LongLong, 20, 0),
+    ];
+    let input = vec![
+        vec![Datum::I64(2), Datum::Bytes(b"b".to_vec()), Datum::I64(10)],
+        vec![Datum::I64(3), Datum::Bytes(b"a".to_vec()), Datum::Null],
+        vec![Datum::I64(4), Datum::Null, Datum::I64(10)],
+        vec![Datum::I64(1), Datum::Bytes(b"a".to_vec()), Datum::I64(10)],
+    ];
+    for n in [0, 2, 4, 5] {
+        let request = ordered(&fields, &[(2, true), (1, false)], n);
+        let (store, range) = fixture_storage(&request, &input);
+        for page in [None, Some(128)] {
+            let off = execute(&request, &store, &range, page, None, false);
+            let on = execute(&request, &store, &range, page, None, true);
+            assert_eq!(on.rows, off.rows);
+            assert_eq!(on.scanned, if n == 0 { 0 } else { 4 });
+            let expected = [
+                json!([4, null, 10]),
+                json!([1, "61", 10]),
+                json!([2, "62", 10]),
+                json!([3, "61", null]),
+            ];
+            assert_eq!(on.rows, &expected[..(n as usize).min(input.len())]);
+        }
+    }
+}
+
+#[test]
+fn top_n_scan_and_handoff() {
+    let fields = [field(FieldTypeTp::LongLong, 20, 0)];
+    let input = (0..3073).map(|i| vec![Datum::I64(i)]).collect::<Vec<_>>();
+    for n in [5, 1025] {
+        let request = ordered(&fields, &[(0, true)], n);
+        for data in [&input[..], &input[..0]] {
+            let (store, range) = fixture_storage(&request, data);
+            for page in [None, Some(n), Some(n - 1)] {
+                let off = execute(&request, &store, &range, page, None, false);
+                let on = execute(&request, &store, &range, page, None, true);
+                assert_eq!(on.range, off.range);
+                assert_eq!(on.scanned, off.scanned);
+                assert_eq!(on.rows, off.rows);
+                if page.is_none() && !data.is_empty() {
+                    assert_eq!(on.rows.len(), n as usize);
+                    assert_eq!(on.rows[0], json!([3072]));
+                    assert_eq!(on.rows.last(), Some(&json!([3073 - n])));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn top_n_starts_sorting_when_the_page_can_hold_the_limit() {
+    const ID: &str = "top_n_growing_page";
+    let fields = [field(FieldTypeTp::LongLong, 20, 0)];
+    let mut request = ordered(&fields, &[(0, true)], 5);
+    request.mut_executors()[1].set_executor_id(ID.into());
+    let input = (0..4097).map(|i| vec![Datum::I64(i)]).collect::<Vec<_>>();
+    let (store, mut range) = fixture_storage(&request, &input);
+    let mut next = 0;
+    for size in [1, 2, 4, 8] {
+        let forward = size < 5;
+        let run = |enabled| {
+            let watch = crate::tiforth_projection_test::observe(ID);
+            let reply = execute(&request, &store, &range, Some(size), None, enabled);
+            let trace = watch.trace.lock().unwrap();
+            assert_eq!(trace.native, usize::from(!forward && !enabled));
+            if !forward && enabled {
+                assert_eq!(trace.opens, ["top_n"]);
+            } else {
+                assert!(trace.opens.is_empty());
+            }
+            for route in &reply.routes {
+                eprintln!("TOP_N_PAGE {route}");
+            }
+            reply
+        };
+        let off = run(false);
+        let on = run(true);
+        assert_eq!(on.range, off.range);
+        assert_eq!(on.scanned, off.scanned);
+        assert_eq!(on.rows, off.rows);
+        if forward {
+            // The page budget never truncates a physical scan batch.
+            assert!(on.scanned >= size as i64);
+            let end = next + on.scanned;
+            assert_eq!(on.rows, (next..end).map(|i| json!([i])).collect::<Vec<_>>());
+            next = end;
+            let resume = on.range.unwrap().upper_exclusive;
+            assert!(resume.as_slice() > range.get_start());
+            range.set_start(resume);
+        } else {
+            assert!(on.range.is_none());
+            assert_eq!(next + on.scanned, 4097);
+            assert_eq!(
+                on.rows,
+                (4092..4097).rev().map(|i| json!([i])).collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+#[test]
+fn top_n_computed_key_is_not_payload() {
+    let fields = [
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, 0),
+    ];
+    let mut request = ordered(&fields, &[(0, false)], 3);
+    request.mut_executors()[1].mut_top_n().mut_order_by()[0].set_expr(call(
+        PlusInt,
+        column(0, &fields),
+        column(1, &fields),
+    ));
+    let input = vec![
+        vec![Datum::I64(1), Datum::I64(4)],
+        vec![Datum::I64(3), Datum::I64(-1)],
+        vec![Datum::I64(4), Datum::Null],
+        vec![Datum::I64(2), Datum::I64(9)],
+    ];
+    let (store, range) = fixture_storage(&request, &input);
+    for page in [None, Some(128)] {
+        let on = execute(&request, &store, &range, page, None, true);
+        let off = execute(&request, &store, &range, page, None, false);
+        assert_eq!(on.rows, off.rows);
+        assert_eq!(
+            on.rows,
+            vec![json!([4, null]), json!([3, -1]), json!([1, 4])]
+        );
+    }
+}
+
+#[test]
+fn grouped_preserves_the_input_binding_refusal() {
+    let fields = [field(FieldTypeTp::LongLong, 20, 0)];
+    let mut ty = field(FieldTypeTp::VarChar, 16, 0);
+    ty.set_charset("utf8mb4".into());
+    ty.set_collate(-46);
+    let mut hex = Expr::default();
+    hex.set_tp(ExprType::ScalarFunc);
+    hex.set_sig(ScalarFuncSig::HexIntArg);
+    hex.set_field_type(ty);
+    hex.mut_children().push(column(0, &fields));
+
+    let mut key = grouped(&fields, &[0], vec![count(literal(1))]);
+    key.mut_executors()[1].mut_aggregation().mut_group_by()[0] = hex.clone();
+    let argument = grouped(&fields, &[0], vec![count(hex)]);
+    let input = [vec![Datum::I64(10)], vec![Datum::I64(10)]];
+    for request in [&key, &argument] {
+        let (store, range) = fixture_storage(request, &input);
+        for page in [None, Some(128)] {
+            let off = run_page(request, &store, &range, page, None, false);
+            let on = run_page(request, &store, &range, page, None, true);
+            assert_eq!(on.rows, off.rows);
+            assert_eq!(on.rows.len(), 1);
+            assert_eq!(on.rows[0][0], 2);
+            for (reply, why) in [(&off, "switch_off"), (&on, "unregistered:hexintarg")] {
+                let node = reply.routes.last().unwrap();
+                assert_eq!(node["engine"], "native", "{node}");
+                assert_eq!(node["reason"], why, "{node}");
+            }
+        }
+    }
+}
