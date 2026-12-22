@@ -264,7 +264,7 @@ pub(super) fn bind(
 /// The same observation of a root's Arrow page: each row's count and key
 /// (page columns 1 and 0).
 #[cfg(feature = "testexport")]
-pub(super) fn observe_arrow_handoff(
+pub(crate) fn observe_arrow_handoff(
     observer: &Option<crate::tiforth_projection_test::Observer>,
     output: &crate::tiforth_wire::ArrowOutput,
     drained: bool,

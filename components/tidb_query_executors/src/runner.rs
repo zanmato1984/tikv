@@ -696,7 +696,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
             && ed.get_limit().get_truncate_key_expr().is_empty());
         if !streaming {
             if let Some(plan) = stream.take() {
-                executor = Box::new(plan.finish(executor, chain.as_mut(), &routes)?);
+                executor = plan.finish_dag(executor, chain.as_mut(), &routes)?;
             }
         }
         // Whether this stage was offered to the direct scan chain.
@@ -764,7 +764,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                     executor
                 } else {
                     if let Some(plan) = stream.take() {
-                        executor = Box::new(plan.finish(executor, chain.as_mut(), &routes)?);
+                        executor = plan.finish_dag(executor, chain.as_mut(), &routes)?;
                     }
                     // A supported native Selection owns its fallback binding.
                     if let (Some(_), Some(statement)) = (expression_quota, &statement) {
@@ -893,7 +893,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                     executor
                 } else {
                     if let Some(plan) = stream.take() {
-                        executor = Box::new(plan.finish(executor, chain.as_mut(), &routes)?);
+                        executor = plan.finish_dag(executor, chain.as_mut(), &routes)?;
                     }
                     if let (Some(_), Some(statement)) = (expression_quota, &statement) {
                         for expr in ed.get_projection().get_exprs() {
@@ -1030,20 +1030,18 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                     {
                         watch.lock().unwrap().opens.push("grouped_count".into());
                     }
-                    let exec = plan.build(executor, quota.clone(), tasks, request_budget())?;
+                    // Hold the aggregate until the result channel is known.
+                    // Its consumers bind against its logical TiKV slots.
+                    stream = Some(crate::tiforth_stream::linear::Builder::after_count(
+                        summary_slot_index,
+                        plan,
+                        config.clone(),
+                        quota.clone(),
+                        tasks,
+                        request_budget(),
+                    ));
                     direct_stage = true;
-                    let exec = match chain
-                        .as_mut()
-                        .and_then(|c| c.replace(exec.direct_needs(), true))
-                    {
-                        Some(handle) => exec.read_direct(handle),
-                        None => exec,
-                    };
-                    {
-                        #[cfg(any(test, feature = "testexport"))]
-                        let exec = exec.with_boundary(routes.boundary(summary_slot_index));
-                        Box::new(exec.collect_summary(summary_slot_index))
-                    }
+                    executor
                 } else {
                     let grouped = match aggregate_quota.zip(statement.as_ref()) {
                         Some((quota, settings)) => {
@@ -1430,7 +1428,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
     }
 
     if let Some(plan) = stream {
-        executor = Box::new(plan.finish(executor, chain.as_mut(), &routes)?);
+        executor = plan.finish_dag(executor, chain.as_mut(), &routes)?;
     }
     if let (Some(chain), Some(scan)) = (chain, scan_schema) {
         chain.finish(&scan, root_offsets);

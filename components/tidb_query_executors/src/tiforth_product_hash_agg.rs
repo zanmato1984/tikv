@@ -36,7 +36,8 @@ use tiforth_types::{LogicalField, LogicalSchema, SqlKind, SqlType};
 use super::{Budget, Input, diagnostic};
 
 #[derive(Debug)]
-pub(super) enum Error {
+pub(crate) enum Error {
+    Stream(arrow_schema::ArrowError),
     Operator(AggregateError),
     Expression(ProgramError),
     Ordering(OrderingError),
@@ -52,6 +53,7 @@ pub(super) enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Stream(error) => error.fmt(f),
             Self::Deadline(error) => error.fmt(f),
             Self::Operator(error) => error.fmt(f),
             Self::Expression(error) => error.fmt(f),
@@ -122,7 +124,7 @@ impl From<PullError> for Error {
     }
 }
 
-pub(super) struct Types;
+pub(crate) struct Types;
 impl PipelineTypes for Types {
     type Batch = Batch;
     type Error = Error;
@@ -302,6 +304,7 @@ pub(super) async fn prepare_count(
     bound: HashAgg,
     input: Arc<Input>,
     memory: HostMemory,
+    output: Vec<SharedPipeOp<Types>>,
 ) -> Result<Channels, Error> {
     let sink = bound.sink::<Types>(memory)?;
     // The host supplies the first scan page to lane zero. Compile the feed,
@@ -309,7 +312,7 @@ pub(super) async fn prepare_count(
     // After supply every input task still runs, even on a one-page request.
     let mut first = Some(input.clone());
     let budget = input.budget.clone();
-    prepare_with(sink, input, vec![], move |group| {
+    prepare_with(sink, input, vec![], output, move |group| {
         let budget = budget.clone();
         let reader = first.take();
         async move {
@@ -373,13 +376,17 @@ pub(super) async fn prepare_projected(
     pipes: Vec<SharedPipeOp<Types>>,
 ) -> Result<Channels, Error> {
     let budget = input.budget.clone();
-    prepare_with(sink, input, pipes, move |group| run(group, budget.clone())).await
+    prepare_with(sink, input, pipes, vec![], move |group| {
+        run(group, budget.clone())
+    })
+    .await
 }
 
 async fn prepare_with<F>(
     sink: SharedSinkOp<Types>,
     input: Arc<Input>,
     pipes: Vec<SharedPipeOp<Types>>,
+    result_pipes: Vec<SharedPipeOp<Types>>,
     feed_group: impl FnMut(TaskGroup<Types>) -> F,
 ) -> Result<Channels, Error>
 where
@@ -414,5 +421,5 @@ where
         .ok_or(Error::Protocol("bound operator has no result"))?;
     // serial_cpu prepares the output source (including any TopN merge)
     // and compiles only the terminal data stage for one task.
-    Ok(vec![PipelineChannel::new(output, vec![])])
+    Ok(vec![PipelineChannel::new(output, result_pipes)])
 }

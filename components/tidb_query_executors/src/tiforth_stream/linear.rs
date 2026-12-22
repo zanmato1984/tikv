@@ -6,9 +6,11 @@
 //! input origin and error. Selection passes the full page to its parent.
 #[cfg(test)]
 mod limits;
+mod result;
 #[cfg(test)]
 mod selection;
 mod split;
+pub(crate) use result::ResultStages;
 #[cfg(test)]
 mod typed;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -220,7 +222,8 @@ impl View {
         } else {
             self.slots
                 .iter()
-                .map(|&slot| source.column(slot).clone())
+                .zip(self.fields.fields())
+                .map(|(&slot, field)| result::column(source.column(slot), field))
                 .collect()
         };
         let view = page(&self.fields, columns, source.num_rows())?;
@@ -458,6 +461,7 @@ struct Node {
 
 /// One physical binding, kept while the runner visits adjacent DAG nodes.
 pub(crate) struct Builder {
+    result: Option<Box<result::Pending>>,
     fields: Vec<FieldType>,
     imports: SourceColumns,
     layouts: Vec<FieldRef>,
@@ -480,6 +484,7 @@ impl Builder {
         tasks: NonZeroUsize,
     ) -> Self {
         Self {
+            result: None,
             fields: fields.to_vec(),
             imports: SourceColumns {
                 slots: Vec::new(),
@@ -510,6 +515,10 @@ impl Builder {
                 if let Some(mapping) = &self.aliases {
                     *slot = mapping[position];
                 }
+                if let Some(result) = &self.result {
+                    *slot = result.physical(*slot);
+                    continue;
+                }
                 let at =
                     self.imports
                         .slots
@@ -533,7 +542,7 @@ impl Builder {
             fields,
             slots,
             reads: None,
-            source: (!self.projected).then(|| self.source.clone()),
+            source: (!self.projected && self.result.is_none()).then(|| self.source.clone()),
         }
     }
 
