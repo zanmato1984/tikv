@@ -60,6 +60,10 @@ impl<Src: BatchExecutor> BatchProjectionExecutor<Src> {
 
     #[cfg(test)]
     pub fn new_for_test(src: Src, exprs: Vec<RpnExpression>) -> Self {
+        Self::from_rpn(EvalContext::default(), src, exprs)
+    }
+
+    pub(crate) fn from_rpn(context: EvalContext, src: Src, exprs: Vec<RpnExpression>) -> Self {
         let schema = get_schema_from_exprs(src.schema(), &exprs);
         let exprs_len = exprs.len();
         let mut no_dup_column_ref_only = true;
@@ -79,7 +83,7 @@ impl<Src: BatchExecutor> BatchProjectionExecutor<Src> {
             }
         }
         Self {
-            context: EvalContext::default(),
+            context,
             src,
             schema,
             exprs,
@@ -89,86 +93,30 @@ impl<Src: BatchExecutor> BatchProjectionExecutor<Src> {
     }
 
     pub fn new(config: Arc<EvalConfig>, src: Src, exprs_def: Vec<Expr>) -> Result<Self> {
-        let exprs_len = exprs_def.len();
-        let mut exprs = Vec::with_capacity(exprs_len);
         let mut ctx = EvalContext::new(config);
-        let mut no_dup_column_ref_only = true;
-        let mut column_offset_set = HashSet::with_capacity(exprs_len);
-        let mut column_offset_vec = Vec::with_capacity(exprs_len);
-        for def in exprs_def {
-            let rpn_expression =
-                RpnExpressionBuilder::build_from_expr_tree(def, &mut ctx, src.schema().len())?;
-            if no_dup_column_ref_only && rpn_expression.len() == 1 {
-                check_column_ref(
-                    &rpn_expression,
-                    &mut column_offset_set,
-                    &mut no_dup_column_ref_only,
-                    &mut column_offset_vec,
-                );
-            } else {
-                no_dup_column_ref_only = false;
-            }
-            exprs.push(rpn_expression);
-        }
-        let schema = get_schema_from_exprs(src.schema(), &exprs);
-
-        Ok(Self {
-            context: ctx,
-            src,
-            schema,
-            exprs,
-            no_dup_column_ref_only,
-            column_offsets: column_offset_vec,
-        })
-    }
-}
-
-// check_column_ref checks whether the RpnExpression contains only one column
-// reference and no duplicate column references
-fn check_column_ref(
-    rpn_expression: &RpnExpression,
-    column_offset_set: &mut HashSet<usize>,
-    no_dup_column_ref_only: &mut bool,
-    column_offset_vec: &mut Vec<usize>,
-) {
-    match rpn_expression[0] {
-        RpnExpressionNode::ColumnRef { offset, .. } => {
-            if !column_offset_set.insert(offset) {
-                *no_dup_column_ref_only = false;
-            } else {
-                column_offset_vec.push(offset);
-            }
-        }
-        _ => {
-            *no_dup_column_ref_only = false;
-        }
-    }
-}
-
-#[async_trait]
-impl<Src: BatchExecutor> BatchExecutor for BatchProjectionExecutor<Src> {
-    type StorageStats = Src::StorageStats;
-
-    #[inline]
-    fn schema(&self) -> &[FieldType] {
-        &self.schema
+        let exprs = exprs_def
+            .into_iter()
+            .map(|def| {
+                RpnExpressionBuilder::build_from_expr_tree(def, &mut ctx, src.schema().len())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self::from_rpn(ctx, src, exprs))
     }
 
     #[inline]
-    fn intermediate_schema(&self, index: usize) -> Result<&[FieldType]> {
-        self.src.intermediate_schema(index)
-    }
-
-    #[inline]
-    fn consume_and_fill_intermediate_results(
+    pub(crate) async fn next_batch_with_input_rows(
         &mut self,
-        results: &mut [Vec<BatchExecuteResult>],
-    ) -> Result<()> {
-        self.src.consume_and_fill_intermediate_results(results)
+        scan_rows: usize,
+        on_input: impl FnMut(usize) + Send,
+    ) -> BatchExecuteResult {
+        self.project_batch(scan_rows, Some(on_input)).await
     }
 
-    #[inline]
-    async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
+    async fn project_batch(
+        &mut self,
+        scan_rows: usize,
+        mut on_input: Option<impl FnMut(usize) + Send>,
+    ) -> BatchExecuteResult {
         let mut src_result = self.src.next_batch(scan_rows).await;
         let child_schema = self.src.schema();
         let mut eval_result = Vec::with_capacity(self.schema().len());
@@ -183,8 +131,11 @@ impl<Src: BatchExecutor> BatchExecutor for BatchProjectionExecutor<Src> {
         let mut new_extra_common_keys = None;
 
         if is_drained.is_ok() && logical_len != 0 {
+            if let Some(on_input) = &mut on_input {
+                on_input(logical_len);
+            }
             if self.no_dup_column_ref_only {
-                for offset in self.column_offsets.iter() {
+                for offset in &self.column_offsets {
                     // Little trick here, we push a None column to the end of the physical columns,
                     // and then swap it with the offset column and then remove
                     // the end column, this is to avoid the overhead of moving all the columns after
@@ -248,6 +199,56 @@ impl<Src: BatchExecutor> BatchExecutor for BatchProjectionExecutor<Src> {
             is_drained,
             warnings,
         }
+    }
+}
+
+// check_column_ref checks whether the RpnExpression contains only one column
+// reference and no duplicate column references
+fn check_column_ref(
+    rpn_expression: &RpnExpression,
+    column_offset_set: &mut HashSet<usize>,
+    no_dup_column_ref_only: &mut bool,
+    column_offset_vec: &mut Vec<usize>,
+) {
+    match rpn_expression[0] {
+        RpnExpressionNode::ColumnRef { offset, .. } => {
+            if !column_offset_set.insert(offset) {
+                *no_dup_column_ref_only = false;
+            } else {
+                column_offset_vec.push(offset);
+            }
+        }
+        _ => {
+            *no_dup_column_ref_only = false;
+        }
+    }
+}
+
+#[async_trait]
+impl<Src: BatchExecutor> BatchExecutor for BatchProjectionExecutor<Src> {
+    type StorageStats = Src::StorageStats;
+
+    #[inline]
+    fn schema(&self) -> &[FieldType] {
+        &self.schema
+    }
+
+    #[inline]
+    fn intermediate_schema(&self, index: usize) -> Result<&[FieldType]> {
+        self.src.intermediate_schema(index)
+    }
+
+    #[inline]
+    fn consume_and_fill_intermediate_results(
+        &mut self,
+        results: &mut [Vec<BatchExecuteResult>],
+    ) -> Result<()> {
+        self.src.consume_and_fill_intermediate_results(results)
+    }
+
+    #[inline]
+    async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
+        self.project_batch(scan_rows, None::<fn(usize)>).await
     }
 
     #[inline]
