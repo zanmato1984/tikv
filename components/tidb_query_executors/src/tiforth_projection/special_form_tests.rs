@@ -223,9 +223,10 @@ fn check_real_overflow(
     tag: &str,
     expression: Expr,
     values: &[f64],
-    expected: String,
+    native_message: String,
+    go_expression: &str,
     operator: &[u8],
-) -> Vec<u8> {
+) {
     use tidb_query_common::error::ErrorInner;
 
     let fields = vec![field(FieldTypeTp::Double, false); values.len()];
@@ -236,7 +237,13 @@ fn check_real_overflow(
             .collect()
     };
     let (native, routed, observer) = both(vec![expression], &fields, columns, tag);
-    for (side, result) in [("native", native), ("TiForth", routed)] {
+    // The native executor prints evaluated values. Go reports the SQL
+    // expression, including nested calls and the original literal scale.
+    let go_message = format!("DOUBLE value is out of range in '{go_expression}'");
+    for (side, result, expected) in [
+        ("native", native, &native_message),
+        ("TiForth", routed, &go_message),
+    ] {
         assert!(result.logical_rows.is_empty());
         assert_eq!(result.warnings.warning_cnt, 0);
         let error = result.is_drained.unwrap_err();
@@ -244,7 +251,7 @@ fn check_real_overflow(
             panic!("expected a SQL error: {error:?}");
         };
         assert_eq!(error.code(), 1690);
-        assert_eq!(error.to_string(), expected, "{side}");
+        assert_eq!(&error.to_string(), expected, "{side}");
     }
     let trace = observer.trace.lock().unwrap();
     assert_eq!(trace.opens, ["projection"]);
@@ -255,13 +262,13 @@ fn check_real_overflow(
         (level.as_str(), *code, state.as_str()),
         ("Error", 1690, "22003")
     );
-    assert_eq!(message, &expected);
+    assert_eq!(message, &go_message);
+    assert_eq!(args[1], go_expression.as_bytes());
     assert_eq!(args[2], operator);
-    args[1].clone()
 }
 
 #[test]
-fn real_addition_reports_native_values_even_for_a_nested_product() {
+fn real_addition_reports_the_nested_go_expression() {
     let double = field(FieldTypeTp::Double, false);
     let product = call(
         ScalarFuncSig::MultiplyReal,
@@ -280,12 +287,13 @@ fn real_addition_reports_native_values_even_for_a_nested_product() {
         sum,
         &[lhs / 2.0, 2.0, rhs],
         format!("DOUBLE value is out of range in '({lhs} + {rhs})'"),
+        "(sig_*expression.builtinarithmeticmultiplyrealsig(Column#0, Column#0) + Column#0)",
         b"+",
     );
 }
 
 #[test]
-fn real_multiply_reports_native_values() {
+fn real_multiply_reports_the_go_expression() {
     let double = field(FieldTypeTp::Double, false);
     let product = call(
         ScalarFuncSig::MultiplyReal,
@@ -298,12 +306,13 @@ fn real_multiply_reports_native_values() {
         product,
         &[lhs, 2.0],
         format!("REAL value is out of range in '({lhs} * 2)'"),
+        "(Column#0 * Column#0)",
         b"*",
     );
 }
 
 #[test]
-fn nested_real_multiply_reports_native_values_and_preserves_the_go_expression() {
+fn nested_real_multiply_reports_the_go_expression_and_literal() {
     let double = field(FieldTypeTp::Double, false);
     let product = call(
         ScalarFuncSig::MultiplyReal,
@@ -318,16 +327,13 @@ fn nested_real_multiply_reports_native_values_and_preserves_the_go_expression() 
     literal.set_field_type(double.clone());
     let nested = call(ScalarFuncSig::MultiplyReal, &double, vec![product, literal]);
     let operand = 1e308_f64;
-    let expression = check_real_overflow(
+    check_real_overflow(
         "multiply-real-nested",
         nested,
         &[1.0, operand],
         format!("REAL value is out of range in '({operand} * {operand})'"),
+        "(sig_*expression.builtinarithmeticmultiplyrealsig(Column#0, Column#0) * 1e+308)",
         b"*",
-    );
-    assert_eq!(
-        expression,
-        b"(sig_*expression.builtinarithmeticmultiplyrealsig(Column#0, Column#0) * 1e+308)"
     );
 }
 

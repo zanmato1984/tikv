@@ -1797,3 +1797,54 @@ fn decimal_division_reports_overflow_from_working_columns() {
         }
     }
 }
+
+#[test]
+fn decimal_overflow_names_the_nested_product_and_the_scaled_literal() {
+    use tidb_query_common::error::ErrorInner;
+    let config = Arc::new(EvalConfig::new());
+    let lhs = decimal(64, 0);
+    let fields = vec![lhs.clone()];
+    let value = "9".repeat(64);
+    for nested in [false, true] {
+        let mut left = slot(0, &lhs);
+        if nested {
+            left = call(
+                ScalarFuncSig::MultiplyDecimal,
+                &decimal(65, 0),
+                vec![left, decimal_literal("1", &decimal(1, 0), true)],
+            );
+        }
+        let right = decimal_literal("999999999999999999.00", &decimal(20, 2), false);
+        let mut desc = Projection::default();
+        desc.set_exprs(
+            vec![call(
+                ScalarFuncSig::MultiplyDecimal,
+                &decimal(65, 2),
+                vec![left, right],
+            )]
+            .into(),
+        );
+        let batch = run_decimal_projection(
+            &desc,
+            &fields,
+            &config,
+            input(fields.clone(), vec![vector(&[Some(&value)])], 1, &config),
+            "decimal-overflow-literal",
+            1,
+        );
+        let error = batch.is_drained.unwrap_err();
+        let ErrorInner::Evaluate(error) = error.0.as_ref() else {
+            panic!("expected a DECIMAL overflow");
+        };
+        assert_eq!(error.code(), 1690);
+        let operand = if nested {
+            "sig_*expression.builtinarithmeticmultiplydecimalsig(Column#0, 1)"
+        } else {
+            "Column#0"
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("DECIMAL value is out of range in '({operand} * 999999999999999999.00)'")
+        );
+    }
+}
