@@ -2,7 +2,7 @@
 
 //! Bind the consumers of a blocking operator before installing its result
 //! source. Its BP output channel runs on one task, independent of feed lanes.
-use arrow_array::{Int64Array, types::UInt64Type};
+use arrow_array::{Array, Int64Array, UInt64Array};
 use arrow_schema::DataType;
 use tikv_util::time::Instant;
 
@@ -37,7 +37,12 @@ impl Pending {
 pub(super) fn column(array: &ArrayRef, field: &FieldRef) -> ArrayRef {
     if field.data_type() == &DataType::UInt64 {
         if let Some(input) = array.as_any().downcast_ref::<Int64Array>() {
-            return Arc::new(input.reinterpret_cast::<UInt64Type>());
+            // ScalarBuffer already describes the visible slice. Reuse
+            // both buffers, including the validity offset, without copying.
+            return Arc::new(UInt64Array::new(
+                input.values().inner().clone().into(),
+                input.nulls().cloned(),
+            ));
         }
     }
     array.clone()
