@@ -496,3 +496,4 @@ fn limit_can_settle_only_an_error_after_the_rows_it_needs() {
 }
 
 mod visits;
+mod warnings;
