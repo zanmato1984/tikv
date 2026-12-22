@@ -378,7 +378,8 @@ fn durations_round_to_their_precision() {
     let mut ctx = EvalContext::new(config.clone());
     let native = field(FieldTypeTp::Duration, 12, 2, FieldTypeFlag::empty());
     let mut cells = vec![Cell::Null];
-    for text in ["838:59:59.99", "-838:59:59.99", "-00:00:01.5", "12:34:56"] {
+    // TIME's range ends at 838:59:59 with no fraction.
+    for text in ["838:59:58.99", "-838:59:58.99", "-00:00:01.5", "12:34:56"] {
         let duration = Duration::parse(&mut ctx, text, 2).unwrap();
         cells.push(v2(&mut ctx, &native, Some(duration)));
         cells.push(value(&mut ctx, Datum::Dur(duration)));

@@ -432,7 +432,12 @@ fn assert_receipts(outcome: &Outcome, scanned: u64) {
         .collect();
     assert!(!inbound.is_empty(), "{:?}", outcome.receipts);
     assert!(inbound.iter().all(|r| r.ns > 0 && r.rows > 0 && r.bytes > 0));
-    assert_eq!(inbound.iter().map(|r| r.rows).sum::<u64>(), scanned);
+    assert_eq!(
+        inbound.iter().map(|r| r.rows).sum::<u64>(),
+        scanned,
+        "{:?}",
+        outcome.receipts
+    );
     let outbound: Vec<_> = outcome
         .receipts
         .iter()
@@ -534,11 +539,16 @@ fn limit_over_a_selection_root_keeps_the_page_prefix() {
 }
 
 /// A Projection reads every column it can output from the scan's pages.
+/// One column is projected twice: native passes a projection of distinct
+/// column references through undecoded (TypeDefault then copies v1 datums
+/// as stored), which TiForth's Projection does not do, today or here; any
+/// other projection native decodes, as TiForth does.
 #[test]
 fn projection_reads_every_type_from_scan_pages() {
     let fields = fields();
     let entries = table_entries(&fields);
-    let slots: Vec<usize> = (0..fields.len()).filter(|&slot| slot != VECTOR).collect();
+    let mut slots: Vec<usize> = (0..fields.len()).filter(|&slot| slot != VECTOR).collect();
+    slots.push(1);
     let expressions: Vec<Expr> = slots.iter().map(|&slot| column(slot, &fields)).collect();
     for encode in [EncodeType::TypeDefault, EncodeType::TypeChunk] {
         let request = dag(
@@ -654,8 +664,10 @@ fn index_range() -> KeyRange {
         let key = datum::encode_key(&mut ctx, &[edge]).unwrap();
         table::encode_index_seek_key(TABLE, INDEX, &key)
     };
+    // From NULL: `Datum::Min` encodes above it, and would skip the rows
+    // whose first index column is NULL.
     let mut range = KeyRange::default();
-    range.set_start(bound(Datum::Min));
+    range.set_start(bound(Datum::Null));
     range.set_end(bound(Datum::Max));
     range
 }
@@ -708,7 +720,9 @@ fn index_scans_hand_every_type_to_tiforth() {
 /// of an invalid width) ends the page, and a decode error in an earlier
 /// row loses to it, as native's consumer never decodes that row; a decode
 /// error alone is the datum path's (which native reports from its RPN
-/// evaluation, so only the datum error is compared).
+/// evaluation, so only the datum error is compared). The SMALLINT column
+/// is projected twice, so native evaluates (decodes) it rather than passing
+/// distinct column references through undecoded.
 #[test]
 fn scan_errors_precede_decode_errors() {
     let fields = vec![
@@ -721,9 +735,13 @@ fn scan_errors_precede_decode_errors() {
     let request = dag(
         vec![
             info,
-            project(vec![column(1, &fields), column(2, &fields)]),
+            project(vec![
+                column(1, &fields),
+                column(2, &fields),
+                column(2, &fields),
+            ]),
         ],
-        vec![0, 1],
+        vec![0, 1, 2],
         EncodeType::TypeDefault,
     );
     let mut ctx = EvalContext::default();
