@@ -405,7 +405,9 @@ mod tests {
     }
 }
 
-fn civil_time(mut time: Time, context: &mut EvalContext) -> Result<DateTimeValue> {
+/// A decoded native civil value as TiForth's civil cell: the import of a
+/// native column, and the scan's decode (`tiforth_scan`).
+pub(crate) fn civil_time(mut time: Time, context: &mut EvalContext) -> Result<DateTimeValue> {
     // A native IF may return a DATETIME(0) value under a DATETIME(6)
     // declaration. Keep the original cell tag before packing session time:
     // the native decoder has already converted TIMESTAMP from UTC.
@@ -645,7 +647,15 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
         record_decline(self.id, decline);
     }
 
-    fn on_bound(&mut self, _: &'a Expr, bound: &NodeBinding) -> Result<()> {
+    fn on_bound(&mut self, _node: &'a Expr, bound: &NodeBinding) -> Result<()> {
+        #[cfg(all(test, feature = "testexport"))]
+        if let Some(observer) = crate::tiforth_projection_test::lookup(self.id) {
+            observer
+                .lock()
+                .unwrap()
+                .resolved_calls
+                .push(_node.get_sig());
+        }
         // A call that would wait for session services stays an error.
         if bound.call.requirements().may_suspend() {
             return Err(binding_error(self.id, LocalBindError::RequiresWait));
@@ -884,9 +894,7 @@ pub(crate) struct TypedInputs {
     may_report: bool,
     warnings_only: bool,
     ordered_with_child: bool,
-    slots: Vec<usize>,
-    native: Vec<FieldType>,
-    context: EvalContext,
+    pub(crate) columns: SourceColumns,
     conditions: Arc<Mutex<Conditions>>,
     /// A paged pair's Projection: the Selection whose warnings it reports.
     selection: Option<Arc<Mutex<Conditions>>>,
@@ -995,31 +1003,73 @@ impl TypedInputs {
         }
     }
 
-    /// What each input slot needs from the scan: an integer storage read
-    /// straight from the row format, or `None` for the native column.
-    pub(crate) fn direct_needs(&self, schema: &Schema) -> Vec<(usize, Option<IntegerStorage>)> {
+    /// What each input slot needs from the scan: its column decoded into
+    /// the Arrow field this stage binds (`tiforth_scan`).
+    pub(crate) fn slots(&self) -> &[usize] {
+        &self.columns.slots
+    }
+}
+
+pub(crate) struct SourceColumns {
+    pub(crate) slots: Vec<usize>,
+    pub(crate) native: Vec<FieldType>,
+    pub(crate) context: EvalContext,
+}
+
+impl SourceColumns {
+    pub(crate) fn direct_needs(&self, schema: &Schema) -> Vec<crate::tiforth_direct::Need> {
         self.slots
             .iter()
             .enumerate()
-            .map(|(i, &slot)| {
-                (
-                    slot,
-                    IntegerStorage::from_data_type(schema.field(i).data_type()),
-                )
-            })
+            .map(|(i, &slot)| (slot, Some(schema.fields()[i].clone())))
             .collect()
+    }
+
+    /// Resolve one bound input at its evaluation point, in native RPN
+    /// order. The rows here are still in the source's physical domain.
+    pub(crate) fn activate(
+        &mut self,
+        slot: usize,
+        active: &[usize],
+        direct: Option<&mut crate::tiforth_direct::DirectPage>,
+    ) -> Result<()> {
+        if let Some(page) = direct {
+            page.activate(slot, active, &mut self.context)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bound_arrays(
+        &mut self,
+        columns: &mut LazyBatchColumnVec,
+        rows: &[usize],
+        schema: &Schema,
+        memory: &HostMemory,
+        mut direct: Option<&mut crate::tiforth_direct::DirectPage>,
+    ) -> Result<Vec<ArrayRef>> {
+        let mut result = Vec::with_capacity(self.slots.len());
+        for i in 0..self.slots.len() {
+            self.activate(self.slots[i], rows, direct.as_deref_mut())?;
+            result.push(self.array(i, columns, rows, schema, memory, direct.as_deref())?);
+        }
+        Ok(result)
     }
 
     /// Lazy decoding replaces every unrequested physical value with NULL.
     /// Decode the union of the predicate pages before the first page reads
     /// a lazy column. Integers read raw datums without changing the column.
+    /// A column the scan decoded (`direct`) has no native value to decode.
     pub(crate) fn decode_selection_batch(
         &mut self,
         columns: &mut LazyBatchColumnVec,
         rows: &[usize],
         schema: &Schema,
+        direct: Option<&crate::tiforth_direct::DirectPage>,
     ) -> Result<()> {
         for (i, field) in self.native.iter().enumerate() {
+            if direct.is_some_and(|page| page.has(self.slots[i])) {
+                continue;
+            }
             if IntegerStorage::from_data_type(schema.field(i).data_type()).is_none() {
                 columns[self.slots[i]].ensure_decoded(
                     &mut self.context,
@@ -1039,176 +1089,173 @@ impl TypedInputs {
         memory: &HostMemory,
         direct: Option<&crate::tiforth_direct::DirectPage>,
     ) -> Result<Vec<ArrayRef>> {
-        let mut arrays = Vec::with_capacity(self.native.len());
-        for (i, field) in self.native.iter().enumerate() {
-            let arrow = schema.field(i);
-            if let Some(array) = direct.and_then(|page| page.column(self.slots[i])) {
-                arrays.push(crate::tiforth_direct::read(
-                    array,
-                    rows,
-                    arrow.data_type(),
-                    memory,
-                )?);
-                continue;
-            }
-            let column = &mut columns[self.slots[i]];
-            let json = JsonEncoding::from_arrow_field(arrow).map_err(diagnostic)?;
-            if arrow.data_type() == &DataType::Binary && json.is_none() {
-                arrays.push(
-                    BinaryInput::new(field.clone(), self.context.cfg.clone())
-                        .read(column, rows, memory)?,
-                );
-                continue;
-            }
-            if let Some(storage) = IntegerStorage::from_data_type(arrow.data_type()) {
-                arrays.push(tiforth_types::with_integer_storage!(storage, T => {
-                    integer_input::<T>(column, rows, arrow.is_nullable(), memory)
-                })?);
-                continue;
-            }
-            column.ensure_decoded(&mut self.context, field, LogicalRows::from_slice(rows))?;
-            let LazyBatchColumn::Decoded(native) = column else {
-                return Err(diagnostic("expected decoded input"));
-            };
-            if json.is_some() {
-                let VectorValue::Json(values) = native else {
-                    return Err(diagnostic("unexpected BinaryJSON input"));
-                };
-                arrays.push(column_values::read_binary(
-                    rows,
-                    arrow.is_nullable(),
-                    memory,
-                    |row| values.get(row).map(Into::into),
-                )?);
-                continue;
-            }
-            if DecimalIntermediateLayout::from_arrow_field(arrow)
-                .map_err(diagnostic)?
-                .is_some_and(|(layout, _)| layout == DecimalIntermediateLayout::Words)
-            {
-                let VectorValue::Decimal(values) = native else {
-                    return Err(diagnostic("unexpected working DECIMAL input"));
-                };
-                arrays.push(column_values::read_decimal_intermediate(
-                    values,
-                    rows,
-                    arrow.is_nullable(),
-                    memory,
-                )?);
-                continue;
-            }
-            if matches!(
-                arrow.data_type(),
-                DataType::Decimal128(..) | DataType::Decimal256(..)
-            ) {
-                let VectorValue::Decimal(values) = native else {
-                    return Err(diagnostic("unexpected DECIMAL input"));
-                };
-                arrays.push(column_values::read_decimal(values, rows, arrow, memory)?);
-                continue;
-            }
-            if let DataType::List(item) = arrow.data_type() {
-                let VectorValue::VectorFloat32(values) = native else {
-                    return Err(diagnostic("unexpected VectorFloat32 input"));
-                };
-                arrays.push(column_values::read_vector(
-                    item,
-                    rows,
-                    arrow.is_nullable(),
-                    memory,
-                    |row| values.get(row),
-                )?);
-                continue;
-            }
-            if arrow.data_type() == &DataType::Float32 {
-                let VectorValue::Real(native) = native else {
-                    return Err(diagnostic("unexpected FLOAT input"));
-                };
-                arrays.push(column_values::read_float32(
-                    native,
-                    rows,
-                    arrow.is_nullable(),
-                    memory,
-                )?);
-                continue;
-            }
-            let mut values = ScalarLayout::<u64>::try_new(rows.len(), 0)
-                .and_then(|l| l.try_allocate(memory, INPUT))
-                .map_err(|e| diagnostic(format!("{e:?}")))?;
-            let mut validity = arrow
-                .is_nullable()
-                .then(|| {
-                    BitmapLayout::try_new(rows.len(), 0).and_then(|l| l.try_allocate(memory, VALID))
-                })
-                .transpose()
-                .map_err(|e| diagnostic(format!("{e:?}")))?;
-            let mut status = matches!(arrow.data_type(), DataType::Struct(_))
-                .then(|| {
-                    ScalarLayout::<u8>::try_new(rows.len(), 0)
-                        .and_then(|l| l.try_allocate(memory, INPUT))
-                })
-                .transpose()
-                .map_err(|e| diagnostic(format!("{e:?}")))?;
-            for (index, (&row, dest)) in rows
-                .iter()
-                .zip(values.as_mut_bytes().chunks_exact_mut(8))
-                .enumerate()
-            {
-                let value = match &*native {
-                    VectorValue::Real(v) => v.get_option_ref(row).map(|v| v.into_inner().to_bits()),
-                    VectorValue::Duration(v) => v.get_option_ref(row).map(|v| v.to_nanos() as u64),
-                    VectorValue::DateTime(v) => {
-                        if let Some(time) = v.get_option_ref(row) {
-                            let dt = civil_time(*time, &mut self.context)?;
-                            status.as_mut().unwrap().as_mut_bytes()[index] = dt.arrow_status();
-                            Some(dt.packed())
-                        } else {
-                            None
-                        }
-                    }
-                    _ => return Err(diagnostic("unexpected decoded native input type")),
-                };
-                if let Some(v) = value {
-                    dest.copy_from_slice(&v.to_ne_bytes());
-                    if let Some(map) = &mut validity {
-                        map.as_mut_bytes()[index / 8] |= 1 << (index % 8);
-                    }
-                } else if validity.is_none() {
-                    // A stored NULL under a NOT NULL declaration keeps its
-                    // validity bit; see tiforth_bigint::observed_schema.
-                    let mut map = BitmapLayout::try_new(rows.len(), 0)
-                        .and_then(|l| l.try_allocate(memory, VALID))
-                        .map_err(|e| diagnostic(format!("{e:?}")))?;
-                    for earlier in 0..index {
-                        map.as_mut_bytes()[earlier / 8] |= 1 << (earlier % 8);
-                    }
-                    validity = Some(map);
-                }
-            }
-            let nulls = validity.map(|map| NullBuffer::new(map.freeze()));
-            let data = values.freeze();
-            let array: ArrayRef = match arrow.data_type() {
-                DataType::Float64 => Arc::new(Float64Array::new(data.into_inner().into(), nulls)),
-                DataType::Duration(arrow_schema::TimeUnit::Nanosecond) => Arc::new(
-                    DurationNanosecondArray::new(data.into_inner().into(), nulls),
-                ),
-                DataType::Struct(fields) => Arc::new(StructArray::new(
-                    fields.clone(),
-                    vec![
-                        Arc::new(UInt64Array::new(data, None)),
-                        Arc::new(UInt8Array::new(status.unwrap().freeze(), None)),
-                    ],
-                    nulls,
-                )),
-                other => {
-                    return Err(diagnostic(format!(
-                        "unexpected source Arrow type {other:?}"
-                    )));
-                }
-            };
-            arrays.push(array);
+        (0..self.slots.len())
+            .map(|i| self.array(i, columns, rows, schema, memory, direct))
+            .collect()
+    }
+
+    pub(crate) fn array(
+        &mut self,
+        i: usize,
+        columns: &mut LazyBatchColumnVec,
+        rows: &[usize],
+        schema: &Schema,
+        memory: &HostMemory,
+        direct: Option<&crate::tiforth_direct::DirectPage>,
+    ) -> Result<ArrayRef> {
+        let field = &self.native[i];
+        let arrow = schema.field(i);
+        // Decoded by the scan (`tiforth_scan`).
+        if let Some(page) = direct.filter(|page| page.has(self.slots[i])) {
+            return Ok(page.read(self.slots[i], rows, arrow.data_type(), memory)?);
         }
-        Ok(arrays)
+        let column = &mut columns[self.slots[i]];
+        let json = JsonEncoding::from_arrow_field(arrow).map_err(diagnostic)?;
+        if arrow.data_type() == &DataType::Binary && json.is_none() {
+            return Ok(BinaryInput::new(field.clone(), self.context.cfg.clone())
+                .read(column, rows, memory)?);
+        }
+        if let Some(storage) = IntegerStorage::from_data_type(arrow.data_type()) {
+            return Ok(tiforth_types::with_integer_storage!(storage, T => {
+                integer_input::<T>(column, rows, arrow.is_nullable(), memory)
+            })?);
+        }
+        column.ensure_decoded(&mut self.context, field, LogicalRows::from_slice(rows))?;
+        let LazyBatchColumn::Decoded(native) = column else {
+            return Err(diagnostic("expected decoded input"));
+        };
+        if json.is_some() {
+            let VectorValue::Json(values) = native else {
+                return Err(diagnostic("unexpected BinaryJSON input"));
+            };
+            return Ok(column_values::read_binary(
+                rows,
+                arrow.is_nullable(),
+                memory,
+                |row| values.get(row).map(Into::into),
+            )?);
+        }
+        if DecimalIntermediateLayout::from_arrow_field(arrow)
+            .map_err(diagnostic)?
+            .is_some_and(|(layout, _)| layout == DecimalIntermediateLayout::Words)
+        {
+            let VectorValue::Decimal(values) = native else {
+                return Err(diagnostic("unexpected working DECIMAL input"));
+            };
+            return Ok(column_values::read_decimal_intermediate(
+                values,
+                rows,
+                arrow.is_nullable(),
+                memory,
+            )?);
+        }
+        if matches!(
+            arrow.data_type(),
+            DataType::Decimal128(..) | DataType::Decimal256(..)
+        ) {
+            let VectorValue::Decimal(values) = native else {
+                return Err(diagnostic("unexpected DECIMAL input"));
+            };
+            return Ok(column_values::read_decimal(values, rows, arrow, memory)?);
+        }
+        if let DataType::List(item) = arrow.data_type() {
+            let VectorValue::VectorFloat32(values) = native else {
+                return Err(diagnostic("unexpected VectorFloat32 input"));
+            };
+            return Ok(column_values::read_vector(
+                item,
+                rows,
+                arrow.is_nullable(),
+                memory,
+                |row| values.get(row),
+            )?);
+        }
+        if arrow.data_type() == &DataType::Float32 {
+            let VectorValue::Real(native) = native else {
+                return Err(diagnostic("unexpected FLOAT input"));
+            };
+            return Ok(column_values::read_float32(
+                native,
+                rows,
+                arrow.is_nullable(),
+                memory,
+            )?);
+        }
+        let mut values = ScalarLayout::<u64>::try_new(rows.len(), 0)
+            .and_then(|l| l.try_allocate(memory, INPUT))
+            .map_err(|e| diagnostic(format!("{e:?}")))?;
+        let mut validity = arrow
+            .is_nullable()
+            .then(|| {
+                BitmapLayout::try_new(rows.len(), 0).and_then(|l| l.try_allocate(memory, VALID))
+            })
+            .transpose()
+            .map_err(|e| diagnostic(format!("{e:?}")))?;
+        let mut status = matches!(arrow.data_type(), DataType::Struct(_))
+            .then(|| {
+                ScalarLayout::<u8>::try_new(rows.len(), 0)
+                    .and_then(|l| l.try_allocate(memory, INPUT))
+            })
+            .transpose()
+            .map_err(|e| diagnostic(format!("{e:?}")))?;
+        for (index, (&row, dest)) in rows
+            .iter()
+            .zip(values.as_mut_bytes().chunks_exact_mut(8))
+            .enumerate()
+        {
+            let value = match &*native {
+                VectorValue::Real(v) => v.get_option_ref(row).map(|v| v.into_inner().to_bits()),
+                VectorValue::Duration(v) => v.get_option_ref(row).map(|v| v.to_nanos() as u64),
+                VectorValue::DateTime(v) => {
+                    if let Some(time) = v.get_option_ref(row) {
+                        let dt = civil_time(*time, &mut self.context)?;
+                        status.as_mut().unwrap().as_mut_bytes()[index] = dt.arrow_status();
+                        Some(dt.packed())
+                    } else {
+                        None
+                    }
+                }
+                _ => return Err(diagnostic("unexpected decoded native input type")),
+            };
+            if let Some(v) = value {
+                dest.copy_from_slice(&v.to_ne_bytes());
+                if let Some(map) = &mut validity {
+                    map.as_mut_bytes()[index / 8] |= 1 << (index % 8);
+                }
+            } else if validity.is_none() {
+                // A stored NULL under a NOT NULL declaration keeps its
+                // validity bit; see tiforth_bigint::observed_schema.
+                let mut map = BitmapLayout::try_new(rows.len(), 0)
+                    .and_then(|l| l.try_allocate(memory, VALID))
+                    .map_err(|e| diagnostic(format!("{e:?}")))?;
+                for earlier in 0..index {
+                    map.as_mut_bytes()[earlier / 8] |= 1 << (earlier % 8);
+                }
+                validity = Some(map);
+            }
+        }
+        let nulls = validity.map(|map| NullBuffer::new(map.freeze()));
+        let data = values.freeze();
+        let array: ArrayRef = match arrow.data_type() {
+            DataType::Float64 => Arc::new(Float64Array::new(data.into_inner().into(), nulls)),
+            DataType::Duration(arrow_schema::TimeUnit::Nanosecond) => Arc::new(
+                DurationNanosecondArray::new(data.into_inner().into(), nulls),
+            ),
+            DataType::Struct(fields) => Arc::new(StructArray::new(
+                fields.clone(),
+                vec![
+                    Arc::new(UInt64Array::new(data, None)),
+                    Arc::new(UInt8Array::new(status.unwrap().freeze(), None)),
+                ],
+                nulls,
+            )),
+            other => {
+                return Err(diagnostic(format!(
+                    "unexpected source Arrow type {other:?}"
+                )));
+            }
+        };
+        Ok(array)
     }
 }
 
@@ -1422,6 +1469,20 @@ impl BoundInputs {
         config: Arc<EvalConfig>,
         settings: &StatementSettings,
         id: &str,
+        predicate: bool,
+    ) -> Result<Binding<Self>> {
+        Self::bind_inputs(exprs, native, config, settings, id, predicate, predicate)
+    }
+
+    /// In a fragment, Selection retains the batch's own row traversal.
+    /// Only the standalone offset writer requires a synthetic last column.
+    pub(crate) fn bind_inputs(
+        exprs: &[Expr],
+        native: &[FieldType],
+        config: Arc<EvalConfig>,
+        settings: &StatementSettings,
+        id: &str,
+        predicate: bool,
         anchor: bool,
     ) -> Result<Binding<Self>> {
         if let Some(decline) = uncarried(exprs, native) {
@@ -1434,9 +1495,12 @@ impl BoundInputs {
         );
         let mut columns = Vec::new();
         for expr in exprs {
+            // Native RPN visits expressions in declaration order. Only
+            // offsets within one expression are sorted and deduplicated.
+            let start = columns.len();
             referenced(expr, native, &mut columns)?;
+            columns[start..].sort_by_key(|(slot, _)| *slot);
         }
-        columns.sort_by_key(|(slot, _)| *slot);
         let slots: Vec<_> = columns.iter().map(|(slot, _)| *slot).collect();
         let fields: Vec<_> = slots
             .iter()
@@ -1493,7 +1557,7 @@ impl BoundInputs {
             .map(|e| -> LowerResult<_> {
                 // Native TiKV separates scalar JSON truth from vector JSON
                 // truth. The common predicate has only one truth contract.
-                if anchor && matches!(declared_type(e, native)?.kind, SqlKind::Json(_)) {
+                if predicate && matches!(declared_type(e, native)?.kind, SqlKind::Json(_)) {
                     attempt(id);
                     return Err(diagnostic(
                         "bare JSON predicates have distinct native scalar and vector truth rules",
@@ -1505,7 +1569,7 @@ impl BoundInputs {
                     schema,
                     &columns,
                     id,
-                    anchor,
+                    predicate,
                     statement.settings(),
                     &mut lowering,
                 )
@@ -1532,7 +1596,7 @@ impl BoundInputs {
         }));
         let may_report = bound.iter().any(BoundExpression::may_report);
         let warnings_only = if may_report
-            && (!anchor || bound.len() == 1)
+            && (!predicate || bound.len() == 1)
             && fields.iter().all(warning_batch_input_fits)
             && exprs.iter().all(unary_warning_templates_supported)
         {
@@ -1548,9 +1612,11 @@ impl BoundInputs {
             may_report,
             warnings_only,
             ordered_with_child: false,
-            slots,
-            native: fields,
-            context: lowering.context,
+            columns: SourceColumns {
+                slots,
+                native: fields,
+                context: lowering.context,
+            },
             conditions,
             selection: None,
             #[cfg(feature = "testexport")]
@@ -1729,7 +1795,7 @@ impl Plan {
             .map_err(diagnostic)?;
         Ok(Binding::Bound(Self {
             input: inputs.arrow,
-            slots: inputs.typed.slots.clone(),
+            slots: inputs.typed.slots().to_vec(),
             result,
             binary: None,
             dual_binary: None,

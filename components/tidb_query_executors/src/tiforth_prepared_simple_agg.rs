@@ -285,8 +285,9 @@ impl PreparedSimpleAggPlan {
         src: Src,
         quota: impl Into<crate::tiforth_memory::OperatorMemory>,
         id: &str,
+        budget: Budget,
     ) -> PreparedAggregateExec<Src> {
-        self.0.build(config, src, quota, id)
+        self.0.build(config, src, quota, id, budget)
     }
 }
 

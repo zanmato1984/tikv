@@ -291,7 +291,7 @@ impl BinaryLocate {
             input: shape.input.clone(),
             slots: vec![self.slot],
             result: vec![call.take_field_type()],
-            pipe: super::BoundPipe::Locate(pipe),
+            pipe: super::BoundPipe::Projection(pipe),
             memory,
             typed: None,
             dual_binary: None,

@@ -99,6 +99,7 @@ fn direct_group_key_and_avg_decode_preserve_native_work_order() {
             quota.clone().into(),
             NonZeroUsize::MIN,
             "direct_hash_agg_decode",
+            Default::default(),
         )
         .unwrap()
         .into_option()

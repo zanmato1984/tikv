@@ -39,7 +39,11 @@ pub enum Error {
     #[error("evaluation failed: {0}")]
     Eval(String, i32),
     #[error("evaluation failed: {display}")]
-    EvalBytes { display: String, mysql_message: Vec<u8>, code: i32 },
+    EvalBytes {
+        display: String,
+        mysql_message: Vec<u8>,
+        code: i32,
+    },
     #[error("corrupted data: {0}")]
     CorruptedData(String),
     #[error("{0}")]
@@ -59,12 +63,21 @@ impl Error {
 
     pub fn tiforth_sql_condition(code: i32, mysql_message: Vec<u8>) -> Error {
         let display = String::from_utf8_lossy(&mysql_message).into_owned();
-        Error::EvalBytes { display, mysql_message, code }
+        Error::EvalBytes {
+            display,
+            mysql_message,
+            code,
+        }
     }
 
     pub fn evaluation_message(&self) -> Option<(&str, i32)> {
         match self {
-            Error::Eval(text, code) | Error::EvalBytes { display: text, code, .. } => Some((text, *code)),
+            Error::Eval(text, code)
+            | Error::EvalBytes {
+                display: text,
+                code,
+                ..
+            } => Some((text, *code)),
             _ => None,
         }
     }
@@ -242,9 +255,17 @@ impl From<Error> for EvaluateError {
     fn from(err: Error) -> Self {
         match err {
             Error::Eval(msg, code) => EvaluateError::Custom { code, msg },
-            Error::EvalBytes { code, display, mysql_message } => match String::from_utf8(mysql_message) {
+            Error::EvalBytes {
+                code,
+                display,
+                mysql_message,
+            } => match String::from_utf8(mysql_message) {
                 Ok(msg) => EvaluateError::Custom { code, msg },
-                Err(error) => EvaluateError::CustomBytes { code, msg: display, mysql_message: error.into_bytes() },
+                Err(error) => EvaluateError::CustomBytes {
+                    code,
+                    msg: display,
+                    mysql_message: error.into_bytes(),
+                },
             },
             e => EvaluateError::Other(e.to_string()),
         }

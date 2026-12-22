@@ -5,16 +5,17 @@ use std::{fs, path::PathBuf, time::Duration};
 
 use api_version::ApiV1;
 use futures::executor::block_on;
-use serde_json::{json, Value};
-use tidb_query_common::storage::{test_fixture::FixtureStorage, StubAccessor};
+use serde_json::{Value, json};
+use tidb_query_common::storage::{StubAccessor, test_fixture::FixtureStorage};
 use tidb_query_datatype::{
+    FieldTypeFlag, FieldTypeTp,
     codec::{
+        Datum,
         convert::ToStringValue,
         datum,
         mysql::{Duration as MysqlDuration, MAX_FSP},
-        table, Datum,
+        table,
     },
-    FieldTypeFlag, FieldTypeTp,
 };
 use tipb::{Executor, ExprType, ScalarFuncSig};
 
@@ -125,31 +126,26 @@ fn decode_rows(response: &SelectResponse, width: usize, fields: &[&FieldType]) -
         let decoded = datum::decode(&mut data).unwrap();
         assert!(data.is_empty());
         assert_eq!(decoded.len() % width, 0);
-        rows.extend(
-            decoded
-                .chunks_exact(width)
-                .map(|row| {
-                    Value::Array(
-                        row.iter()
-                            .enumerate()
-                            .map(|(i, cell)| {
-                                // A v1 scan can forward a flattened duration as a
-                                // signed integer. The result schema restores its type.
-                                match (cell, fields.get(i)) {
-                                    (Datum::I64(nanos), Some(field))
-                                        if field.get_tp() == FieldTypeTp::Duration as i32 =>
-                                    {
-                                        let duration =
-                                            MysqlDuration::from_nanos(*nanos, MAX_FSP).unwrap();
-                                        json_datum(&Datum::Dur(duration))
-                                    }
-                                    _ => json_datum(cell),
-                                }
-                            })
-                            .collect(),
-                    )
-                }),
-        );
+        rows.extend(decoded.chunks_exact(width).map(|row| {
+            Value::Array(
+                row.iter()
+                    .enumerate()
+                    .map(|(i, cell)| {
+                        // A v1 scan can forward a flattened duration as a
+                        // signed integer. The result schema restores its type.
+                        match (cell, fields.get(i)) {
+                            (Datum::I64(nanos), Some(field))
+                                if field.get_tp() == FieldTypeTp::Duration as i32 =>
+                            {
+                                let duration = MysqlDuration::from_nanos(*nanos, MAX_FSP).unwrap();
+                                json_datum(&Datum::Dur(duration))
+                            }
+                            _ => json_datum(cell),
+                        }
+                    })
+                    .collect(),
+            )
+        }));
     }
     rows
 }
@@ -167,7 +163,9 @@ fn go_case(id: &str) -> &'static Value {
         let path = std::env::var_os("TIFORTH_TIKV_GO_ROWS").unwrap();
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
     });
-    CASES.get(id).unwrap_or_else(|| panic!("no fixed Go row result for {id}"))
+    CASES
+        .get(id)
+        .unwrap_or_else(|| panic!("no fixed Go row result for {id}"))
 }
 
 fn compare_go_rows(id: &str, actual: &Value, enabled: bool) -> bool {
@@ -455,7 +453,12 @@ impl Case {
         let host_site_grants: serde_json::Map<String, Value> = sites
             .all_grants()
             .into_iter()
-            .map(|(site, n)| (format!("{:#06x}:{:#06x}", site.version(), site.site()), json!(n)))
+            .map(|(site, n)| {
+                (
+                    format!("{:#06x}:{:#06x}", site.version(), site.site()),
+                    json!(n),
+                )
+            })
             .collect();
         drop(sites);
         if count.is_some() {
@@ -485,10 +488,15 @@ impl Case {
         let rows = compare_go_rows(&self.id, &mode["rows"], enabled);
         let terminal_matches = mode["error"] == reference["error"];
         let warnings_match = mode["warnings"] == reference["warnings"]
-            && mode["warning_count"].as_u64() == reference["warnings"].as_array().map(|w| w.len() as u64);
+            && mode["warning_count"].as_u64()
+                == reference["warnings"].as_array().map(|w| w.len() as u64);
         if enabled {
             assert_eq!(mode["error"], reference["error"], "{} Go terminal", self.id);
-            assert!(warnings_match, "{} Go warnings: {}", self.id, mode["warnings"]);
+            assert!(
+                warnings_match,
+                "{} Go warnings: {}",
+                self.id, mode["warnings"]
+            );
         }
         mode["go_row_comparison"] = json!({
             "rows":rows,"terminal":terminal_matches,"warnings":warnings_match

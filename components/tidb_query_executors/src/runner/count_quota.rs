@@ -87,7 +87,11 @@ fn execute(case: &Case, quota: &Arc<MemoryQuota>, selected: bool, spec: &Value) 
         None
     } else {
         assert!(denial.is_none());
-        Some(compare_go_rows(spec["id"].as_str().unwrap(), &json!(rows), selected))
+        Some(compare_go_rows(
+            spec["id"].as_str().unwrap(),
+            &json!(rows),
+            selected,
+        ))
     };
     if selected && error.is_none() {
         assert_eq!(json!(warnings.warning_cnt), spec["go"]["warning_count"]);

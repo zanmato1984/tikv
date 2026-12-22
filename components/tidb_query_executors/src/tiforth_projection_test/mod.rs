@@ -15,6 +15,7 @@ use tipb::FieldType;
 #[derive(Default, Debug)]
 pub struct Trace {
     pub native: usize,
+    pub(crate) source_terminal: bool,
     pub bind_attempts: usize,
     /// Calls to TiForth Projection inside a HashAgg, before evaluation.
     pub grouped_inputs: Vec<(&'static str, usize)>,
@@ -25,6 +26,14 @@ pub struct Trace {
     pub core_rejection: Option<(u16, &'static str, String)>,
     pub catalog_decline: Option<String>,
     pub opens: Vec<String>,
+    #[cfg(test)]
+    pub(crate) stream: Option<crate::tiforth_stream::probe::Watch>,
+    #[cfg(test)]
+    pub(crate) stage_inputs: Vec<Vec<Weak<dyn arrow_array::Array>>>,
+    #[cfg(test)]
+    pub(crate) gathers: Vec<(usize, Vec<u32>)>,
+    #[cfg(test)]
+    pub(crate) resolved_calls: Vec<tipb::ScalarFuncSig>,
     pub selection_fragments: Vec<(usize, usize, Vec<String>)>,
     pub ordered_inputs: Vec<(usize, usize)>,
     #[cfg(test)]
@@ -49,6 +58,37 @@ pub struct Trace {
     /// TiForth Projection imports.
     pub projection_input: Option<(arrow_schema::SchemaRef, usize, usize)>,
 }
+impl Trace {
+    pub(crate) fn observe_projection(
+        &mut self,
+        page: &arrow_array::RecordBatch,
+        visits: usize,
+        last: bool,
+    ) {
+        self.pages.push((visits, last));
+        if self.arrow_types.is_empty() {
+            self.arrow_types = page
+                .columns()
+                .iter()
+                .map(|col| col.data_type().clone())
+                .collect();
+            self.arrow_nullable = page
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.is_nullable())
+                .collect();
+            self.shared_columns = (0..page.num_columns())
+                .flat_map(|i| {
+                    (i + 1..page.num_columns()).filter_map(move |j| {
+                        Arc::ptr_eq(page.column(i), page.column(j)).then_some((i, j))
+                    })
+                })
+                .collect();
+        }
+    }
+}
+
 pub type Observer = Arc<Mutex<Trace>>;
 type Watches = HashMap<String, Weak<Mutex<Trace>>>;
 static WATCHES: LazyLock<Mutex<Watches>> = LazyLock::new(Mutex::default);

@@ -54,7 +54,7 @@ fn open(
         std::num::NonZeroUsize::MIN,
     )
     .unwrap()
-    .build(config, src, quota, "")
+    .build(config, src, quota, "", Default::default())
 }
 
 fn ordered_feeds() -> Vec<BatchExecuteResult> {

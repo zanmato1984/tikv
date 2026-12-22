@@ -63,7 +63,12 @@ pub(crate) fn column_slot(expr: &Expr, input: &[FieldType]) -> Option<usize> {
 /// NOT NULL fields that hold a stored NULL.
 pub(crate) fn observed_schema(declared: &Arc<Schema>, arrays: &[ArrayRef]) -> Arc<Schema> {
     let relax = |field: &Field, array: &ArrayRef| !field.is_nullable() && array.null_count() != 0;
-    if !declared.fields().iter().zip(arrays).any(|(f, a)| relax(f.as_ref(), a)) {
+    if !declared
+        .fields()
+        .iter()
+        .zip(arrays)
+        .any(|(f, a)| relax(f.as_ref(), a))
+    {
         return declared.clone();
     }
     let fields: Vec<_> = declared
@@ -78,22 +83,26 @@ pub(crate) fn observed_schema(declared: &Arc<Schema>, arrays: &[ArrayRef]) -> Ar
             }
         })
         .collect();
-    Arc::new(Schema::new_with_metadata(fields, declared.metadata().clone()))
+    Arc::new(Schema::new_with_metadata(
+        fields,
+        declared.metadata().clone(),
+    ))
 }
 
 /// Import an integer column at the declared storage of `field`. A raw
-/// column is decoded straight into that width.
+/// column is decoded straight into that width. Slot `slot` of a scan page
+/// (`direct`) was decoded by the scan already (`tiforth_scan`).
 pub(crate) fn input_column(
     column: &LazyBatchColumn,
-    direct: Option<&ArrayRef>,
+    direct: Option<&crate::tiforth_direct::DirectPage>,
+    slot: usize,
     rows: &[usize],
     field: &Field,
     memory: &HostMemory,
     label: &str,
 ) -> Result<ArrayRef> {
-    // Decoded by the scan straight from the row format (tiforth_direct).
-    if let Some(array) = direct {
-        return crate::tiforth_direct::read(array, rows, field.data_type(), memory);
+    if let Some(page) = direct.filter(|page| page.has(slot)) {
+        return page.read(slot, rows, field.data_type(), memory);
     }
     let storage = IntegerStorage::from_data_type(field.data_type())
         .ok_or_else(|| other_err!("{}: unexpected integer input field", label))?;
@@ -152,7 +161,10 @@ fn integer_column<T: IntegerWord>(
         }
     }
     let validity = validity.map(|v| arrow_buffer::NullBuffer::new(v.freeze()));
-    Ok(Arc::new(PrimitiveArray::<T>::new(values.freeze(), validity)))
+    Ok(Arc::new(PrimitiveArray::<T>::new(
+        values.freeze(),
+        validity,
+    )))
 }
 
 pub(crate) fn check_integer_call(
@@ -175,9 +187,7 @@ fn check_integer_operand(
 
     use crate::{
         tiforth_field::wire,
-        tiforth_resolved::{
-            attempt, bind_call, binding_error, decline_catalog_call, operand_node,
-        },
+        tiforth_resolved::{attempt, bind_call, binding_error, decline_catalog_call, operand_node},
     };
     let Some((sql_type, nullable)) = crate::tiforth_bigint::integer_type(expr.get_field_type())
     else {
@@ -254,7 +264,7 @@ mod tests {
                     .map(|&i| (Some(i) != first).then_some(i as i64))
                     .collect();
                 let column = LazyBatchColumn::Decoded(VectorValue::Int(expected.clone().into()));
-                let page = input_column(&column, None, &rows, &field, &memory, "test").unwrap();
+                let page = input_column(&column, None, 0, &rows, &field, &memory, "test").unwrap();
                 let array = page.as_any().downcast_ref::<Int64Array>().unwrap();
                 assert_eq!(array.iter().collect::<Vec<_>>(), expected);
                 assert_eq!(array.nulls().is_some(), first.is_some());
@@ -284,7 +294,7 @@ mod tests {
         let expected = [Some(8_388_607), Some(-8_388_608), None];
         let field = Field::new("start", DataType::Int32, true);
         for column in [&raw, &decoded] {
-            let page = input_column(column, None, &rows, &field, &memory, "test").unwrap();
+            let page = input_column(column, None, 0, &rows, &field, &memory, "test").unwrap();
             let array = page.as_any().downcast_ref::<Int32Array>().unwrap();
             assert_eq!(array.iter().collect::<Vec<_>>(), expected);
             drop(page);
@@ -294,7 +304,7 @@ mod tests {
         let unsigned =
             LazyBatchColumn::Decoded(VectorValue::Int(vec![Some(u32::MAX as i64)].into()));
         let field = Field::new("value", DataType::UInt32, false);
-        let page = input_column(&unsigned, None, &[0], &field, &memory, "test").unwrap();
+        let page = input_column(&unsigned, None, 0, &[0], &field, &memory, "test").unwrap();
         let array = page.as_any().downcast_ref::<UInt32Array>().unwrap();
         assert_eq!(array.value(0), u32::MAX);
     }

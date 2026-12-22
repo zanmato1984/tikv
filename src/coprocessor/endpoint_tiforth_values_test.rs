@@ -14,6 +14,7 @@ fn tiforth_decimal_json_through_endpoint() {
         expr::EvalContext,
     };
     use tidb_query_executors::{
+        runner::{BoundaryReceipt, RouteCapture},
         tiforth_count_test::observe_first_page,
         tiforth_projection_test::{native_selections, observe},
     };
@@ -23,6 +24,30 @@ fn tiforth_decimal_json_through_endpoint() {
     };
 
     use crate::storage::txn::tests::{must_commit, must_prewrite_put};
+
+    /// A TiForth root encodes its Arrow pages straight into the response;
+    /// each encoded batch leaves one `out` receipt. A native root, or a
+    /// TiForth root that falls back to TiKV columns, leaves none.
+    fn assert_out(receipts: &[BoundaryReceipt], enabled: bool, rows: u64, bytes: usize) {
+        if !enabled {
+            assert!(receipts.is_empty(), "{receipts:?}");
+            return;
+        }
+        // The scan's conversions into Arrow (`in`) come with the encoder's.
+        let (inbound, receipts): (Vec<_>, Vec<_>) =
+            receipts.iter().partition(|r| r.direction == "in");
+        assert!(
+            inbound.iter().all(|r| r.ns > 0 && r.rows > 0),
+            "{inbound:?}"
+        );
+        assert!(!receipts.is_empty(), "no Arrow encoding");
+        assert!(
+            receipts.iter().all(|r| r.direction == "out" && r.ns > 0),
+            "{receipts:?}"
+        );
+        assert_eq!(receipts.iter().map(|r| r.rows).sum::<u64>(), rows);
+        assert_eq!(receipts.iter().map(|r| r.bytes).sum::<u64>(), bytes as u64);
+    }
 
     fn column(slot: i64, tp: FieldTypeTp, width: i32, scale: i32) -> ColumnInfo {
         let mut column = ColumnInfo::default();
@@ -239,9 +264,17 @@ fn tiforth_decimal_json_through_endpoint() {
     aggregate.set_output_offsets(vec![0, 1, 2, 3]);
     for enabled in [false, true] {
         let observer = observe("decimal-sum-avg-native");
-        let copr = endpoint(enabled, 64 << 20);
+        let capture = RouteCapture::new("decimal-sum-avg".into(), "71".into());
+        let copr = endpoint(enabled, 64 << 20).with_route_capture(capture.clone());
         let output = response(&copr, request(71, &aggregate));
         let raw = row_bytes(&output);
+        // The HashAgg root's groups leave through the Arrow encoder.
+        assert_out(
+            &capture.take_boundary(),
+            enabled,
+            rows.len() as u64,
+            raw.len(),
+        );
         let values = tidb_query_datatype::codec::datum::decode(&mut raw.as_slice()).unwrap();
         assert_eq!(values.len(), rows.len() * 4);
         let mut groups = std::collections::BTreeMap::new();
@@ -255,7 +288,10 @@ fn tiforth_decimal_json_through_endpoint() {
         for (index, (input, ..)) in rows.iter().enumerate() {
             let sum = &input[0];
             let count = Datum::U64(u64::from(sum != &Datum::Null));
-            assert_eq!(groups[&(index as i64 + 1)], &[sum.clone(), count, sum.clone()]);
+            assert_eq!(
+                groups[&(index as i64 + 1)],
+                &[sum.clone(), count, sum.clone()]
+            );
         }
         let trace = observer.trace.lock().unwrap();
         if enabled {
@@ -311,6 +347,7 @@ fn tiforth_decimal_json_through_endpoint() {
             .chain([fields[3].clone()])
             .collect();
         let mut expected_wire = Vec::new();
+        let expected_rows = expected.len();
         for id in expected {
             let (values, decimal, json) = &rows[id as usize - 1];
             let encoded: Vec<_> = [Datum::I64(id)]
@@ -324,10 +361,19 @@ fn tiforth_decimal_json_through_endpoint() {
         for enabled in [false, true] {
             let stages = native_selections::observe_with_projection(dag.get_executors());
             let encoder = observe(dag.get_executors().last().unwrap().get_executor_id());
-            let copr = endpoint(enabled, 64 << 20);
+            let capture = RouteCapture::new(format!("decimal-json-{label}"), "71".into());
+            let copr = endpoint(enabled, 64 << 20).with_route_capture(capture.clone());
             let res = response(&copr, request(71, &dag));
             let actual = row_bytes(&res);
             assert_eq!(actual, expected_wire, "{label}/{enabled}: encoded rows");
+            // The Projection root, also under the TiForth LIMIT, leaves
+            // through the Arrow encoder; the LIMIT trims its rows.
+            assert_out(
+                &capture.take_boundary(),
+                enabled,
+                expected_rows as u64,
+                actual.len(),
+            );
             assert_eq!(
                 encoder.trace.lock().unwrap().encoded_schema,
                 encoding_fields
@@ -400,6 +446,12 @@ fn tiforth_decimal_json_through_endpoint() {
                 chunk_dag.set_encode_type(EncodeType::TypeChunk);
                 let chunk_res = response(&copr, request(71, &chunk_dag));
                 assert_eq!(chunk_res.get_encode_type(), EncodeType::TypeChunk);
+                assert_out(
+                    &capture.take_boundary(),
+                    enabled,
+                    expected_rows as u64,
+                    row_bytes(&chunk_res).len(),
+                );
                 let mut decoded_wire = Vec::new();
                 for chunk in chunk_res.get_chunks() {
                     let mut bytes = chunk.get_rows_data();
@@ -460,7 +512,10 @@ fn tiforth_decimal_json_through_endpoint() {
         "TiForth operator memory exceeded server.end-point-tiforth-memory-quota"
     );
     let denial = watch.denial().expect("denial at the host Arrow allocation");
-    assert_eq!((denial.site.version(), denial.site.site()), (0x8000, 0x4b11));
+    assert_eq!(
+        (denial.site.version(), denial.site.site()),
+        (0x8000, 0x4b11)
+    );
     assert_eq!(denial.attempts, 1);
     assert!(
         denial.in_use > 0,
@@ -748,12 +803,18 @@ fn tiforth_working_decimal_across_endpoint_projections() {
     let cast = projection(
         "working-decimal-case-native-cast",
         vec![
-            call(ScalarFuncSig::CastStringAsDecimal, &result, vec![slot(0, &cast_source)]),
+            call(
+                ScalarFuncSig::CastStringAsDecimal,
+                &result,
+                vec![slot(0, &cast_source)],
+            ),
             slot(1, &input[1]),
         ],
     );
     let product = call(
-        ScalarFuncSig::MultiplyDecimal, &result, vec![slot(0, &result), slot(1, &input[1])],
+        ScalarFuncSig::MultiplyDecimal,
+        &result,
+        vec![slot(0, &result), slot(1, &input[1])],
     );
     for (tag, id, select, expected) in [
         // Go 455ad14a counts the leading zero in digitsInt. Its
@@ -817,7 +878,14 @@ fn tiforth_working_decimal_across_endpoint_projections() {
             ],
         );
         let mut dag = DagRequest::default();
-        dag.set_executors(vec![case_scan.clone(), cast.clone(), projection(tag, vec![choose])].into());
+        dag.set_executors(
+            vec![
+                case_scan.clone(),
+                cast.clone(),
+                projection(tag, vec![choose]),
+            ]
+            .into(),
+        );
         dag.set_output_offsets(vec![0]);
         dag.set_encode_type(EncodeType::TypeDefault);
         let mut req = request.clone();
@@ -829,18 +897,38 @@ fn tiforth_working_decimal_across_endpoint_projections() {
             let watch = observe(tag);
             let endpoint = make_endpoint(enabled);
             let response = block_on(endpoint.parse_and_handle_unary_request(req.clone(), None));
-            assert!(!response.has_region_error() && response.get_other_error().is_empty(), "{tag} {response:?}");
+            assert!(
+                !response.has_region_error() && response.get_other_error().is_empty(),
+                "{tag} {response:?}"
+            );
             let decoded: SelectResponse = protobuf::parse_from_bytes(response.get_data()).unwrap();
             assert_eq!(decoded.get_warning_count(), 0, "{tag} {enabled}");
             if let Some(expected) = expected {
                 assert!(!decoded.has_error(), "{tag} {enabled}: {decoded:?}");
-                let bytes: Vec<_> = decoded.get_chunks().iter()
-                    .flat_map(|page| page.get_rows_data().iter().copied()).collect();
-                assert_eq!(bytes, encode_key(&mut EvalContext::default(),
-                    &[Datum::Dec(expected.parse().unwrap())]).unwrap(), "{tag} {enabled}");
+                let bytes: Vec<_> = decoded
+                    .get_chunks()
+                    .iter()
+                    .flat_map(|page| page.get_rows_data().iter().copied())
+                    .collect();
+                assert_eq!(
+                    bytes,
+                    encode_key(
+                        &mut EvalContext::default(),
+                        &[Datum::Dec(expected.parse().unwrap())]
+                    )
+                    .unwrap(),
+                    "{tag} {enabled}"
+                );
             } else {
-                assert_eq!(decoded.get_error().get_code(), 1690, "{tag} {enabled}: {decoded:?}");
-                assert!(decoded.get_chunks().is_empty(), "{tag} {enabled}: {decoded:?}");
+                assert_eq!(
+                    decoded.get_error().get_code(),
+                    1690,
+                    "{tag} {enabled}: {decoded:?}"
+                );
+                assert!(
+                    decoded.get_chunks().is_empty(),
+                    "{tag} {enabled}: {decoded:?}"
+                );
             }
             let trace = watch.trace.lock().unwrap();
             assert_eq!(trace.native, usize::from(!enabled), "{tag} {enabled}");
@@ -859,11 +947,16 @@ fn tiforth_working_decimal_across_endpoint_projections() {
     amount_column.set_collation(63);
     let mut filter_scan = scan.clone();
     let handle = filter_scan.get_tbl_scan().get_columns()[0].clone();
-    filter_scan.mut_tbl_scan().set_columns(vec![handle, amount_column].into());
+    filter_scan
+        .mut_tbl_scan()
+        .set_columns(vec![handle, amount_column].into());
     // These are the actual Go PbConverter payloads for 9.99 and 9.9900.
     for (tag, wire) in [
         ("decimal-filter-working-literal", &[3, 2, 0x89, 0x63][..]),
-        ("decimal-filter-fitted-literal", &[5, 4, 0x89, 0x26, 0xac][..]),
+        (
+            "decimal-filter-fitted-literal",
+            &[5, 4, 0x89, 0x26, 0xac][..],
+        ),
     ] {
         let mut selection = Executor::default();
         selection.set_executor_id(tag.into());
@@ -871,7 +964,10 @@ fn tiforth_working_decimal_across_endpoint_projections() {
         selection.mut_selection().mut_conditions().push(call(
             ScalarFuncSig::EqDecimal,
             &boolean,
-            vec![slot(1, &amount), literal(ExprType::MysqlDecimal, &amount, wire)],
+            vec![
+                slot(1, &amount),
+                literal(ExprType::MysqlDecimal, &amount, wire),
+            ],
         ));
         let mut dag = DagRequest::default();
         dag.set_executors(vec![filter_scan.clone(), selection].into());
@@ -884,12 +980,16 @@ fn tiforth_working_decimal_across_endpoint_projections() {
             let stage = observe(tag);
             let endpoint = make_endpoint(enabled);
             let outer = block_on(endpoint.parse_and_handle_unary_request(req.clone(), None));
-            assert!(!outer.has_region_error() && outer.get_other_error().is_empty(), "{tag}: {outer:?}");
+            assert!(
+                !outer.has_region_error() && outer.get_other_error().is_empty(),
+                "{tag}: {outer:?}"
+            );
             let response: SelectResponse = protobuf::parse_from_bytes(outer.get_data()).unwrap();
             assert!(!response.has_error(), "{tag}: {response:?}");
             assert_eq!(response.get_warning_count(), 0);
             let rows: Vec<_> = response
-                .get_chunks().iter()
+                .get_chunks()
+                .iter()
                 .flat_map(|chunk| chunk.get_rows_data().iter().copied())
                 .collect();
             assert_eq!(rows, expected, "{tag} enabled={enabled}");
@@ -1234,10 +1334,16 @@ fn tiforth_type_representatives_through_endpoint() {
         scan.mut_tbl_scan().set_table_id(TABLE);
         scan.mut_tbl_scan().set_columns(columns.into());
         dag.mut_executors().push(scan);
-        let mut inputs = (1..6).map(|index| slot(index as i64, &fields[index])).collect::<Vec<_>>();
+        let mut inputs = (1..6)
+            .map(|index| slot(index as i64, &fields[index]))
+            .collect::<Vec<_>>();
         if use_literals {
             let mut date_wire = Vec::new();
-            let literal_date = if input_case == "zero_date_warning" { 0 } else { packed_date };
+            let literal_date = if input_case == "zero_date_warning" {
+                0
+            } else {
+                packed_date
+            };
             date_wire.write_u64(literal_date).unwrap();
             let mut timestamp_wire = Vec::new();
             timestamp_wire.write_u64(packed_timestamp).unwrap();
@@ -1301,18 +1407,35 @@ fn tiforth_type_representatives_through_endpoint() {
         range.set_end(encode_row_key(TABLE, 4));
         request.mut_ranges().push(range);
         let timestamp_month = Some(if zone == 0 { 1 } else { 2 });
-        let date_month = if input_case == "zero_date_warning" { 0 } else { 1 };
-        let values = [Some(date_month), timestamp_month, Some(31), Some(-1), Some(3)];
+        let date_month = if input_case == "zero_date_warning" {
+            0
+        } else {
+            1
+        };
+        let values = [
+            Some(date_month),
+            timestamp_month,
+            Some(31),
+            Some(-1),
+            Some(3),
+        ];
         let expected = [
             values,
             if use_literals { values } else { [None; 5] },
-            if use_literals { values } else { [Some(1), None, None, Some(0), Some(0)] },
+            if use_literals {
+                values
+            } else {
+                [Some(1), None, None, Some(0), Some(0)]
+            },
         ]
         .into_iter()
         .enumerate()
         .flat_map(|(index, row)| {
             let datums: Vec<_> = std::iter::once(Datum::I64(index as i64 + 1))
-                .chain(row.into_iter().map(|value| value.map_or(Datum::Null, Datum::I64)))
+                .chain(
+                    row.into_iter()
+                        .map(|value| value.map_or(Datum::Null, Datum::I64)),
+                )
                 .collect();
             encode_key(&mut EvalContext::default(), &datums).unwrap()
         })
@@ -1373,8 +1496,12 @@ fn tiforth_type_representatives_through_endpoint() {
                 }
                 eprintln!(
                     "TYPE_129_TIKV_FSP fsp={fsp} bp={enabled} native={} opens={} other_error={:?} data_code={} data_error={:?} warnings={} wire={actual:02x?}",
-                    trace.native, trace.opens.len(), outer.get_other_error(),
-                    error.get_code(), error.get_msg(), response.get_warning_count()
+                    trace.native,
+                    trace.opens.len(),
+                    outer.get_other_error(),
+                    error.get_code(),
+                    error.get_msg(),
+                    response.get_warning_count()
                 );
                 continue;
             }
@@ -1385,7 +1512,10 @@ fn tiforth_type_representatives_through_endpoint() {
             } else {
                 assert_eq!(response.get_warning_count(), 0, "{response:?}");
             }
-            let warnings = (response.get_warning_count(), response.get_warnings().to_vec());
+            let warnings = (
+                response.get_warning_count(),
+                response.get_warnings().to_vec(),
+            );
             if enabled {
                 assert_eq!(Some(warnings), native_warnings, "{label}");
             } else {
@@ -1397,7 +1527,11 @@ fn tiforth_type_representatives_through_endpoint() {
                 assert_eq!(trace.bind_attempts, 0, "{trace:?}");
                 "TYPE_129_TIKV_LITERAL_NATIVE"
             } else if use_literals {
-                assert_eq!(trace.bind_attempts, if enabled { 6 } else { 0 }, "{trace:?}");
+                assert_eq!(
+                    trace.bind_attempts,
+                    if enabled { 6 } else { 0 },
+                    "{trace:?}"
+                );
                 "TYPE_129_TIKV_LITERALS"
             } else if fsp == 6 {
                 "TYPE_129_TIKV"
@@ -1406,7 +1540,10 @@ fn tiforth_type_representatives_through_endpoint() {
             };
             eprintln!(
                 "{record} case={input_case} zone={zone} fsp={fsp} bp={enabled} native={} opens={} attempts={} fields={output_fields:?} wire={actual:02x?} warnings={:?}",
-                trace.native, trace.opens.len(), trace.bind_attempts, response.get_warnings()
+                trace.native,
+                trace.opens.len(),
+                trace.bind_attempts,
+                response.get_warnings()
             );
         }
     }

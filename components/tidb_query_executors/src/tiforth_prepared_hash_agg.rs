@@ -2,7 +2,7 @@
 
 use arrow_array::{FixedSizeBinaryArray, Float64Array};
 use arrow_buffer::{BooleanBuffer, NullBuffer};
-use broken_pipeline::{Pipeline, PipelineChannel};
+use broken_pipeline::PipelineChannel;
 use tidb_query_aggr::{AggrDefinitionParser, AllAggrDefinitionParser};
 use tidb_query_datatype::{
     FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
@@ -27,7 +27,7 @@ use tiforth_types::{
 use tipb::AggFunctionMode;
 
 use super::*;
-use crate::BatchProjectionExecutor;
+use crate::{BatchProjectionExecutor, tiforth_wire::WriteBack};
 
 #[path = "tiforth_prepared_simple_agg.rs"]
 pub(super) mod simple;
@@ -112,25 +112,27 @@ impl PreparedOutput {
         src: Src,
         quota: impl Into<crate::tiforth_memory::OperatorMemory>,
         _id: &str,
+        budget: Budget,
     ) -> PreparedAggregateExec<Src> {
         let work = self.aggregate.work();
         let memory = quota.into().host();
-        let input = Arc::new(Input::new(self.tasks, false, memory.clone(), self.input));
+        let input = Arc::new(Input::new(
+            self.tasks,
+            budget,
+            false,
+            memory.clone(),
+            self.input,
+        ));
         let reader = input.clone();
-        let pull = tiforth_pipeline::pull::BatchPull::new::<HashAggTypes, _>(|sink| async move {
+        let pull = product::serial("TiKV prepared aggregate", &input.budget, async move {
             match self.aggregate {
                 PreparedAggregate::Scalar(bound, _) => {
                     let scalar = bound.sink::<HashAggTypes>(memory)?;
-                    product::run_breaker_to(scalar, reader, sink).await
+                    product::prepare_breaker(scalar, reader).await
                 }
                 PreparedAggregate::Ordered(bound) => {
                     let pipe = bound.pipe(0, memory, || Ok(()))?;
-                    let pipeline = Pipeline::new(
-                        "TiKV ordered aggregate",
-                        vec![PipelineChannel::new(reader, vec![pipe])],
-                        sink,
-                    );
-                    product::run_pipeline(&pipeline).await
+                    Ok(vec![PipelineChannel::new(reader, vec![pipe])])
                 }
             }
         });
@@ -140,6 +142,7 @@ impl PreparedOutput {
             output: self.schema,
             input,
             pull: Some(pull),
+            arrow: None,
             #[cfg(feature = "testexport")]
             observer: crate::tiforth_projection_test::lookup(_id),
         }
@@ -210,20 +213,27 @@ fn arrow_decimal(
 fn native_decimal(values: &FixedSizeBinaryArray, rows: usize) -> Result<VectorValue> {
     let mut output = ChunkedVecSized::with_capacity(rows);
     for cell in values {
-        let value = cell
-            .map(|cell| {
-                let value = DecimalIntermediate::decode(cell, DecimalIntermediateLayout::Words)
-                    .map_err(diagnostic)?;
-                let (negative, integer, fraction, result, words) = value
-                    .words()
-                    .ok_or_else(|| diagnostic("invalid aggregate DECIMAL words"))?;
-                Decimal::from_tiforth_words(negative, integer, fraction, result, words)
-                    .ok_or_else(|| diagnostic("aggregate DECIMAL exceeds the native working image"))
-            })
-            .transpose()?;
-        output.push(value);
+        output.push(cell.map(aggregate_decimal).transpose()?);
     }
     Ok(VectorValue::Decimal(output))
+}
+
+/// The native image of one working DECIMAL aggregate result. The write-back
+/// below and the response encoder (`tiforth_wire`) share it.
+pub(crate) fn aggregate_decimal(cell: &[u8]) -> Result<Decimal> {
+    let value =
+        DecimalIntermediate::decode(cell, DecimalIntermediateLayout::Words).map_err(diagnostic)?;
+    let (negative, integer, fraction, result, words) = value
+        .words()
+        .ok_or_else(|| diagnostic("invalid aggregate DECIMAL words"))?;
+    Decimal::from_tiforth_words(negative, integer, fraction, result, words)
+        .ok_or_else(|| diagnostic("aggregate DECIMAL exceeds the native working image"))
+}
+
+/// A DOUBLE aggregate result as TiKV's `Real`, which has no NaN. The
+/// write-back below and the response encoder (`tiforth_wire`) share it.
+pub(crate) fn aggregate_real(value: f64) -> Result<Real> {
+    Real::new(value).map_err(diagnostic)
 }
 
 fn input_page(
@@ -307,7 +317,8 @@ fn input_page(
     ))
 }
 
-fn output_columns(page: &Page) -> Result<LazyBatchColumnVec> {
+/// Convert the final Arrow page to TiKV columns for a native consumer.
+pub(crate) fn output_columns(page: &RecordBatch) -> Result<LazyBatchColumnVec> {
     let mut columns = Vec::with_capacity(page.num_columns());
     for array in page.columns() {
         let values = match array.data_type() {
@@ -327,7 +338,7 @@ fn output_columns(page: &Page) -> Result<LazyBatchColumnVec> {
                     .ok_or_else(|| diagnostic("invalid HashAgg real output"))?;
                 let mut native = ChunkedVecSized::with_capacity(page.num_rows());
                 for value in values.iter() {
-                    native.push(value.map(Real::new).transpose().map_err(diagnostic)?);
+                    native.push(value.map(aggregate_real).transpose()?);
                 }
                 VectorValue::Real(native)
             }
@@ -351,6 +362,9 @@ pub(crate) struct PreparedAggregateExec<Src: BatchExecutor> {
     output: Vec<FieldType>,
     input: Arc<Input>,
     pull: Option<tiforth_pipeline::pull::BatchPull<HashAggError>>,
+    /// The page of this batch when the aggregate is the DAG root; the
+    /// runner encodes it (`take_arrow_output`).
+    arrow: Option<ArrowOutput>,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
 }
@@ -399,7 +413,16 @@ impl<Src: BatchExecutor> PreparedAggregateExec<Src> {
                 waiter.resume();
                 Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Remain))
             }
-            Step::Output(Some(page)) => Ok((output_columns(&page)?, BatchExecIsDrain::Remain)),
+            Step::Output(Some(page)) => {
+                let columns = match &mut self.arrow {
+                    Some(arrow) => {
+                        arrow.push(page);
+                        LazyBatchColumnVec::empty()
+                    }
+                    None => output_columns(&page)?,
+                };
+                Ok((columns, BatchExecIsDrain::Remain))
+            }
             Step::Output(None) => Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain)),
         }
     }
@@ -425,10 +448,21 @@ impl<Src: BatchExecutor> BatchExecutor for PreparedAggregateExec<Src> {
     }
 
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
+        if let Some(arrow) = &mut self.arrow {
+            arrow.clear();
+        }
         let mut warnings = EvalWarnings::default();
         let (columns, status) = match self.step(scan_rows, &mut warnings).await {
             Ok((columns, drained)) => (columns, Ok(drained)),
             Err(error) => (LazyBatchColumnVec::empty(), Err(error)),
+        };
+        let rows = match &mut self.arrow {
+            Some(arrow) if status.is_err() => {
+                arrow.clear();
+                0
+            }
+            Some(arrow) => arrow.rows(),
+            None => columns.rows_len(),
         };
         if !matches!(status, Ok(BatchExecIsDrain::Remain)) {
             self.pull = None;
@@ -438,11 +472,11 @@ impl<Src: BatchExecutor> BatchExecutor for PreparedAggregateExec<Src> {
         if let Some(observer) = &self.observer {
             let mut trace = observer.lock().unwrap();
             let drained = matches!(status, Ok(BatchExecIsDrain::Drain));
-            trace.pages.push((columns.rows_len(), drained));
+            trace.pages.push((rows, drained));
             trace.finishes += usize::from(drained);
         }
         BatchExecuteResult {
-            logical_rows: (0..columns.rows_len()).collect(),
+            logical_rows: (0..rows).collect(),
             physical_columns: columns,
             warnings,
             is_drained: status,
@@ -471,6 +505,15 @@ impl<Src: BatchExecutor> BatchExecutor for PreparedAggregateExec<Src> {
 
     fn can_be_cached(&self) -> bool {
         self.src.can_be_cached()
+    }
+
+    fn route_arrow_output(&mut self) -> bool {
+        self.arrow = Some(ArrowOutput::new(WriteBack::Aggregate));
+        true
+    }
+
+    fn take_arrow_output(&mut self) -> Option<ArrowOutput> {
+        self.arrow.as_mut().and_then(ArrowOutput::take)
     }
 }
 

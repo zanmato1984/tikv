@@ -80,7 +80,8 @@ fn reordered_and_repeated_offsets_survive_partial_child_error_with_warning() {
     let quota = Arc::new(MemoryQuota::new(4096));
     let mut selected = Plan::bind(&desc, child.schema(), quota.clone())
         .unwrap()
-        .build(child, query, "", std::num::NonZeroUsize::MIN).expect("valid pipeline");
+        .build(child, query, "", std::num::NonZeroUsize::MIN)
+        .expect("valid pipeline");
     let a = block_on(native.next_batch(32));
     let b = block_on(selected.next_batch(32));
     assert_eq!(a.logical_rows, [2, 0, 2]);
@@ -108,7 +109,13 @@ fn selection_allocation_refusal_preserves_the_child_error_if_present() {
         let quota = Arc::new(MemoryQuota::new(8));
         let mut selected = Plan::bind(&binding(), child.schema(), quota.clone())
             .unwrap()
-            .build(child, Arc::new(EvalConfig::default()), "", std::num::NonZeroUsize::MIN).expect("valid pipeline");
+            .build(
+                child,
+                Arc::new(EvalConfig::default()),
+                "",
+                std::num::NonZeroUsize::MIN,
+            )
+            .expect("valid pipeline");
         let result = block_on(selected.next_batch(32));
         assert!(result.logical_rows.is_empty());
         assert_eq!(result.warnings.warning_cnt, 1);
@@ -164,7 +171,9 @@ fn two_comparisons_keep_the_childs_physical_offsets_and_one_query_account() {
     let source = scan();
     let quota = Arc::new(MemoryQuota::new(4096));
     let pair = Plan::bind(&desc, source.schema(), quota.clone()).unwrap();
-    let mut selected = pair.build(source, query, "", std::num::NonZeroUsize::MIN).expect("valid pipeline");
+    let mut selected = pair
+        .build(source, query, "", std::num::NonZeroUsize::MIN)
+        .expect("valid pipeline");
     let expected = block_on(native.next_batch(32));
     let actual = block_on(selected.next_batch(32));
     assert_eq!(expected.logical_rows, [0, 0]);
@@ -275,7 +284,8 @@ fn malformed_cells_follow_condition_slot_and_physical_row_order() {
         let quota = Arc::new(MemoryQuota::new(4096));
         let mut selected = Plan::bind(&desc, src.schema(), quota.clone())
             .unwrap()
-            .build(src, query.clone(), "", std::num::NonZeroUsize::MIN).expect("valid pipeline");
+            .build(src, query.clone(), "", std::num::NonZeroUsize::MIN)
+            .expect("valid pipeline");
         let mut expected = block_on(native.next_batch(64));
         let mut actual = block_on(selected.next_batch(64));
         assert_eq!(actual.logical_rows, expected.logical_rows);
@@ -377,7 +387,14 @@ fn nonnull_pair_binds_original_and_evaluates_a_physical_null_in_tiforth() {
     assert!(physical.field(0).is_nullable());
     assert!(!physical.field(ROW_OFFSET).is_nullable());
     assert_eq!(BIND_COUNTS.with(|counts| counts.get()), [1, 2, 2, 0]);
-    let mut selected = plan.build(src, Arc::new(EvalConfig::default()), "nonnull-wire", std::num::NonZeroUsize::MIN).expect("valid pipeline");
+    let mut selected = plan
+        .build(
+            src,
+            Arc::new(EvalConfig::default()),
+            "nonnull-wire",
+            std::num::NonZeroUsize::MIN,
+        )
+        .expect("valid pipeline");
     let result = block_on(selected.next_batch(32));
     assert_eq!(result.logical_rows, [1]);
     assert_eq!(result.is_drained.unwrap(), BatchExecIsDrain::Drain);
@@ -441,7 +458,13 @@ fn second_projection_refusal_returns_the_original_page_and_preserves_a_prior_err
         let observation = observe(id);
         let mut selected = Plan::bind(&desc, src.schema(), quota.clone())
             .unwrap()
-            .build(src, Arc::new(EvalConfig::default()), id, std::num::NonZeroUsize::MIN).expect("valid pipeline");
+            .build(
+                src,
+                Arc::new(EvalConfig::default()),
+                id,
+                std::num::NonZeroUsize::MIN,
+            )
+            .expect("valid pipeline");
         let mut actual = block_on(selected.next_batch(64));
         let error = actual.is_drained.unwrap_err().to_string();
         if child_failed {
@@ -510,7 +533,13 @@ fn one_task_resumes_for_real_pages_and_continues_the_same_second_input() {
         let observation = observe("ordered-task");
         let mut exec = Plan::bind(&desc, src.schema(), quota.clone())
             .unwrap()
-            .build(src, query.clone(), "ordered-task", std::num::NonZeroUsize::MIN).expect("valid pipeline");
+            .build(
+                src,
+                query.clone(),
+                "ordered-task",
+                std::num::NonZeroUsize::MIN,
+            )
+            .expect("valid pipeline");
         for rows in [&[2, 0, 2][..], &[][..], &[0][..]] {
             let a = block_on(native.next_batch(64));
             let b = block_on(exec.next_batch(64));
@@ -736,7 +765,13 @@ fn ordered_literal_inputs_bind_both_positions_and_signedness() {
         let quota = Arc::new(MemoryQuota::new(4096));
         let mut filtered = Plan::bind(&spec, child.schema(), quota.clone())
             .unwrap()
-            .build(child, Arc::new(EvalConfig::default()), "", std::num::NonZeroUsize::MIN).expect("valid pipeline");
+            .build(
+                child,
+                Arc::new(EvalConfig::default()),
+                "",
+                std::num::NonZeroUsize::MIN,
+            )
+            .expect("valid pipeline");
         let batch = block_on(filtered.next_batch(32));
         assert_eq!(batch.logical_rows, expected);
         assert_eq!(batch.is_drained.unwrap(), BatchExecIsDrain::Drain);
@@ -761,7 +796,9 @@ fn nonnull_pages(pages: Vec<[Vec<Option<i64>>; 4]>) -> MockExecutor {
             let rows = (0..columns[0].len()).collect();
             BatchExecuteResult {
                 physical_columns: LazyBatchColumnVec::from(
-                    columns.map(|values| VectorValue::Int(values.into())).to_vec(),
+                    columns
+                        .map(|values| VectorValue::Int(values.into()))
+                        .to_vec(),
                 ),
                 logical_rows: rows,
                 warnings: EvalConfig::default().new_eval_warnings(),
@@ -781,7 +818,9 @@ fn nonnull_condition(signature: ScalarFuncSig, a: usize, b: usize) -> tipb::Expr
     let ty = FieldTypeTp::LongLong;
     let column = |slot| {
         let mut column = Expr::column_ref(slot, ty).build();
-        column.mut_field_type().set_flag(FieldTypeFlag::NOT_NULL.bits());
+        column
+            .mut_field_type()
+            .set_flag(FieldTypeFlag::NOT_NULL.bits());
         column
     };
     let mut condition = Expr::scalar_func(signature, ty).build();
@@ -815,11 +854,28 @@ fn surviving_physical_null_in_a_nonnull_pair_is_rejected_at_receipt() {
     let mut desc = Selection::default();
     desc.set_conditions(vec![nonnull_condition(ScalarFuncSig::NullEqInt, 0, 1)].into());
     let source = nonnull_pages(vec![
-        [vec![Some(1), Some(2)], vec![Some(1), Some(3)], vec![None; 2], vec![None; 2]],
-        [vec![Some(4), None], vec![Some(4), None], vec![None; 2], vec![None; 2]],
+        [
+            vec![Some(1), Some(2)],
+            vec![Some(1), Some(3)],
+            vec![None; 2],
+            vec![None; 2],
+        ],
+        [
+            vec![Some(4), None],
+            vec![Some(4), None],
+            vec![None; 2],
+            vec![None; 2],
+        ],
     ]);
     let plan = Plan::bind(&desc, source.schema(), Arc::new(MemoryQuota::new(64 << 20))).unwrap();
-    let mut selected = plan.build(source, Arc::new(EvalConfig::default()), "nonnull-survivor", std::num::NonZeroUsize::MIN).expect("valid pipeline");
+    let mut selected = plan
+        .build(
+            source,
+            Arc::new(EvalConfig::default()),
+            "nonnull-survivor",
+            std::num::NonZeroUsize::MIN,
+        )
+        .expect("valid pipeline");
     let first = block_on(selected.next_batch(32));
     assert_eq!(first.logical_rows, [0]);
     assert_eq!(first.is_drained.unwrap(), BatchExecIsDrain::Remain);
@@ -840,16 +896,34 @@ fn single_comparison_checks_a_nonnull_declaration_at_receipt() {
         let mut desc = Selection::default();
         desc.set_conditions(vec![nonnull_condition(ScalarFuncSig::LtInt, 0, 1)].into());
         let pages = vec![
-            [vec![None, Some(1)], vec![Some(5), Some(5)], vec![None; 2], vec![None; 2]],
-            [vec![Some(7), Some(2)], vec![Some(5), Some(5)], vec![None; 2], vec![None; 2]],
+            [
+                vec![None, Some(1)],
+                vec![Some(5), Some(5)],
+                vec![None; 2],
+                vec![None; 2],
+            ],
+            [
+                vec![Some(7), Some(2)],
+                vec![Some(5), Some(5)],
+                vec![None; 2],
+                vec![None; 2],
+            ],
         ];
         // The NULL is filtered: native returns the same rows.
-        assert_eq!(native_nonnull_rows(pages.clone(), &desc), [vec![1], vec![1]]);
+        assert_eq!(
+            native_nonnull_rows(pages.clone(), &desc),
+            [vec![1], vec![1]]
+        );
         let source = nonnull_pages(pages);
         let plan =
             Plan::bind(&desc, source.schema(), Arc::new(MemoryQuota::new(64 << 20))).unwrap();
         let mut selected = plan
-            .build(source, Arc::new(EvalConfig::default()), "nonnull-single-filtered", tasks)
+            .build(
+                source,
+                Arc::new(EvalConfig::default()),
+                "nonnull-single-filtered",
+                tasks,
+            )
             .expect("valid pipeline");
         let first = block_on(selected.next_batch(32));
         assert_eq!(first.logical_rows, [1], "{tasks}");
@@ -861,16 +935,34 @@ fn single_comparison_checks_a_nonnull_declaration_at_receipt() {
         let mut desc = Selection::default();
         desc.set_conditions(vec![nonnull_condition(ScalarFuncSig::NullEqInt, 0, 1)].into());
         let pages = vec![
-            [vec![Some(1), Some(2)], vec![Some(1), Some(3)], vec![None; 2], vec![None; 2]],
-            [vec![Some(4), None], vec![Some(4), None], vec![None; 2], vec![None; 2]],
+            [
+                vec![Some(1), Some(2)],
+                vec![Some(1), Some(3)],
+                vec![None; 2],
+                vec![None; 2],
+            ],
+            [
+                vec![Some(4), None],
+                vec![Some(4), None],
+                vec![None; 2],
+                vec![None; 2],
+            ],
         ];
         // The NULL survives: native returns it as a row; TiForth rejects it.
-        assert_eq!(native_nonnull_rows(pages.clone(), &desc), [vec![0], vec![0, 1]]);
+        assert_eq!(
+            native_nonnull_rows(pages.clone(), &desc),
+            [vec![0], vec![0, 1]]
+        );
         let source = nonnull_pages(pages);
         let plan =
             Plan::bind(&desc, source.schema(), Arc::new(MemoryQuota::new(64 << 20))).unwrap();
         let mut selected = plan
-            .build(source, Arc::new(EvalConfig::default()), "nonnull-single-survivor", tasks)
+            .build(
+                source,
+                Arc::new(EvalConfig::default()),
+                "nonnull-single-survivor",
+                tasks,
+            )
             .expect("valid pipeline");
         let first = block_on(selected.next_batch(32));
         assert_eq!(first.logical_rows, [0], "{tasks}");
@@ -917,23 +1009,39 @@ fn ordered_pair_checks_the_first_comparison_on_final_survivors() {
             // Native returns the stored NULL row when it survives both
             // comparisons; TiForth rejects it.
             let native_last = if survives { vec![0, 1] } else { vec![0] };
-            assert_eq!(native_nonnull_rows(pages.clone(), &desc), [vec![0], native_last]);
+            assert_eq!(
+                native_nonnull_rows(pages.clone(), &desc),
+                [vec![0], native_last]
+            );
             let source = nonnull_pages(pages);
             let plan =
                 Plan::bind(&desc, source.schema(), Arc::new(MemoryQuota::new(64 << 20))).unwrap();
             let mut selected = plan
-                .build(source, Arc::new(EvalConfig::default()), "nonnull-ordered", tasks)
+                .build(
+                    source,
+                    Arc::new(EvalConfig::default()),
+                    "nonnull-ordered",
+                    tasks,
+                )
                 .expect("valid pipeline");
             let first = block_on(selected.next_batch(32));
             assert_eq!(first.logical_rows, [0], "{tasks}");
-            assert_eq!(first.is_drained.unwrap(), BatchExecIsDrain::Remain, "{tasks}");
+            assert_eq!(
+                first.is_drained.unwrap(),
+                BatchExecIsDrain::Remain,
+                "{tasks}"
+            );
             let second = block_on(selected.next_batch(32));
             if survives {
                 let error = second.is_drained.unwrap_err().to_string();
                 assert!(error.contains("NullabilityViolation"), "{tasks}: {error}");
             } else {
                 assert_eq!(second.logical_rows, [0], "{tasks}");
-                assert_eq!(second.is_drained.unwrap(), BatchExecIsDrain::Drain, "{tasks}");
+                assert_eq!(
+                    second.is_drained.unwrap(),
+                    BatchExecIsDrain::Drain,
+                    "{tasks}"
+                );
             }
         }
     }
@@ -1009,7 +1117,14 @@ fn nonnull_pages_keep_their_validity_binding_across_survivor_runs() {
     assert_ne!(declared, physical);
     let id = "nonnull-page-bindings";
     let observation = observe(id);
-    let mut selected = plan.build(source, Arc::new(EvalConfig::default()), id, std::num::NonZeroUsize::MIN).expect("valid pipeline");
+    let mut selected = plan
+        .build(
+            source,
+            Arc::new(EvalConfig::default()),
+            id,
+            std::num::NonZeroUsize::MIN,
+        )
+        .expect("valid pipeline");
     for rows in &expected {
         let result = block_on(selected.next_batch(32));
         assert_eq!(&result.logical_rows, rows);
@@ -1193,7 +1308,9 @@ fn special_forms_pass_the_native_integer_call_check() {
     let call = |sig, children: Vec<Expr>| {
         children
             .into_iter()
-            .fold(Expr::scalar_func(sig, ty), |call, child| call.push_child(child))
+            .fold(Expr::scalar_func(sig, ty), |call, child| {
+                call.push_child(child)
+            })
             .build()
     };
     let column = |slot| Expr::column_ref(slot, ty);
@@ -1201,14 +1318,21 @@ fn special_forms_pass_the_native_integer_call_check() {
         call(ScalarFuncSig::IfInt, vec![column(0), column(1), column(2)]),
         // CASE without ELSE; TiForth supplies the NULL ELSE.
         call(ScalarFuncSig::CaseWhenInt, vec![column(0), column(1)]),
-        call(ScalarFuncSig::IfNullInt, vec![column(1), Expr::constant_int(7)]),
-        call(ScalarFuncSig::CoalesceInt, vec![column(1), column(2), column(0)]),
+        call(
+            ScalarFuncSig::IfNullInt,
+            vec![column(1), Expr::constant_int(7)],
+        ),
+        call(
+            ScalarFuncSig::CoalesceInt,
+            vec![column(1), column(2), column(0)],
+        ),
     ] {
         let statement =
             crate::tiforth_resolved::statement_settings(&EvalConfig::default()).unwrap();
-        let result = crate::tiforth_bigint::check_integer_call(&expr, "special-form-check", &statement)
-            .unwrap()
-            .expect("an integer call");
+        let result =
+            crate::tiforth_bigint::check_integer_call(&expr, "special-form-check", &statement)
+                .unwrap()
+                .expect("an integer call");
         let (declared, _) = integer_type(expr.get_field_type()).unwrap();
         assert_eq!(result.sql_type, declared, "{:?}", expr.get_sig());
     }
@@ -1236,10 +1360,65 @@ fn value_returning_special_form_condition_stays_native() {
             crate::tiforth_resolved::statement_settings(&EvalConfig::default()).unwrap();
         for expr in desc.get_conditions() {
             assert!(
-                crate::tiforth_bigint::check_integer_call(expr, "special-form-condition", &statement)
-                    .unwrap()
-                    .is_some()
+                crate::tiforth_bigint::check_integer_call(
+                    expr,
+                    "special-form-condition",
+                    &statement
+                )
+                .unwrap()
+                .is_some()
             );
+        }
+    }
+}
+
+#[test]
+fn the_first_mask_rejects_diagnostics_from_a_nested_operand() {
+    use crate::tiforth_projection::resolved::BoundInputs;
+
+    let mut bigint = FieldType::from(FieldTypeTp::LongLong);
+    bigint.set_flen(20);
+    let mut boolean = bigint.clone();
+    boolean.set_flen(1);
+    let config = Arc::new(EvalConfig::default());
+    let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+    for nested in [false, true] {
+        let column = Expr::column_ref(0, bigint.clone());
+        let left = if nested {
+            Expr::scalar_func(ScalarFuncSig::PlusInt, bigint.clone())
+                .push_child(column)
+                .push_child(Expr::constant_int(i64::MAX))
+        } else {
+            column
+        };
+        let comparison = Expr::scalar_func(ScalarFuncSig::GtInt, boolean.clone())
+            .push_child(left)
+            .push_child(Expr::column_ref(1, bigint.clone()))
+            .build();
+        // Bypass IntegerPredicate::read, which currently accepts leaves only.
+        let inputs = BoundInputs::new(
+            &[comparison],
+            &[bigint.clone(), bigint.clone()],
+            config.clone(),
+            &settings,
+            "first-mask",
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let fields = BoundInputs::fields(&inputs.logical);
+        let logical = inputs.logical_schema(&fields).unwrap();
+        let predicate = &inputs.bound[0];
+        assert_eq!(predicate.may_report(), nested);
+        assert_eq!(predicate.result_type().sql_type.kind, SqlKind::Boolean);
+        // Both trees can be compiled by a general Selection.
+        SelectionPlan::compile_local(std::slice::from_ref(predicate), logical).unwrap();
+        match ordered::compile_first_mask(predicate.clone(), logical) {
+            Err(ArrowError::NotYetImplemented(message)) if nested => {
+                assert!(message.contains("rows before a first-predicate diagnostic"));
+            }
+            Ok(_) if !nested => {}
+            _ => panic!("wrong complete-mask decision, nested={nested}"),
         }
     }
 }
