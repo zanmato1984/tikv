@@ -80,16 +80,16 @@ fn index_range(table: &Table) -> KeyRange {
 enum Route {
     Scalar(ExecType),
     Ordered,
-    UnprovedStream,
-    NativePhase,
-    NativeDistinct,
+    TableStream,
+    CompletePhase,
+    Distinct,
 }
 
 fn request(table: &Table, ctx: Context, route: Route, id: &str) -> (Request, &'static [u32]) {
     use FieldTypeTp::{Double, LongLong, NewDecimal};
     let indexed = matches!(
         route,
-        Route::Ordered | Route::NativePhase | Route::NativeDistinct
+        Route::Ordered | Route::CompletePhase | Route::Distinct
     );
     let keyed = !matches!(route, Route::Scalar(_));
     let mut dag = if indexed {
@@ -132,7 +132,7 @@ fn request(table: &Table, ctx: Context, route: Route, id: &str) -> (Request, &'s
         let mut expr = ExprDefBuilder::aggr_func(function, kind)
             .push_child(arg)
             .build();
-        expr.set_agg_func_mode(if matches!(route, Route::NativePhase) {
+        expr.set_agg_func_mode(if matches!(route, Route::CompletePhase) {
             AggFunctionMode::CompleteMode
         } else {
             AggFunctionMode::Partial1Mode
@@ -149,7 +149,7 @@ fn request(table: &Table, ctx: Context, route: Route, id: &str) -> (Request, &'s
         LongLong,
         ExprDefBuilder::constant_int(1).build(),
     );
-    if matches!(route, Route::NativeDistinct) {
+    if matches!(route, Route::Distinct) {
         count.set_has_distinct(true);
     }
     for function in [
@@ -218,7 +218,7 @@ fn hex(bytes: &[u8]) -> String {
 #[test]
 fn native_scalar_and_ordered_subtotals_across_regions() {
     let (mut cluster, engine, ctx) = new_raft_engine(1, "");
-    let (mut store, _, _) = init_data_with_details(
+    let (mut store, ..) = init_data_with_details(
         ctx.clone(),
         engine,
         &ProductTable::new(),
@@ -299,9 +299,9 @@ fn native_scalar_and_ordered_subtotals_across_regions() {
             Some("scalar_agg"),
         ),
         ("ordered", Route::Ordered, Some("ordered_agg")),
-        ("unproved-stream", Route::UnprovedStream, None),
-        ("complete-mode", Route::NativePhase, None),
-        ("distinct", Route::NativeDistinct, None),
+        ("table-stream", Route::TableStream, Some("ordered_agg")),
+        ("complete-mode", Route::CompletePhase, Some("ordered_agg")),
+        ("distinct", Route::Distinct, Some("ordered_agg")),
     ];
     let endpoints = [endpoint(&store, false), endpoint(&store, true)];
     let mut receipts = Vec::new();
@@ -452,7 +452,7 @@ fn native_scalar_and_ordered_subtotals_across_regions() {
 #[test]
 fn native_ordered_group_keys_without_functions_across_pages() {
     let (_cluster, engine, ctx) = new_raft_engine(1, "");
-    let (mut store, _, _) = init_data_with_details(
+    let (mut store, ..) = init_data_with_details(
         ctx.clone(),
         engine,
         &ProductTable::new(),

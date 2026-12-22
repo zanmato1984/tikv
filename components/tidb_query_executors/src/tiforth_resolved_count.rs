@@ -273,6 +273,41 @@ pub(super) fn bind(
     }))
 }
 
+/// The same observation of a root's Arrow page: each row's count and key
+/// (page columns 1 and 0).
+#[cfg(feature = "testexport")]
+pub(super) fn observe_arrow_handoff(
+    observer: &Option<crate::tiforth_projection_test::Observer>,
+    output: &crate::tiforth_wire::ArrowOutput,
+    drained: bool,
+) {
+    use arrow_array::{Array, Int64Array};
+
+    let Some(observer) = observer else {
+        return;
+    };
+    let mut trace = observer.lock().unwrap();
+    for page in &output.pages {
+        let n = page.batch.num_rows();
+        if n > 0 {
+            let column = |slot: usize| {
+                page.batch
+                    .column(slot)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("grouped COUNT handoff column")
+            };
+            let (count, key) = (column(1), column(0));
+            let value = |array: &Int64Array, i: usize| array.is_valid(i).then(|| array.value(i));
+            trace
+                .count_key_rows
+                .push((0..n).map(|i| [value(count, i), value(key, i)]).collect());
+            trace.pages.push((n, drained));
+        }
+    }
+    trace.finishes += usize::from(drained);
+}
+
 #[cfg(feature = "testexport")]
 pub(super) fn observe_handoff(
     observer: &Option<crate::tiforth_projection_test::Observer>,

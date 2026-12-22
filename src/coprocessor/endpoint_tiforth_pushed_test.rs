@@ -210,7 +210,8 @@ fn tiforth_sql_storage_requests() {
                 let response =
                     block_on(endpoint.parse_and_handle_unary_request(request.clone(), None));
                 let stages = selection_observations(&dag, &observed);
-                let projections = stage_observations(&dag, &observed, tipb::ExecType::TypeProjection);
+                let projections =
+                    stage_observations(&dag, &observed, tipb::ExecType::TypeProjection);
                 pair[arm] = json!({
                     "outer_response_hex":hex::encode(response.write_to_bytes().unwrap()),
                     "packet_hex":hex::encode(response.get_data()),

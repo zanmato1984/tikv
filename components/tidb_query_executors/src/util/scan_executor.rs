@@ -26,7 +26,13 @@ pub trait ScanExecutorImpl: Send {
     /// Gets a mutable reference of the executor context.
     fn mut_context(&mut self) -> &mut EvalContext;
 
-    fn build_column_vec(&self, scan_rows: usize) -> LazyBatchColumnVec;
+    fn build_column_vec(&mut self, scan_rows: usize) -> LazyBatchColumnVec;
+
+    /// The fill of a column vector stopped after `rows` complete rows, with or
+    /// without an error. Columns this implementation does not fill row by row
+    /// (scan columns a TiForth chain reads as Arrow, `tiforth_scan`) get their
+    /// entries for those rows here, before the columns are made regular.
+    fn finish_rows(&mut self, _columns: &mut LazyBatchColumnVec, _rows: usize) {}
 
     /// Accepts a key value pair and fills the column vector.
     ///
@@ -146,10 +152,12 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
         assert!(scan_rows > 0);
 
         let mut scanned_kv_bytes: u64 = 0;
+        let mut filled = 0;
         for i in 0..scan_rows {
             let some_row = match self.scanner.next_opt(i == scan_rows - 1).await {
                 Ok(r) => r,
                 Err(e) => {
+                    self.imp.finish_rows(columns, filled);
                     // Persist partial work already done in this batch before propagating errors.
                     if scanned_kv_bytes > 0 {
                         record_executor_work(self.executor_name, scanned_kv_bytes);
@@ -178,14 +186,17 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                     // not immediately fail when there are errors, these irregular columns may
                     // further cause future executors to panic. So let's truncate these columns to
                     // make they all have N-1 rows in that case.
+                    self.imp.finish_rows(columns, filled);
                     columns.truncate_into_equal_length();
                     if scanned_kv_bytes > 0 {
                         record_executor_work(self.executor_name, scanned_kv_bytes);
                     }
                     return Err(e);
                 }
+                filled += 1;
             } else {
                 // Drained
+                self.imp.finish_rows(columns, filled);
                 if scanned_kv_bytes > 0 {
                     record_executor_work(self.executor_name, scanned_kv_bytes);
                 }
@@ -193,6 +204,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             }
         }
 
+        self.imp.finish_rows(columns, filled);
         if scanned_kv_bytes > 0 {
             record_executor_work(self.executor_name, scanned_kv_bytes);
         }

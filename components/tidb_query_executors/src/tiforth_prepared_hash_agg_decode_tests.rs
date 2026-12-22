@@ -10,6 +10,7 @@ use tracker::{
 
 use super::*;
 use crate::{
+    BatchProjectionExecutor, BatchSimpleAggregationExecutor, BatchStreamAggregationExecutor,
     fast_hash_aggr_executor::BatchFastHashAggregationExecutor, util::mock_executor::MockExecutor,
 };
 
@@ -57,7 +58,7 @@ fn request() -> (Expr, Expr, Aggregation) {
     (key, argument, request)
 }
 
-fn read_error_and_work(exec: &mut impl BatchExecutor) -> (String, u64) {
+fn read_error_and_work(exec: &mut impl BatchExecutor) -> (String, u64, u64) {
     let token = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::new(
         &Default::default(),
         RequestType::CoprocessorDag,
@@ -70,7 +71,11 @@ fn read_error_and_work(exec: &mut impl BatchExecutor) -> (String, u64) {
     assert!(result.logical_rows.is_empty());
     assert!(result.warnings.warnings.is_empty());
     let error = result.is_drained.unwrap_err().to_string();
-    (error, tracker.metrics.executor_work_batch_fast_hash_aggr)
+    (
+        error,
+        tracker.metrics.executor_work_batch_fast_hash_aggr,
+        tracker.metrics.executor_work_batch_simple_aggr,
+    )
 }
 
 #[test]
@@ -92,6 +97,7 @@ fn direct_group_key_and_avg_decode_preserve_native_work_order() {
         let quota = Arc::new(MemoryQuota::new(128 * 1024));
         let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
         let mut grouped = BlockingPlan::bind_aggregate(
+            AggregateKind::Hash,
             &request,
             input.schema(),
             config.clone(),
@@ -99,6 +105,7 @@ fn direct_group_key_and_avg_decode_preserve_native_work_order() {
             quota.clone().into(),
             NonZeroUsize::MIN,
             "direct_hash_agg_decode",
+            Default::default(),
         )
         .unwrap()
         .into_option()
@@ -111,6 +118,7 @@ fn direct_group_key_and_avg_decode_preserve_native_work_order() {
             "{off:?}"
         );
         assert_eq!(off.1, expected_work);
+        assert_eq!(off.2, 0);
         assert_eq!(on, off);
         assert_eq!(quota.in_use(), 0);
         eprintln!(
@@ -126,4 +134,72 @@ fn direct_group_key_and_avg_decode_preserve_native_work_order() {
     assert_eq!(result.logical_rows, vec![2, 0]);
     assert_eq!(result.physical_columns[0].raw()[0], [INVALID_KEY]);
     assert_eq!(result.physical_columns[1].raw()[0], [INVALID_AVG_ARG]);
+}
+
+/// StreamAgg decodes its keys first and charges neither HashAgg nor SimpleAgg.
+/// SimpleAgg charges all the calls even when the first argument fails.
+/// The unused second physical row contains bad data in both columns.
+#[test]
+fn scalar_and_stream_charge_on_the_native_side_of_decode() {
+    let config = Arc::new(EvalConfig::default());
+    let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+    for kind in [AggregateKind::Scalar, AggregateKind::Ordered] {
+        for broken_key in [true, false] {
+            let (_, _, mut request) = request();
+            let (off, flag, simple_work) = match kind {
+                AggregateKind::Scalar => {
+                    request.clear_group_by();
+                    let call = ExprDefBuilder::aggr_func(ExprType::Count, FieldTypeTp::LongLong)
+                        .push_child(ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong))
+                        .build();
+                    request.mut_agg_func().push(call);
+                    let mut native = BatchSimpleAggregationExecutor::new(
+                        config.clone(),
+                        source(broken_key, true),
+                        request.get_agg_func().to_vec(),
+                    )
+                    .unwrap();
+                    (read_error_and_work(&mut native), INVALID_AVG_ARG, 4)
+                }
+                AggregateKind::Ordered => {
+                    let mut native = BatchStreamAggregationExecutor::new(
+                        config.clone(),
+                        source(broken_key, true),
+                        request.get_group_by().to_vec(),
+                        request.get_agg_func().to_vec(),
+                    )
+                    .unwrap();
+                    let flag = if broken_key {
+                        INVALID_KEY
+                    } else {
+                        INVALID_AVG_ARG
+                    };
+                    (read_error_and_work(&mut native), flag, 0)
+                }
+                AggregateKind::Hash => unreachable!(),
+            };
+            let input = source(broken_key, true);
+            let quota = Arc::new(MemoryQuota::new(1 << 20));
+            let mut actual = BlockingPlan::bind_aggregate(
+                kind,
+                &request,
+                input.schema(),
+                config.clone(),
+                &settings,
+                quota.clone().into(),
+                NonZeroUsize::new(4).unwrap(),
+                "decode_work",
+                Default::default(),
+            )
+            .unwrap()
+            .into_option()
+            .expect("bound before decode")
+            .build(input, "decode_work");
+            let on = read_error_and_work(&mut actual);
+            assert!(off.0.contains(&format!("datum flag {flag}")), "{off:?}");
+            assert_eq!((off.1, off.2), (0, simple_work));
+            assert_eq!(on, off);
+            assert_eq!(quota.in_use(), 0);
+        }
+    }
 }

@@ -1,7 +1,8 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 //! Physical read stages of TiDB's meter tests. SQL statement accounting is
-//! upstream of this coprocessor runner. The quota here is the adapter's account.
+//! upstream of this coprocessor runner. The quota here is the adapter's
+//! account.
 use super::*;
 
 type Store = (FixtureStorage, KeyRange);
@@ -19,7 +20,7 @@ fn pages(
         .map(|e| observe(e.get_executor_id()))
         .collect();
     let options = TiforthOptions {
-        quota: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone().into()),
         ..TiforthOptions::default()
     };
     let mut runner = fixture_runner(request.clone(), storage, options);

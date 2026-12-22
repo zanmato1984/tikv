@@ -255,7 +255,8 @@ fn nullable_payload(mut case: Case) -> Value {
     rhs.mut_field_type().set_flag(id_column.get_flag() as u32);
     rhs.mut_field_type().set_flen(id_column.get_column_len());
 
-    // The historical a < id control alternates signed extrema and every third b is NULL.
+    // The historical a < id control alternates signed extrema and every third b is
+    // NULL.
     for (i, row) in case.input.iter_mut().enumerate() {
         let i = i as i64;
         let a = if i % 2 == 0 { i64::MIN } else { i64::MAX };
@@ -301,7 +302,7 @@ fn selection_over_two_ranges(case: &Case, split: usize, enabled: bool) -> Value 
     right.set_start(boundary);
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
-        quota: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone().into()),
         ..TiforthOptions::default()
     };
     let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
@@ -354,7 +355,7 @@ fn stop_selection(
     let (store, range) = fixture_storage(&request, &case.input);
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
-        quota: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone().into()),
         ..TiforthOptions::default()
     };
     let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
@@ -452,24 +453,51 @@ fn physical_bare_scan(
     let scan = &request.get_executors()[0];
     let original = &case.dag.get_executors()[0];
     assert_eq!(scan.get_tp(), ExecType::TypeTableScan);
-    assert_eq!(scan.get_tbl_scan().get_table_id(), original.get_tbl_scan().get_table_id());
+    assert_eq!(
+        scan.get_tbl_scan().get_table_id(),
+        original.get_tbl_scan().get_table_id()
+    );
     let columns = scan.get_tbl_scan().get_columns();
     let width = columns.len();
     assert_eq!(width, original.get_tbl_scan().get_columns().len());
-    assert_eq!(request.get_output_offsets(), (0..width as u32).collect::<Vec<_>>());
+    assert_eq!(
+        request.get_output_offsets(),
+        (0..width as u32).collect::<Vec<_>>()
+    );
     for (field, original) in columns.iter().zip(original.get_tbl_scan().get_columns()) {
-        assert_eq!((field.get_column_id(), field.get_tp(), field.get_flag(), field.get_column_len(), field.get_decimal(), field.get_collation()),
-            (original.get_column_id(), original.get_tp(), original.get_flag(), original.get_column_len(), original.get_decimal(), original.get_collation()));
+        assert_eq!(
+            (
+                field.get_column_id(),
+                field.get_tp(),
+                field.get_flag(),
+                field.get_column_len(),
+                field.get_decimal(),
+                field.get_collation()
+            ),
+            (
+                original.get_column_id(),
+                original.get_tp(),
+                original.get_flag(),
+                original.get_column_len(),
+                original.get_decimal(),
+                original.get_collation()
+            )
+        );
     }
     let bytes = |raw| json_datum(&Datum::Bytes(raw));
     let parsed = bytes(request.write_to_bytes().unwrap());
     let options = TiforthOptions {
-        quota: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone().into()),
         task_count: crate::runner::harness_task_count(),
         ..TiforthOptions::default()
     };
     let mut runner = fixture_runner(request, (store, range.clone()), options);
-    let fields: Vec<_> = runner.out_most_executor.schema().iter().map(describe).collect();
+    let fields: Vec<_> = runner
+        .out_most_executor
+        .schema()
+        .iter()
+        .map(describe)
+        .collect();
     assert_eq!(width, fields.len());
     let mut result = json!({"dag_hex":bytes(submitted.to_vec()), "parsed_dag_hex":parsed, "route":"native", "fields":fields,
         "range":[bytes(range.get_start().to_vec()),bytes(range.get_end().to_vec())],
@@ -493,8 +521,13 @@ fn physical_bare_scan(
             }
             result["datum_hex"] = json!(datums);
             result["warning_count"] = json!(response.get_warning_count());
-            result["warnings"] = json!(response.get_warnings().iter().map(|w|
-                json!({"code":w.get_code(),"message":w.get_msg()})).collect::<Vec<_>>());
+            result["warnings"] = json!(
+                response
+                    .get_warnings()
+                    .iter()
+                    .map(|w| json!({"code":w.get_code(),"message":w.get_msg()}))
+                    .collect::<Vec<_>>()
+            );
             result["response_hex"] = bytes(response.write_to_bytes().unwrap());
         }
         Err(error) => match *error.0 {
@@ -507,7 +540,13 @@ fn physical_bare_scan(
     result
 }
 
-fn committed_row_control(case: &Case, range: &KeyRange, source: &Value, item: &Value, bare: &[u8]) -> Value {
+fn committed_row_control(
+    case: &Case,
+    range: &KeyRange,
+    source: &Value,
+    item: &Value,
+    bare: &[u8],
+) -> Value {
     assert_eq!(item["dag_hex"], source["dag_hex"]);
     assert_eq!(item["range"], source["fixture_storage"]["range"]);
     let original = item["original"].as_array().unwrap();
@@ -555,11 +594,14 @@ fn wire_control(case: &Case) -> Value {
 
     let data: Value = serde_json::from_slice(
         &fs::read(std::env::var_os("TIFORTH_COMMITTED_WIRE").unwrap()).unwrap(),
-    ).unwrap();
+    )
+    .unwrap();
     let physical = &data[&case.id];
     let bare = physical["bare_scan_dag_hex"].as_str().unwrap();
-    let bare: Vec<_> = (0..bare.len()).step_by(2)
-        .map(|i| u8::from_str_radix(&bare[i..i + 2], 16).unwrap()).collect();
+    let bare: Vec<_> = (0..bare.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&bare[i..i + 2], 16).unwrap())
+        .collect();
     let (store, range) = fixture_storage(&case.dag, &case.input);
     let mut reader = store.clone();
     let interval = IntervalRange {
@@ -571,17 +613,24 @@ fn wire_control(case: &Case) -> Value {
     let mut records = Vec::new();
     while let Some(record) = reader.scan_next_entry().unwrap() {
         let handle = table::decode_int_handle(&record.key).unwrap();
-        records.push(json!({"key_hex":bytes(record.key), "value_hex":bytes(record.value), "handle":handle}));
+        records.push(
+            json!({"key_hex":bytes(record.key), "value_hex":bytes(record.value), "handle":handle}),
+        );
     }
     assert_eq!(records.len(), case.input.len());
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     for (setting, enabled) in [("off", false), ("on", true)] {
         result[setting] = case.execute_storage(enabled, &quota, (store.clone(), range.clone()));
-        result[setting]["bare_scan"] = physical_bare_scan(case, &bare, store.clone(), &range, &quota, enabled);
+        result[setting]["bare_scan"] =
+            physical_bare_scan(case, &bare, store.clone(), &range, &quota, enabled);
     }
     assert_eq!(quota.in_use(), 0);
     let scan = case.dag.get_executors()[0].get_tbl_scan();
-    let columns: Vec<_> = scan.get_columns().iter().map(|c| bytes(c.write_to_bytes().unwrap())).collect();
+    let columns: Vec<_> = scan
+        .get_columns()
+        .iter()
+        .map(|c| bytes(c.write_to_bytes().unwrap()))
+        .collect();
     result["dag_hex"] = bytes(case.dag.write_to_bytes().unwrap());
     result["fixture_storage"] = json!({
         "table_id":scan.get_table_id(), "columns_hex":columns,
@@ -627,8 +676,16 @@ fn condition_order() -> Vec<Value> {
             assert!(reference["error"].is_null());
             let mut pair = case.pair();
             let encoded = case.dag.write_to_bytes().unwrap();
-            pair["source_dag_hex"] = json!(encoded.iter().map(|b| format!("{b:02x}")).collect::<String>());
-            assert_eq!(pair["on"]["witness"]["adapter"]["ordered_inputs"], ref_modes["on"]["ordered_inputs"]);
+            pair["source_dag_hex"] = json!(
+                encoded
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            );
+            assert_eq!(
+                pair["on"]["witness"]["adapter"]["ordered_inputs"],
+                ref_modes["on"]["ordered_inputs"]
+            );
             pair
         })
         .collect()
@@ -730,8 +787,13 @@ pub(super) fn run() -> Vec<Value> {
                     ("unary_deadline", false, true),
                 ] {
                     let source = if streaming { "off" } else { mode };
-                    let delivery =
-                        stop_selection(&case, &observed[source]["rows"], enabled, streaming, expire);
+                    let delivery = stop_selection(
+                        &case,
+                        &observed[source]["rows"],
+                        enabled,
+                        streaming,
+                        expire,
+                    );
                     observed[mode]["first_page_controls"][name] = delivery;
                 }
             }
@@ -785,9 +847,19 @@ fn original_integer_projections() {
         assert_eq!(on["witness"]["opens"], json!(["projection"]));
         assert_eq!(on["witness"]["finishes"], 1);
         let pages = on["witness"]["pages"].as_array().unwrap();
-        let returned: usize = pages.iter().map(|page| page[0].as_u64().unwrap() as usize).sum();
-        assert_eq!(returned, pair["scan_rows"].as_array().unwrap().len(), "{id}");
-        if matches!(id, "projection/mixed_signedness" | "projection_control/integer-defaults") {
+        let returned: usize = pages
+            .iter()
+            .map(|page| page[0].as_u64().unwrap() as usize)
+            .sum();
+        assert_eq!(
+            returned,
+            pair["scan_rows"].as_array().unwrap().len(),
+            "{id}"
+        );
+        if matches!(
+            id,
+            "projection/mixed_signedness" | "projection_control/integer-defaults"
+        ) {
             assert_eq!(on["witness"]["arrow_types"], json!(["Boolean", "UInt64"]));
         }
     }
@@ -803,7 +875,9 @@ fn paged_request_runs_one_task() {
         field(FieldTypeTp::LongLong, 20, 0),
         field(FieldTypeTp::LongLong, 20, 0),
     ];
-    let rows: Vec<_> = (0..100).map(|i| vec![Datum::I64(i), Datum::I64(50)]).collect();
+    let rows: Vec<_> = (0..100)
+        .map(|i| vec![Datum::I64(i), Datum::I64(50)])
+        .collect();
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     for (paging_size, tasks, survivors) in [(None, 4, 50), (Some(64), 1, 50)] {
         let id = format!("paged-task-count/{}", paging_size.is_some());
@@ -825,7 +899,7 @@ fn paged_request_runs_one_task() {
             None,
             Arc::new(QuotaLimiter::default()),
             TiforthOptions {
-                quota: Some(quota.clone()),
+                quota: Some(quota.clone().into()),
                 task_count: NonZeroUsize::new(4).unwrap(),
                 ..TiforthOptions::default()
             },
@@ -852,7 +926,9 @@ fn deadline_is_checked_before_every_source_page() {
         field(FieldTypeTp::LongLong, 20, 0),
         field(FieldTypeTp::LongLong, 20, 0),
     ];
-    let rows: Vec<_> = (0..100).map(|i| vec![Datum::I64(i), Datum::I64(50)]).collect();
+    let rows: Vec<_> = (0..100)
+        .map(|i| vec![Datum::I64(i), Datum::I64(50)])
+        .collect();
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     for shape in ["selection", "selection-projection"] {
         let mut reference = None;
@@ -882,7 +958,7 @@ fn deadline_is_checked_before_every_source_page() {
                 None,
                 Arc::new(QuotaLimiter::default()),
                 TiforthOptions {
-                    quota: enabled.then(|| quota.clone()),
+                    quota: enabled.then(|| quota.clone().into()),
                     task_count: NonZeroUsize::new(tasks).unwrap(),
                     ..TiforthOptions::default()
                 },
@@ -949,14 +1025,19 @@ fn deadline_is_checked_before_every_source_page() {
 /// columns holds those two columns, half the bytes of one over all four.
 #[test]
 fn projection_imports_only_referenced_columns() {
-    let fs: Vec<_> = (0..4).map(|_| field(FieldTypeTp::LongLong, 20, 0)).collect();
+    let fs: Vec<_> = (0..4)
+        .map(|_| field(FieldTypeTp::LongLong, 20, 0))
+        .collect();
     let rows: Vec<_> = (0..100)
         .map(|i| (0..4).map(|c| Datum::I64(i * 4 + c)).collect())
         .collect();
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let expected = [
         (vec![(1, 3)], vec!["col_1", "col_3"]),
-        (vec![(0, 1), (2, 3)], vec!["col_0", "col_1", "col_2", "col_3"]),
+        (
+            vec![(0, 1), (2, 3)],
+            vec!["col_0", "col_1", "col_2", "col_3"],
+        ),
     ];
     let mut bytes = vec![];
     for (pairs, names) in expected {
@@ -983,7 +1064,7 @@ fn projection_imports_only_referenced_columns() {
             None,
             Arc::new(QuotaLimiter::default()),
             TiforthOptions {
-                quota: Some(quota.clone()),
+                quota: Some(quota.clone().into()),
                 task_count: crate::runner::harness_task_count(),
                 ..TiforthOptions::default()
             },

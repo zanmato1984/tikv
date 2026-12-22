@@ -1,5 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
-//! The SQL TableReader and a separate replay of all bound relational expressions.
+//! The SQL TableReader and a separate replay of all bound relational
+//! expressions.
 use super::*;
 
 fn from_hex(s: &str) -> Vec<u8> {
@@ -36,7 +37,7 @@ fn execute(
         .collect();
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
-        quota: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone().into()),
         task_count: crate::runner::harness_task_count(),
         ..TiforthOptions::default()
     };

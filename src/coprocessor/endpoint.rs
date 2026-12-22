@@ -90,7 +90,7 @@ pub struct Endpoint<E: Engine> {
     background_limited_semaphore: Option<Arc<Semaphore>>,
     /// The memory quota for coprocessor requests.
     memory_quota: Arc<MemoryQuota>,
-    tiforth_memory_quota: Arc<MemoryQuota>,
+    tiforth_memory_quota: tidb_query_executors::runner::OperatorQuota,
     enable_tiforth: bool,
     route_capture: Option<tidb_query_executors::runner::RouteCapture>,
     tiforth_task_count: std::num::NonZeroUsize,
@@ -158,7 +158,10 @@ impl<E: Engine> tikv_util::AssertSend for Endpoint<E> {}
 impl<E: Engine> Endpoint<E> {
     /// Attach a statement-local recorder to this handle only. A replay can
     /// clone the endpoint per request while sharing the read pool and quota.
-    pub fn with_route_capture(mut self, capture: tidb_query_executors::runner::RouteCapture) -> Self {
+    pub fn with_route_capture(
+        mut self,
+        capture: tidb_query_executors::runner::RouteCapture,
+    ) -> Self {
         self.route_capture = Some(capture);
         self
     }
@@ -170,7 +173,7 @@ impl<E: Engine> Endpoint<E> {
 
     #[cfg(feature = "testexport")]
     pub fn tiforth_memory_quota_for_test(&self) -> &Arc<MemoryQuota> {
-        &self.tiforth_memory_quota
+        self.tiforth_memory_quota.pool()
     }
 
     /// The memory quota in use once the request's read-pool task has
@@ -184,7 +187,7 @@ impl<E: Engine> Endpoint<E> {
             let in_use = self
                 .memory_quota
                 .in_use()
-                .saturating_add(self.tiforth_memory_quota.in_use());
+                .saturating_add(self.tiforth_memory_quota.pool().in_use());
             if in_use == 0 || std::time::Instant::now() >= deadline {
                 return in_use;
             }
@@ -244,7 +247,7 @@ impl<E: Engine> Endpoint<E> {
             shared_semaphore,
             background_limited_semaphore,
             memory_quota,
-            tiforth_memory_quota,
+            tiforth_memory_quota: tiforth_memory_quota.into(),
             enable_tiforth: cfg.end_point_enable_tiforth,
             route_capture: None,
             // Config validation keeps the count within 1..=MAX_TIFORTH_TASKS.

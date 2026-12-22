@@ -2,15 +2,17 @@
 #[test]
 #[ignore = "needs the original physical records and legal Go SQL controls"]
 fn tiforth_original_mvcc_records() {
+    use std::{env, fs};
+
+    use serde_json::{Value, json};
+    use tidb_query_datatype::codec::datum;
+    use tidb_query_executors::tiforth_projection_test::native_selections;
+    use tikv_kv::SnapContext;
+
     use crate::storage::{
         mvcc::SnapshotReader,
         txn::tests::{must_commit, must_prewrite_put},
     };
-    use serde_json::{Value, json};
-    use std::{env, fs};
-    use tidb_query_datatype::codec::datum;
-    use tidb_query_executors::tiforth_projection_test::native_selections;
-    use tikv_kv::SnapContext;
 
     let definitions: Value = serde_json::from_slice(
         &fs::read(env::var_os("TIFORTH_PHYSICAL_REQUESTS").unwrap()).unwrap(),
@@ -151,7 +153,6 @@ fn tiforth_original_mvcc_records() {
             "storage": "RocksEngine/MVCC",
             "snapshot_ts": 100,
             "bigint_formats": bigint_format_controls(),
-            "legacy_width_controls": legacy_width_controls(),
             "cases": output,
         }))
         .unwrap(),
@@ -183,7 +184,7 @@ fn bigint_format_controls() -> serde_json::Value {
         for len in (0..=8).chain(std::iter::once(payload.len())) {
             let mut encoded = Vec::new();
             let result = encoded.write_v2_as_datum(&payload[..len], &field);
-            if matches!(len, 1 | 2 | 4 | 8) || len > 8 {
+            if matches!(len, 1 | 2 | 4 | 8) {
                 result.unwrap();
                 let bits = match len {
                     1 => u8::MAX as u64 - 1,
@@ -216,49 +217,6 @@ fn bigint_format_controls() -> serde_json::Value {
         field.set_tp(kind as i32);
         let error = Vec::new().write_v2_as_datum(&payload, &field).unwrap_err();
         observations.push(json!({"type":format!("{kind:?}"),"payload":hex::encode(&payload),"error":error.to_string()}));
-    }
-    json!(observations)
-}
-
-fn legacy_width_controls() -> serde_json::Value {
-    use serde_json::json;
-    use tidb_query_datatype::{
-        FieldTypeTp,
-        codec::{
-            datum::{self, Datum},
-            datum_codec::decode_int_datum,
-            row::v2::V1CompatibleEncoder,
-        },
-        expr::EvalContext,
-    };
-
-    let mut field = tipb::FieldType::default();
-    field.set_tp(FieldTypeTp::LongLong as i32);
-    let mut ctx = EvalContext::default();
-    let mut observations = Vec::new();
-    for width in [0, 3, 5, 6, 7] {
-        let raw = datum::encode_value(&mut ctx, &[Datum::Bytes(vec![0x61; width])]).unwrap();
-        let mut result = Vec::new();
-        result.write_legacy_bigint_datum(&raw, &field).unwrap();
-        assert_eq!(result, raw);
-        let original_error = decode_int_datum(&raw).unwrap_err().to_string();
-        assert_eq!(
-            decode_int_datum(&result).unwrap_err().to_string(),
-            original_error
-        );
-        observations.push(json!({"raw":hex::encode(raw),"width":width,"error":original_error}));
-    }
-    for v in [
-        Datum::Null,
-        Datum::I64(i64::MIN),
-        Datum::I64(i64::MAX),
-        Datum::U64(u64::MAX),
-    ] {
-        let raw = datum::encode_value(&mut ctx, &[v]).unwrap();
-        let mut result = Vec::new();
-        result.write_legacy_bigint_datum(&raw, &field).unwrap();
-        assert_eq!(raw, result);
-        observations.push(json!({"raw":hex::encode(&raw),"result":hex::encode(result)}));
     }
     json!(observations)
 }

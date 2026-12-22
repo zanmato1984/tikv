@@ -85,7 +85,7 @@ fn submit_page(
     let capture = RouteCapture::new("group:1".into(), "dag".into());
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let opts = TiforthOptions {
-        quota: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone().into()),
         capture: Some(capture.clone()),
         task_count: NonZeroUsize::new(4).unwrap(),
     };
@@ -151,7 +151,7 @@ fn run_page(
                 summaries[1].get_num_produced_rows()
             );
         }
-    } else {
+    } else if last_exec.get_tp() != ExecType::TypeStreamAgg {
         rows.sort_by_cached_key(Value::to_string);
     }
     Reply {
@@ -651,6 +651,462 @@ fn grouped_preserves_the_input_binding_refusal() {
                 assert_eq!(node["engine"], "native", "{node}");
                 assert_eq!(node["reason"], why, "{node}");
             }
+        }
+    }
+}
+
+#[test]
+fn first_use_at_group_key_argument_and_sort_key() {
+    let mut text = field(FieldTypeTp::VarChar, 20, 0);
+    text.set_collate(-46);
+    text.set_charset("utf8mb4".into());
+    let fields = [field(FieldTypeTp::LongLong, 20, 0), text];
+    for (shape, mut request) in [
+        (
+            "key",
+            grouped(&fields, &[1], vec![count(column(0, &fields))]),
+        ),
+        (
+            "argument",
+            grouped(&fields, &[0], vec![count(column(1, &fields))]),
+        ),
+        ("order", ordered(&fields, &[(1, false)], 2)),
+    ] {
+        let guard = selection(vec![call(GtInt, column(0, &fields), literal(0))]);
+        let end = request.mut_executors().pop().unwrap();
+        request.mut_executors().push(guard);
+        request.mut_executors().push(end);
+        for keep in [false, true] {
+            let input = vec![
+                vec![Datum::I64(3), Datum::Bytes(b"z".to_vec())],
+                vec![Datum::I64(if keep { 2 } else { 0 }), Datum::I64(7)],
+                vec![Datum::I64(1), Datum::Bytes(b"a".to_vec())],
+            ];
+            let (store, range) = fixture_storage(&request, &input);
+            let mut results = Vec::new();
+            for enabled in [false, true] {
+                let (reply, routes) = submit_page(&request, &store, &range, None, None, enabled);
+                let engine = if enabled { "tiforth" } else { "native" };
+                for route in &routes[1..] {
+                    assert_eq!(route["engine"], engine, "{shape}: {routes:?}");
+                }
+                let result = reply
+                    .map(|(response, token)| {
+                        assert!(token.is_none() && !response.has_error());
+                        let mut rows = decode(&response, 2);
+                        if shape != "order" {
+                            rows.sort_by_cached_key(Value::to_string);
+                        }
+                        rows
+                    })
+                    .map_err(|e| format!("{e:?}"));
+                results.push(result);
+            }
+            assert_eq!(results[0], results[1], "{shape}, keep={keep}");
+            if keep {
+                assert!(
+                    results[0]
+                        .as_ref()
+                        .unwrap_err()
+                        .contains("Unsupported datum flag 8")
+                );
+            } else {
+                assert_eq!(results[0].as_ref().unwrap().len(), 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn bad_output_only_cell_follows_native_response_encoding() {
+    let mut text = field(FieldTypeTp::VarString, 16, FieldTypeFlag::BINARY.bits());
+    text.set_charset("binary".into());
+    text.set_collate(63);
+    let fields = [field(FieldTypeTp::LongLong, 20, 0), text];
+    for encoding in [EncodeType::TypeDefault, EncodeType::TypeChunk] {
+        for alias in [false, true] {
+            let filter = selection(vec![call(GtInt, column(0, &fields), literal(0))]);
+            let mut nodes = vec![scan(&fields), filter];
+            if alias {
+                nodes.push(project(vec![column(1, &fields)]));
+            }
+            let mut request = dag(nodes, vec![if alias { 0 } else { 1 }]);
+            request.set_encode_type(encoding);
+            let input = vec![vec![Datum::I64(1), Datum::I64(7)]];
+            let (store, range) = fixture_storage(&request, &input);
+            let mut replies = Vec::new();
+            for enabled in [false, true] {
+                let (reply, routes) = submit_page(&request, &store, &range, None, None, enabled);
+                if enabled {
+                    assert_eq!(routes[1]["engine"], "tiforth", "{routes:?}");
+                }
+                replies.push(
+                    reply
+                        .map(|(response, token)| {
+                            assert!(token.is_none() && !response.has_error());
+                            (
+                                response.get_encode_type(),
+                                response
+                                    .get_chunks()
+                                    .iter()
+                                    .map(|c| c.get_rows_data().to_vec())
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                        .map_err(|e| format!("{e:?}")),
+                );
+            }
+            assert_eq!(replies[0], replies[1], "{encoding:?}, alias={alias}");
+            if encoding == EncodeType::TypeDefault {
+                assert!(replies[0].is_ok());
+            }
+        }
+    }
+}
+
+/// The plan supplies the order. An expression can yield the same key on
+/// both sides of a different key. StreamAgg must compare adjacent runs
+/// and HashAgg must combine all rows for each key.
+#[test]
+fn grouping_computed_keys_preserves_native_runs() {
+    let fields = [
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, 0),
+    ];
+    let input = vec![
+        vec![Datum::I64(0), Datum::I64(0)],
+        vec![Datum::I64(1), Datum::I64(0)],
+        vec![Datum::I64(2), Datum::I64(-2)],
+    ];
+    for ordered in [false, true] {
+        let mut key = call(PlusInt, column(0, &fields), column(1, &fields));
+        key.set_field_type(fields[0].clone());
+        let mut req = grouped(&fields, &[0], vec![count(column(0, &fields))]);
+        let desc = &mut req.mut_executors()[1];
+        desc.mut_aggregation().mut_group_by()[0] = key;
+        if ordered {
+            desc.set_tp(ExecType::TypeStreamAgg);
+        }
+        let (store, range) = fixture_storage(&req, &input);
+        for enabled in [false, true] {
+            let (result, routes) = submit_page(&req, &store, &range, None, None, enabled);
+            let (reply, token) = result.unwrap();
+            assert!(token.is_none() && !reply.has_error());
+            assert_eq!(reply.get_warning_count(), 0);
+            let mut rows = decode(&reply, 2);
+            if ordered {
+                assert_eq!(json!(rows), json!([[1, 0], [1, 1], [1, 0]]));
+            } else {
+                rows.sort_by_cached_key(Value::to_string);
+                assert_eq!(json!(rows), json!([[1, 1], [2, 0]]));
+            }
+            assert_eq!(
+                routes[1]["engine"],
+                if enabled { "tiforth" } else { "native" },
+                "{routes:?}"
+            );
+        }
+    }
+}
+
+/// A run can cross a physical range boundary, including on a reverse scan.
+/// The second projected value is the key. Repeating it must preserve both
+/// output positions. A computed nullable argument reuses the value column.
+#[test]
+fn ordered_projection_preserves_runs_across_reverse_ranges() {
+    let fields = [
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, 0),
+    ];
+    let input = vec![
+        vec![Datum::I64(10), Datum::I64(1)],
+        vec![Datum::I64(20), Datum::I64(2)],
+        vec![Datum::Null, Datum::I64(2)],
+        vec![Datum::I64(40), Datum::I64(3)],
+        vec![Datum::I64(50), Datum::Null],
+    ];
+    let mut arg = call(PlusInt, column(0, &fields), literal(1));
+    arg.set_field_type(fields[0].clone());
+    for calls in [vec![], vec![count(arg)]] {
+        let width = 2 + calls.len();
+        let mut req = grouped(&fields, &[1, 1], calls);
+        req.mut_executors()[0].mut_tbl_scan().set_desc(true);
+        req.mut_executors()[1].set_tp(ExecType::TypeStreamAgg);
+        let projection = project(vec![column(0, &fields), column(1, &fields)]);
+        let mut chain: Vec<Executor> = req.take_executors().into();
+        chain.insert(1, projection);
+        req.set_executors(chain.into());
+        let (store, mut lower) = fixture_storage(&req, &input);
+        let mut upper = lower.clone();
+        let split = table::encode_row_key(41, 2);
+        lower.set_end(split.clone());
+        upper.set_start(split);
+        for enabled in [false, true] {
+            let capture = RouteCapture::new("runs:1".into(), "dag".into());
+            let quota = Arc::new(MemoryQuota::new(64 << 20));
+            let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
+                req.clone(),
+                vec![lower.clone(), upper.clone()],
+                store.clone(),
+                StubAccessor::none(),
+                Deadline::from_now(Duration::from_secs(300)),
+                1024,
+                false,
+                None,
+                None,
+                None,
+                Arc::new(QuotaLimiter::default()),
+                TiforthOptions {
+                    quota: enabled.then(|| quota.clone().into()),
+                    capture: Some(capture.clone()),
+                    task_count: NonZeroUsize::new(4).unwrap(),
+                },
+            )
+            .unwrap();
+            let (response, resume) = block_on(runner.handle_request()).unwrap();
+            drop(runner);
+            assert_eq!(quota.in_use(), 0);
+            assert!(resume.is_none() && !response.has_error());
+            assert_eq!(response.get_warning_count(), 0);
+            let expected = if width == 3 {
+                json!([[1, null, null], [1, 3, 3], [1, 2, 2], [1, 1, 1]])
+            } else {
+                json!([[null, null], [3, 3], [2, 2], [1, 1]])
+            };
+            assert_eq!(json!(decode(&response, width)), expected);
+            let routes = capture.take();
+            assert_eq!(
+                routes.last().unwrap()["engine"],
+                if enabled { "tiforth" } else { "native" },
+                "{routes:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ordered_and_scalar_integer_subtotals_keep_native_casts() {
+    let fields = [
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, FieldTypeFlag::UNSIGNED.bits()),
+    ];
+    let input = [
+        vec![Datum::I64(1), Datum::I64(i64::MIN), Datum::U64(u64::MAX)],
+        vec![Datum::I64(1), Datum::I64(i64::MAX), Datum::U64(u64::MAX)],
+        vec![Datum::I64(2), Datum::Null, Datum::Null],
+    ];
+    let subtotal = |tp, slot| {
+        let mut f = field(FieldTypeTp::NewDecimal, 41, FieldTypeFlag::BINARY.bits());
+        f.set_decimal(0);
+        let mut arg = call(PlusInt, column(slot, &fields), literal(0));
+        arg.set_field_type(fields[slot].clone());
+        let mut expr = Expr::default();
+        expr.set_tp(tp);
+        expr.set_field_type(f);
+        expr.set_agg_func_mode(tipb::AggFunctionMode::Partial1Mode);
+        expr.mut_children().push(if slot == 1 {
+            arg
+        } else {
+            column(slot, &fields)
+        });
+        expr
+    };
+    for keys in [vec![], vec![0]] {
+        let mut request = grouped(
+            &fields,
+            &keys,
+            vec![
+                subtotal(ExprType::Sum, 1),
+                subtotal(ExprType::Avg, 1),
+                subtotal(ExprType::Sum, 2),
+                subtotal(ExprType::Avg, 2),
+            ],
+        );
+        request.mut_executors()[1].set_tp(ExecType::TypeStreamAgg);
+        request.set_output_offsets((0..6 + keys.len() as u32).collect());
+        for rows in [&input[..], &input[2..], &input[..0]] {
+            let (store, range) = fixture_storage(&request, rows);
+            let (native, _) = submit_page(&request, &store, &range, None, None, false);
+            let (enabled, routes) = submit_page(&request, &store, &range, None, None, true);
+            let (native, _) = native.unwrap();
+            let (enabled, _) = enabled.unwrap();
+            assert!(!native.has_error() && !enabled.has_error());
+            assert_eq!(native.get_warning_count(), 0);
+            assert_eq!(enabled.get_warning_count(), 0);
+            assert_eq!(native.get_warnings(), enabled.get_warnings());
+            assert_eq!(routes.last().unwrap()["engine"], "tiforth", "{routes:?}");
+            let width = 6 + keys.len();
+            let actual = decode(&enabled, width);
+            assert_eq!(actual, decode(&native, width));
+            if rows.is_empty() {
+                assert!(actual.is_empty());
+            } else if rows.len() == 1 {
+                assert_eq!(
+                    actual[0].as_array().unwrap()[..6],
+                    [
+                        Value::Null,
+                        json!(0),
+                        Value::Null,
+                        Value::Null,
+                        json!(0),
+                        Value::Null
+                    ]
+                );
+            } else {
+                assert_eq!(actual[0][0], json!({"decimal":"-1"}));
+                assert_eq!(actual[0][3], json!({"decimal":"36893488147419103230"}));
+                assert_eq!(actual[0][1], 2);
+                assert_eq!(actual[0][4], 2);
+                assert_eq!(actual[0][2], actual[0][0]);
+                assert_eq!(actual[0][5], actual[0][3]);
+            }
+        }
+    }
+}
+
+/// A constant COUNT reads no physical array. A zero-column Arrow batch
+/// must still carry its row count, including after a scan batch boundary.
+#[test]
+fn scalar_constant_counts_keep_rows_without_projected_arrays() {
+    let fields = [field(FieldTypeTp::LongLong, 20, 0)];
+    let mut null = Expr::default();
+    null.set_tp(ExprType::Null);
+    null.set_field_type(field(FieldTypeTp::Null, 0, 0));
+    let mut request = grouped(&fields, &[], vec![count(literal(1)), count(null)]);
+    let input = vec![vec![Datum::Null]; BATCH_MAX_SIZE + 7];
+    for ty in [ExecType::TypeAggregation, ExecType::TypeStreamAgg] {
+        request.mut_executors()[1].set_tp(ty);
+        for rows in [&input[..], &input[..1], &input[..0]] {
+            let (store, range) = fixture_storage(&request, rows);
+            let off = execute(&request, &store, &range, None, None, false);
+            let on = execute(&request, &store, &range, None, None, true);
+            assert_eq!(on.rows, off.rows);
+            assert_eq!(on.scanned, off.scanned);
+            if rows.is_empty() {
+                assert!(on.rows.is_empty());
+            } else {
+                assert_eq!(on.rows, [json!([rows.len(), 0])]);
+            }
+        }
+    }
+}
+
+/// A refusal while binding a key or argument stays with that expression.
+#[test]
+fn scalar_and_stream_preserve_expression_and_page_refusals() {
+    let fields = [field(FieldTypeTp::LongLong, 20, 0)];
+    let mut ty = field(FieldTypeTp::VarChar, 16, 0);
+    ty.set_charset("utf8mb4".into());
+    ty.set_collate(-46);
+    let mut hex = Expr::default();
+    hex.set_tp(ExprType::ScalarFunc);
+    hex.set_sig(ScalarFuncSig::HexIntArg);
+    hex.set_field_type(ty);
+    hex.mut_children().push(column(0, &fields));
+    let input = [vec![Datum::I64(10)], vec![Datum::I64(10)]];
+    let mut keyed = grouped(&fields, &[0], vec![count(literal(1))]);
+    keyed.mut_executors()[1].set_tp(ExecType::TypeStreamAgg);
+    keyed.mut_executors()[1].mut_aggregation().mut_group_by()[0] = hex.clone();
+    let scalar = grouped(&fields, &[], vec![count(hex)]);
+    for request in [&keyed, &scalar] {
+        let (store, range) = fixture_storage(request, &input);
+        for (page, keys, why) in [
+            (None, None, "unregistered:hexintarg"),
+            (Some(1), None, "unregistered:hexintarg"),
+            (None, Some(1), "unregistered:hexintarg"),
+        ] {
+            let off = run_page(request, &store, &range, page, keys, false);
+            let on = run_page(request, &store, &range, page, keys, true);
+            assert_eq!(on.rows, off.rows);
+            assert_eq!(on.range, off.range);
+            assert_eq!(on.scanned, off.scanned);
+            let node = on.routes.last().unwrap();
+            assert_eq!(node["engine"], "native", "{node}");
+            assert_eq!(node["reason"], why, "{node}");
+        }
+    }
+}
+
+#[test]
+fn aggregate_resume_keeps_the_open_group() {
+    let fields = [field(FieldTypeTp::LongLong, 20, 0)];
+    // Run 341 starts with the last row of the first complete scan batch.
+    // Key 682 spans the second boundary. A single scalar spans both.
+    let input = (0..2049)
+        .map(|i| vec![Datum::I64(i / 3)])
+        .collect::<Vec<_>>();
+    for scalar in [false, true] {
+        let keys: &[usize] = if scalar { &[] } else { &[0] };
+        let mut req = grouped(&fields, keys, vec![count(column(0, &fields))]);
+        req.mut_executors()[1].set_tp(ExecType::TypeStreamAgg);
+        for desc in [false, true] {
+            req.mut_executors()[0].mut_tbl_scan().set_desc(desc);
+            let (store, range) = fixture_storage(&req, &input);
+            let check = |limit, max| {
+                let mut suffix = range.clone();
+                let mut total = 0i64;
+                let mut groups = std::collections::BTreeMap::<i64, i64>::new();
+                let mut pages = 0;
+                loop {
+                    let on = execute(&req, &store, &suffix, limit, max, true);
+                    let off = execute(&req, &store, &suffix, limit, max, false);
+                    assert_eq!(on.scanned, off.scanned);
+                    assert_eq!(on.range, off.range);
+                    let mut rows = on.rows;
+                    if max.is_some() && on.range.is_some() && limit.is_none() {
+                        // #124. The runner may stop native aggregation on Remain
+                        // before the still open group reaches the response.
+                        assert_eq!(rows.len(), off.rows.len() + 1);
+                        let count = rows.iter().map(|row| row[0].as_i64().unwrap()).sum::<i64>();
+                        assert_eq!(count, on.scanned);
+                        assert_eq!(&rows[..off.rows.len()], &off.rows);
+                    } else {
+                        assert_eq!(
+                            rows, off.rows,
+                            "scalar={scalar} desc={desc} limit={limit:?} page={pages}"
+                        );
+                    }
+                    for row in rows.drain(..) {
+                        let count = row[0].as_i64().unwrap();
+                        total += count;
+                        if !scalar {
+                            *groups.entry(row[1].as_i64().unwrap()).or_default() += count;
+                        }
+                    }
+                    pages += 1;
+                    assert!(pages <= 4);
+                    let Some(span) = on.range else { break };
+                    if desc {
+                        assert!(span.lower_inclusive.as_slice() < suffix.get_end());
+                        suffix.set_end(span.lower_inclusive);
+                    } else {
+                        assert!(span.upper_exclusive.as_slice() > suffix.get_start());
+                        suffix.set_start(span.upper_exclusive);
+                    }
+                    // A page budget also fires at natural EOF. A range
+                    // covering the last key leaves no valid suffix.
+                    assert!(suffix.get_start() <= suffix.get_end());
+                    if suffix.get_start() == suffix.get_end() {
+                        break;
+                    }
+                }
+                assert_eq!(total, 2049);
+                if !scalar {
+                    assert_eq!(groups.len(), 683);
+                    assert!(groups.values().all(|&v| v == 3));
+                }
+            };
+            for limit in [1, 342, 343, 683, 684] {
+                check(Some(limit), None);
+            }
+            check(None, Some(1024));
+            check(Some(1), Some(1));
+        }
+        let (empty, range) = fixture_storage(&req, &[]);
+        for enabled in [false, true] {
+            let result = execute(&req, &empty, &range, Some(1), None, enabled);
+            assert!(result.rows.is_empty() && result.range.is_none());
         }
     }
 }

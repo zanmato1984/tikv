@@ -1,17 +1,20 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 //! Read native unary batches at the TiKV runner's encoder boundary.
-use super::*;
-
-use ::tiforth_memory::{ScalarLayout, SiteId};
+use ::tiforth_memory::ScalarLayout;
 use tikv_util::memory::OwnedAllocated;
 
+use super::*;
+
+/// The scan decodes the LOCATE inputs (`tiforth_scan`): a quota that
+/// admits less than two input copies refuses one of the scan's blocks, and
+/// every admitted block comes back.
 #[test]
 fn dual_locate_refunds_first_input_when_second_is_denied() {
     const ORIGIN_CANARY: usize = 501;
     const OTHER_CANARY: usize = 607;
-    const BINARY_INPUT: SiteId = SiteId::host(0x4b11);
-
+    // The bound input imports each string at first use, including its
+    // Arrow offsets. The position argument has not been reached yet.
     let input = fixture("locate/tikv/binary-literal.json");
     let mut case = binary_case("binary_overloads", &input, true);
     let root = case.dag.mut_executors().last_mut().unwrap();
@@ -62,7 +65,7 @@ fn dual_locate_refunds_first_input_when_second_is_denied() {
         let mut runner = case.runner(
             case.dag.clone(),
             TiforthOptions {
-                quota: Some(quota.clone()),
+                quota: Some(quota.clone().into()),
                 ..TiforthOptions::default()
             },
         );
@@ -87,13 +90,12 @@ fn dual_locate_refunds_first_input_when_second_is_denied() {
         assert!(chunk.get_rows_data().is_empty());
         assert_eq!(warnings.warning_cnt, 0);
 
-        let denial = memory
-            .denial()
-            .expect("second binary input rejected by TiKV");
-        assert_eq!(denial.site, BINARY_INPUT);
-        assert_eq!(denial.layout, haystack);
+        let denial = memory.denial().expect("a scan block rejected by TiKV");
+        assert_eq!(denial.site, crate::tiforth_scan::OFFSETS);
         assert_eq!(denial.attempts, 1);
-        assert_eq!(denial.in_use, ORIGIN_CANARY + needle.charge());
+        assert!(denial.in_use >= ORIGIN_CANARY);
+        assert!(denial.in_use <= cap);
+        assert!(denial.in_use + denial.layout.charge() > cap);
 
         let before_close = quota.in_use();
         assert_eq!(before_close, ORIGIN_CANARY);
@@ -159,7 +161,7 @@ fn drain(
 ) -> Value {
     let quota = Arc::new(MemoryQuota::new(if deny { 0 } else { 64 << 20 }));
     let options = TiforthOptions {
-        quota: selected.then(|| quota.clone()),
+        quota: selected.then(|| quota.clone().into()),
         ..TiforthOptions::default()
     };
     dag.mut_executors()
@@ -208,11 +210,7 @@ fn drain(
     assert_eq!(trace.native, usize::from(!selected));
     assert_eq!(
         trace.opens.as_slice(),
-        if selected {
-            &["projection"][..]
-        } else {
-            &[]
-        }
+        if selected { &["projection"][..] } else { &[] }
     );
     let fields: Vec<_> = trace.encoded_schema.iter().map(describe).collect();
 
@@ -254,14 +252,23 @@ pub(super) fn retained(case: &Case, batch_rows: usize, first_denial: bool, repor
             selected,
             false,
         );
-        assert_eq!(result["rows"], report[mode]["rows"], "{name}: retained delivery");
+        assert_eq!(
+            result["rows"], report[mode]["rows"],
+            "{name}: retained delivery"
+        );
         report[mode]["locate_resources"] = json!({
             "first_denial":denial, "retained":result, "carrier":"caller-owned TiKV encoded chunks"
         });
     }
 }
 
-pub(super) fn archived(wire: &[u8], original: &Value, prefix: usize, selected: bool, pair: &mut Value) {
+pub(super) fn archived(
+    wire: &[u8],
+    original: &Value,
+    prefix: usize,
+    selected: bool,
+    pair: &mut Value,
+) {
     let outer: kvproto::coprocessor::Request = protobuf::parse_from_bytes(wire).unwrap();
     let dag = protobuf::parse_from_bytes(outer.get_data()).unwrap();
     let input = input_rows(&original["bare_scan"]["rows"], &scan_fields(&dag));
@@ -327,10 +334,7 @@ pub(super) fn split(case: &Case, report: &mut Value) {
             .into_iter()
             .enumerate()
             .map(|(index, mut result)| {
-                assert_eq!(
-                    result["rows"],
-                    json!(&full[index * 14..(index + 1) * 14])
-                );
+                assert_eq!(result["rows"], json!(&full[index * 14..(index + 1) * 14]));
                 result["scan_rows"] = json!(scanned[index]);
                 result
             })

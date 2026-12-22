@@ -6,24 +6,21 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{ArrowError, DataType, Field, Schema};
 use broken_pipeline::{OpOutput, PipeOperator, TaskContext};
-use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp, expr::EvalConfig};
+use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tiforth_functions::{
     scalar::{BatchResult, BoundCall, CallArg, ResultType},
     statement::StatementSettings,
 };
 use tiforth_host_binding::{CallMetadata, OperandNode, WireCall, WireOperand};
 use tiforth_memory::HostMemory;
-use tiforth_operator::{Batch, TiForthTypes, batch_rows::materialize};
+use tiforth_operator::{Batch, TiForthTypes, batch_rows::input_origin};
 use tiforth_types::{
     BatchView, LogicalField, LogicalSchema, OccurrenceSelection, RecordBatchLayout, SqlType,
     mysql::FieldPurpose,
 };
 use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
 
-use super::{
-    BoundPipe, Plan,
-    binary::{BinaryInput, binary_field},
-};
+use super::{BoundPipe, Plan, binary::binary_field};
 use crate::{
     tiforth_bigint::{column_offset, signed_type},
     tiforth_field::wire,
@@ -78,7 +75,6 @@ pub(crate) fn bind_dual_locate(
     desc: &Projection,
     input: &[FieldType],
     quota: impl Into<crate::tiforth_memory::OperatorMemory>,
-    config: Arc<EvalConfig>,
     statement: &StatementSettings,
 ) -> Option<Plan> {
     if desc.has_child() || !desc.get_rpn_exprs().is_empty() {
@@ -181,7 +177,7 @@ pub(crate) fn bind_dual_locate(
         slots,
         layout: RecordBatchLayout::new(logical),
         output,
-        memory: memory.clone(),
+        memory,
         #[cfg(feature = "testexport")]
         observer: None,
     };
@@ -193,14 +189,8 @@ pub(crate) fn bind_dual_locate(
         ])),
         slots: slots.to_vec(),
         result: outputs.into_iter().cloned().collect(),
-        binary: None,
         typed: None,
-        dual_binary: Some(Box::new([
-            BinaryInput::new(native[0].clone(), config.clone()),
-            BinaryInput::new(native[1].clone(), config),
-        ])),
         pipe: BoundPipe::Dual(pipe),
-        memory,
     })
 }
 
@@ -242,7 +232,12 @@ impl DualProjection {
         });
         let (output, stop) = call
             .invoke_batch(
-                input, args, &self.memory, 0, OccurrenceSelection::all(input.len()), None,
+                input,
+                args,
+                &self.memory,
+                0,
+                OccurrenceSelection::all(input.len()),
+                None,
             )
             .map_err(|e| ArrowError::ComputeError(format!("{e:?}")))?;
         if let Some((_, error)) = stop {
@@ -280,10 +275,10 @@ impl PipeOperator<TiForthTypes> for DualProjection {
     ) -> Result<OpOutput<Batch>, ArrowError> {
         let input =
             input.ok_or_else(|| ArrowError::ComputeError("missing binary LOCATE input".into()))?;
-        let input = materialize(&input, &self.memory)?;
+        let origin = input_origin(&input, &self.memory)?;
         let columns = self
             .layout
-            .with_view(&input, |view| {
+            .with_rows_view(input.page(), input.rows(), |view| {
                 let two = self.evaluate(0, view, [CallArg::Column(0), CallArg::Column(1)])?;
                 let three = self.evaluate(
                     1,
@@ -294,6 +289,10 @@ impl PipeOperator<TiForthTypes> for DualProjection {
             })
             .map_err(|e| ArrowError::SchemaError(e.to_string()))??;
         let result = RecordBatch::try_new(self.output.clone(), columns)?;
-        Ok(OpOutput::PipeEven(Batch::all(Arc::new(result))))
+        let output = Batch::all(Arc::new(result))
+            .with_origin(origin)
+            .map_err(|e| ArrowError::ComputeError(e.to_string()))?
+            .with_deferred_error(input.deferred_error().cloned());
+        Ok(OpOutput::PipeEven(output))
     }
 }

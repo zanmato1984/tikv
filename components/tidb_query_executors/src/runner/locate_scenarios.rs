@@ -35,11 +35,20 @@ fn error_value(error: tidb_query_common::error::Error) -> Value {
 // The actual host warning list determines delivery order and bytes. The core
 // callback provides SQLSTATE when that diagnostic originated inside TiForth.
 fn warning_value(warning: &tipb::Error) -> (Value, Option<Vec<u8>>) {
-    let raw = warning.has_mysql_message().then(|| warning.get_mysql_message().to_vec());
-    (json!({"code":warning.get_code(),"message":warning.get_msg()}), raw)
+    let raw = warning
+        .has_mysql_message()
+        .then(|| warning.get_mysql_message().to_vec());
+    (
+        json!({"code":warning.get_code(),"message":warning.get_msg()}),
+        raw,
+    )
 }
 
-fn delivered_conditions(warnings: &[Value], callbacks: &[Value], raw: &[Option<Vec<u8>>]) -> Vec<Value> {
+fn delivered_conditions(
+    warnings: &[Value],
+    callbacks: &[Value],
+    raw: &[Option<Vec<u8>>],
+) -> Vec<Value> {
     assert_eq!(warnings.len(), raw.len());
     warnings.iter().zip(raw).map(|(warning, bytes)| {
         let message = warning["message"].as_str().unwrap();
@@ -87,7 +96,7 @@ fn run_ranges(
 ) -> Value {
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
-        quota: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone().into()),
         task_count: crate::runner::harness_task_count(),
         capture: capture.clone(),
     };
@@ -113,9 +122,14 @@ fn run_ranges(
             phase = "planning_error";
             if let tidb_query_common::error::ErrorInner::Evaluate(
                 tidb_query_common::error::EvaluateError::SelectResponse { data, .. },
-            ) = &*e.0 {
+            ) = &*e.0
+            {
                 let received: SelectResponse = protobuf::parse_from_bytes(data).unwrap();
-                assert!(received.has_error() && received.get_chunks().is_empty() && received.get_warnings().is_empty());
+                assert!(
+                    received.has_error()
+                        && received.get_chunks().is_empty()
+                        && received.get_warnings().is_empty()
+                );
                 error_response = json_datum(&Datum::Bytes(data.clone()));
             }
             error = error_value(e);
@@ -123,7 +137,9 @@ fn run_ranges(
         Ok(mut runner) => {
             let result = block_on(runner.handle_request());
             if result.is_err() {
-                runner.out_most_executor.collect_exec_stats(&mut runner.exec_stats);
+                runner
+                    .out_most_executor
+                    .collect_exec_stats(&mut runner.exec_stats);
             }
             let mut scan = tidb_query_common::execute_stats::ExecSummary::default();
             runner.collect_scan_summary(&mut scan);
@@ -132,7 +148,10 @@ fn run_ranges(
                 Err(e) => {
                     phase = "evaluation_error";
                     if let tidb_query_common::error::ErrorInner::Evaluate(ref evaluation) = *e.0 {
-                        if !matches!(evaluation, tidb_query_common::error::EvaluateError::DeadlineExceeded) {
+                        if !matches!(
+                            evaluation,
+                            tidb_query_common::error::EvaluateError::DeadlineExceeded
+                        ) {
                             error_response = wire(&crate::runner::evaluation_response(evaluation));
                         }
                     }
@@ -200,7 +219,7 @@ fn run_ranges(
                    "finishes":trace.finishes,"count_key_rows":trace.count_key_rows})
         })
         .collect();
-    reported.sort_unstable_by_key(|(sequence, _, _)| *sequence);
+    reported.sort_unstable_by_key(|(sequence, ..)| *sequence);
     let conditions: Vec<_> = reported
         .iter()
         .map(|(_, condition, _)| condition.clone())
@@ -221,7 +240,10 @@ fn run_ranges(
         error["sqlstate"] = rejection["sqlstate"].clone();
         assert!(bind_attempts > 0 && root.native == 0 && root.encoded_schema.is_empty());
         "tiforth_unsupported"
-    } else if stages.iter().any(|stage| !stage["catalog_decline"].is_null()) {
+    } else if stages
+        .iter()
+        .any(|stage| !stage["catalog_decline"].is_null())
+    {
         "tiforth_declined"
     } else if phase == "planning_error" {
         assert!(root.encoded_schema.is_empty() && root.opens.is_empty() && root.pages.is_empty());
@@ -354,10 +376,11 @@ fn captured_case(id: &str, spec: &Value) -> Value {
     } else {
         input_rows(&spec["scan_rows"], &scan_fields(&scan))
     };
-    let expected_scan = json!(data
-        .iter()
-        .map(|row| row.iter().map(json_datum).collect::<Vec<_>>())
-        .collect::<Vec<_>>());
+    let expected_scan = json!(
+        data.iter()
+            .map(|row| row.iter().map(json_datum).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    );
     let pk_slot = scan.get_executors()[0]
         .get_tbl_scan()
         .get_columns()
@@ -440,13 +463,15 @@ fn captured_case(id: &str, spec: &Value) -> Value {
     }
     if spec["ranges"].is_array() {
         result["ranges"] = spec["ranges"].clone();
-        result["effective_ranges"] = json!(ranges
-            .iter()
-            .map(|r| [
-                json_datum(&Datum::Bytes(r.get_start().to_vec())),
-                json_datum(&Datum::Bytes(r.get_end().to_vec()))
-            ])
-            .collect::<Vec<_>>());
+        result["effective_ranges"] = json!(
+            ranges
+                .iter()
+                .map(|r| [
+                    json_datum(&Datum::Bytes(r.get_start().to_vec())),
+                    json_datum(&Datum::Bytes(r.get_end().to_vec()))
+                ])
+                .collect::<Vec<_>>()
+        );
     }
     if let Some(expected) = spec["scan_ranges"].as_array() {
         assert_eq!(
@@ -471,18 +496,32 @@ fn captured_case(id: &str, spec: &Value) -> Value {
         assert_eq!(bare["rows"], expected_scan, "{id} bare scan");
         result["bare_scan"][mode] = bare;
         if physical_scan != scan {
-            result["physical_scan"][mode] =
-                run_ranges(&physical_scan, store.0.clone(), ranges.clone(), enabled, None);
+            result["physical_scan"][mode] = run_ranges(
+                &physical_scan,
+                store.0.clone(),
+                ranges.clone(),
+                enabled,
+                None,
+            );
         }
         if !sql_only {
             let sql = spec["sql_case"].as_str().unwrap_or(id);
             let capture = RouteCapture::new(format!("{sql}:1"), id.to_owned());
-            let observed = run_ranges(&dag, store.0.clone(), ranges.clone(), enabled, Some(capture));
+            let observed = run_ranges(
+                &dag,
+                store.0.clone(),
+                ranges.clone(),
+                enabled,
+                Some(capture),
+            );
             if enabled && go_plan && observed["route"] != "tiforth_unsupported" {
                 if observed["phase"] == "planning_error" {
                     assert_eq!(id, "locate/native_convert_using", "{}", observed["error"]);
                     assert_eq!(observed["route"], "tiforth_declined");
-                    assert_eq!(observed["error"], result["off"]["error"], "{id}: native planning error");
+                    assert_eq!(
+                        observed["error"], result["off"]["error"],
+                        "{id}: native planning error"
+                    );
                 }
                 for stage in observed["stages"].as_array().unwrap() {
                     if matches!(
@@ -490,7 +529,12 @@ fn captured_case(id: &str, spec: &Value) -> Value {
                         Some("TypeProjection" | "TypeSelection" | "TypeAggregation" | "TypeLimit")
                     ) {
                         let declined = stage["catalog_decline"].is_string();
-                        assert_eq!(stage["native"], usize::from(declined), "{id}: route at {}", stage["id"]);
+                        assert_eq!(
+                            stage["native"],
+                            usize::from(declined),
+                            "{id}: route at {}",
+                            stage["id"]
+                        );
                         assert_eq!(
                             stage["opens"].as_array().unwrap().len(),
                             usize::from(!declined),
@@ -621,7 +665,9 @@ fn portable_bound_plans() {
         "/../../../tiforth/tests/host-parity/pins.json",
     )))
     .expect("read TiForth host pins");
-    let base = pins["tikv"]["base"].as_str().expect("read TiKV upstream base");
+    let base = pins["tikv"]["base"]
+        .as_str()
+        .expect("read TiKV upstream base");
     let ancestry = std::process::Command::new("git")
         .args([
             "-C",

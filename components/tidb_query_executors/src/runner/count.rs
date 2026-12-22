@@ -141,7 +141,7 @@ fn stream_groups(case: &Case, enabled: bool) -> Value {
     let (store, range) = fixture_storage(&request, &case.input);
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
-        quota: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone().into()),
         ..TiforthOptions::default()
     };
     let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
@@ -249,20 +249,17 @@ pub(super) fn run() -> Vec<Value> {
     assert!(observation.take().is_none());
     assert_eq!(quota.in_use(), 0);
     let denied = observation.denial().unwrap();
-    // The scan decodes the COUNT keys straight from the row format into a
-    // page sized to the scan batch (tiforth_direct), so less of the quota is
-    // left when the table grows than with an exact copy of the keys: the
-    // first refused allocation is the key index's entry page (Core 0xa622,
-    // 4128 bytes) instead of the representative buffer (0xa624, 512
-    // two-word entries and 32 owner bytes). With more tasks each one builds
-    // its own partial table, so another allocation is the first refused;
-    // the request fails the same way.
+    // HostWordIndex grows its u64 key buffer by doubling. With the
+    // direct scan's staging and decoded page still live, the 32 KiB
+    // budget admits 128 keys and rejects the next allocation (256).
+    // Multiple tasks build separate partial tables.
     if crate::runner::harness_task_count().get() == 1 {
         assert_eq!(
             denied.site,
             ::tiforth_memory::SiteId::engine(::tiforth_memory::EngineSpace::Core, 0xa622)
         );
-        assert_eq!(denied.layout.charge(), 4128);
+        let next_charge = 256 * size_of::<u64>() + tiforth_functions::gather::OVERHEAD;
+        assert_eq!(denied.layout.charge(), next_charge);
     }
     assert_eq!(denied.attempts, 1);
     assert!(denied.in_use <= quota.capacity());
@@ -313,7 +310,10 @@ pub(super) fn run() -> Vec<Value> {
     // fixture (40), as native aggregation returns them in one batch.
     assert_eq!(
         (origin_before, quota.in_use()),
-        (501 + first_page_rows(&data["normal"]) * size_of::<i64>() + 32, 501)
+        (
+            501 + first_page_rows(&data["normal"]) * size_of::<i64>() + 32,
+            501
+        )
     );
     assert_eq!((other_before, control.in_use()), (607, 607));
     on["resources"] = json!({"origin_before": origin_before, "origin_after": quota.in_use(),
@@ -341,7 +341,7 @@ fn deadline_after_first_count_page() {
     control_canary.alloc(607).unwrap();
     let page = observe_first_page(&origin);
     let options = TiforthOptions {
-        quota: Some(origin.clone()),
+        quota: Some(origin.clone().into()),
         ..TiforthOptions::default()
     };
     let mut runner = case.runner(case.dag.clone(), options);
@@ -382,7 +382,10 @@ fn deadline_after_first_count_page() {
     // owner charge.
     assert_eq!(
         (origin.in_use(), control.in_use()),
-        (501 + first_page_rows(&data["normal"]) * size_of::<i64>() + 32, 607)
+        (
+            501 + first_page_rows(&data["normal"]) * size_of::<i64>() + 32,
+            607
+        )
     );
     std::thread::spawn(move || drop(retained)).join().unwrap();
     assert_eq!((origin.in_use(), control.in_use()), (501, 607));
@@ -418,10 +421,12 @@ fn native_grouped_count_preserves_each_equivalent_call_ordinal() {
     for enabled in [false, true] {
         let route = observe(id);
         let quota = Arc::new(MemoryQuota::new(1 << 20));
+        let capture = RouteCapture::new(id.into(), "count".into());
         let mut runner = case.runner(
             case.dag.clone(),
             TiforthOptions {
-                quota: enabled.then(|| quota.clone()),
+                quota: enabled.then(|| quota.clone().into()),
+                capture: Some(capture.clone()),
                 ..TiforthOptions::default()
             },
         );
@@ -431,6 +436,30 @@ fn native_grouped_count_preserves_each_equivalent_call_ordinal() {
         let mut rows = decode(&response, 4);
         rows.sort_by_cached_key(Value::to_string);
         assert_eq!(rows, expected);
+        // The COUNT root encodes its pages itself: each repeated output
+        // offset reads its page column, without a cloned TiKV column.
+        // The scan's conversions of the keys into Arrow (`in`) come with the
+        // encoder's.
+        let receipts: Vec<_> = capture
+            .take_boundary()
+            .into_iter()
+            .filter(|r| r.direction == "out")
+            .collect();
+        let bytes: usize = response
+            .get_chunks()
+            .iter()
+            .map(|chunk| chunk.get_rows_data().len())
+            .sum();
+        if enabled {
+            assert!(!receipts.is_empty());
+            assert!(receipts.iter().all(|r| r.direction == "out"));
+            let encoded = receipts.iter().map(|r| r.rows).sum::<u64>();
+            assert_eq!(encoded, expected.len() as u64);
+            let written = receipts.iter().map(|r| r.bytes).sum::<u64>();
+            assert_eq!(written, bytes as u64);
+        } else {
+            assert!(receipts.is_empty(), "{receipts:?}");
+        }
         let trace = route.trace.lock().unwrap();
         assert_eq!(
             (trace.opens.len(), trace.native),

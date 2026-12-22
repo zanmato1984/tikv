@@ -40,7 +40,7 @@ pub(super) fn pull(
         .collect();
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
-        quota: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone().into()),
         task_count: crate::runner::harness_task_count(),
         ..TiforthOptions::default()
     };
@@ -135,7 +135,8 @@ pub(super) fn pull(
         }
     }
     assert_eq!(seen, rows.len());
-    let (warnings_on_wire, sql_messages): (Vec<_>, Vec<_>) = warnings.warnings.iter().map(warning_value).unzip();
+    let (warnings_on_wire, sql_messages): (Vec<_>, Vec<_>) =
+        warnings.warnings.iter().map(warning_value).unzip();
     let delivered = delivered_conditions(&warnings_on_wire, &conditions, &sql_messages);
     let fields: Vec<_> = watches
         .last()
