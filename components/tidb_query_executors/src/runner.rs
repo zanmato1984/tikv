@@ -432,7 +432,10 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
             .clone()
     };
     let scan_capture = capture.clone();
-    let routes = Routes::new(operator_memory.is_some(), capture);
+    let routes = Routes::new(
+        operator_memory.is_some(),
+        capture.map(|capture| (capture, executor_descriptors.as_slice())),
+    );
     // Resolve once before enabling direct decoding. Each stage, including
     // ordered aggregation, must see the same request snapshot. The zone is
     // the one the scan's EvalContext decodes TIMESTAMP values in

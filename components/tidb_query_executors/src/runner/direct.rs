@@ -248,6 +248,12 @@ fn routes_use_summary_slots_and_count_only_successful_opens() {
             assert_eq!(row["host"], "tikv");
             assert_eq!(row["stmt"], "routing:1");
             assert_eq!(row["plan_id"], format!("left/{index}"));
+            let children: Vec<_> = index
+                .checked_sub(1)
+                .map(|child| format!("left/{child}"))
+                .into_iter()
+                .collect();
+            assert_eq!(row["children"], serde_json::json!(children));
             assert_eq!(row["operator"], *operator);
             if enabled && (1..=2).contains(&index) {
                 assert_eq!(row["folded_into"], "left/3");

@@ -90,7 +90,14 @@ impl Case {
             }
         }
         let capture = RouteCapture::new(self.id.into(), "after-cut".into());
-        let routes = Routes::new(true, Some(capture.clone()));
+        let mut dag = vec![scan(&fields), filter, projection];
+        if let Some(n) = self.limit {
+            let mut limit = Executor::default();
+            limit.set_tp(ExecType::TypeLimit);
+            limit.mut_limit().set_limit(n as u64);
+            dag.push(limit);
+        }
+        let routes = Routes::new(true, Some((capture.clone(), &dag)));
         let stream = builder.finish(source, None, &routes).unwrap();
         let opened = capture.take();
         let width = if self.limit.is_some() && !self.native_limit {

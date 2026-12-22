@@ -40,6 +40,13 @@ On resume, check the new page size again. An unpaged request or a page
 at least as wide as the limit opens the actual sort under the original
 slot ID. Exercise both paths in `runner/grouped.rs`.
 
+When capturing a route, record each open with the child IDs from the
+original executor list. A zero parent index means the next slot. An explicit
+index can skip a sibling such as the table scan below an index lookup.
+Keep child IDs in descriptor order, even if a scan opens late or its slot
+is folded into a larger pipeline. A page-forward wrapper reports the
+children of the original TopN. See `runner/routes.rs`.
+
 The TiForth DAG binder uses the same tipb getters as the native executor.
 An explicit enum value, including zero, wins over unrecognized wire values
 in either order. If the decoder knows no value, `get_tp()` returns Null and
