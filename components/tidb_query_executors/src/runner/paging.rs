@@ -1015,7 +1015,15 @@ fn limit_matches_physical_resume_and_summary_in_both_directions() {
                     assert_eq!(rows, expected);
                     (rows, pages)
                 };
-                assert_eq!(run(true), run(false));
+                let actual = run(true);
+                if count == 0 {
+                    // Native Limit requests zero rows from Scan, which requires
+                    // a positive batch size. Check the empty result directly.
+                    assert!(actual.0.is_empty());
+                    assert_eq!(actual.1, [(None, vec![(0, 0), (1, 0)])]);
+                } else {
+                    assert_eq!(actual, run(false));
+                }
             }
         }
     }
@@ -1166,4 +1174,158 @@ fn stream_callbacks_share_the_limit_and_byte_budget_does_not_split_it() {
             assert_eq!(run(true), run(false));
         }
     }
+}
+
+#[test]
+fn first_use_skips_corrupt_cells_only_on_inactive_rows() {
+    for project in [false, true] {
+        for first in [Datum::I64(0), Datum::Null, Datum::I64(2)] {
+            let id = "first-use";
+            let mut request = cast_request(id, project);
+            let guard = call(
+                GtInt,
+                column(0, &[field(FieldTypeTp::LongLong, 20, 0)]),
+                literal(0),
+            );
+            let predicates = request.mut_executors()[1].mut_selection();
+            if project {
+                predicates.set_conditions(vec![guard].into());
+            } else {
+                let cast = predicates.get_conditions()[0].clone();
+                predicates.set_conditions(vec![guard, cast].into());
+            }
+            let input = vec![
+                vec![Datum::I64(1), Datum::Bytes(b"2".to_vec())],
+                vec![first.clone(), Datum::I64(7)],
+                vec![Datum::I64(3), Datum::Bytes(b"4".to_vec())],
+            ];
+            let (store, range) = fixture_storage(&request, &input);
+            let quota = Arc::new(MemoryQuota::new(64 << 20));
+            let mut replies = Vec::new();
+            for enabled in [false, true] {
+                let watch = observe(id);
+                let output = observe("first-use-output");
+                let mut runner = build(
+                    request.clone(),
+                    store.clone(),
+                    range.clone(),
+                    None,
+                    None,
+                    enabled.then(|| quota.clone()),
+                );
+                let reply = match block_on(runner.handle_request()) {
+                    Ok((res, token)) => {
+                        assert!(token.is_none() && !res.has_error());
+                        Ok(decode(&res, 1))
+                    }
+                    Err(error) => Err(format!("{error:?}")),
+                };
+                drop(runner);
+                assert_eq!(quota.in_use(), 0);
+                let t = watch.trace.lock().unwrap();
+                assert_eq!(t.opens.len(), usize::from(enabled));
+                assert_eq!(t.native, usize::from(!enabled));
+                if project {
+                    assert_eq!(
+                        output.trace.lock().unwrap().opens.len(),
+                        usize::from(enabled)
+                    );
+                }
+                replies.push(reply);
+            }
+            assert_eq!(replies[0], replies[1], "project={project}, first={first:?}");
+            if matches!(first, Datum::I64(2)) {
+                assert!(
+                    replies[0]
+                        .as_ref()
+                        .unwrap_err()
+                        .contains("Unsupported datum flag 8")
+                );
+            } else {
+                let expected = if project {
+                    json!([[2], [4]])
+                } else {
+                    json!([[1], [3]])
+                };
+                assert_eq!(json!(replies[0].as_ref().unwrap()), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn expression_reads_columns_by_offset_before_physical_row_or_operand_order() {
+    let id = "offset-order";
+    let mut request = cast_request(id, false);
+    let predicates = request.mut_executors()[1].mut_selection();
+    let rightmost = predicates.get_conditions()[0].clone();
+    let text = rightmost.get_children()[0].get_field_type().clone();
+    let fields = [text.clone(), text];
+    let mut leftmost = rightmost.clone();
+    leftmost.mut_children()[0] = column(0, &fields);
+    predicates.set_conditions(vec![call(GtInt, rightmost, leftmost)].into());
+    request.mut_executors()[0] = scan(&fields);
+    // The first operand (slot 1) fails on row zero with FLOAT_FLAG.
+    // Slot 0 fails later with VAR_INT_FLAG and must nevertheless win.
+    let input = vec![
+        vec![Datum::Bytes(b"1".to_vec()), Datum::F64(1.5)],
+        vec![Datum::I64(7), Datum::Bytes(b"2".to_vec())],
+    ];
+    check_first_storage_failure(id, request, input, 8);
+
+    // Across expressions the first expression wins. Repeat a column
+    // to force native evaluation even though all operands are references.
+    // The integer plan uses a compact schema sorted by scan offset.
+    let fields = [
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, 0),
+    ];
+    for (order, flag) in [
+        ([1, 0, 1], datum::COMPACT_BYTES_FLAG),
+        ([0, 1, 0], datum::FLOAT_FLAG),
+    ] {
+        let mut output = project(
+            order
+                .into_iter()
+                .map(|slot| column(slot, &fields))
+                .collect(),
+        );
+        output.set_executor_id(id.into());
+        let request = dag(vec![scan(&fields), output], vec![0, 1, 2]);
+        let input = vec![
+            vec![Datum::F64(1.5), Datum::I64(9)],
+            vec![Datum::I64(7), Datum::Bytes(b"x".to_vec())],
+        ];
+        check_first_storage_failure(id, request, input, flag);
+    }
+}
+
+fn check_first_storage_failure(id: &str, request: DagRequest, input: Vec<Vec<Datum>>, flag: u8) {
+    let (store, range) = fixture_storage(&request, &input);
+    let quota = Arc::new(MemoryQuota::new(64 << 20));
+    let mut failures = Vec::new();
+    for enabled in [false, true] {
+        let watch = observe(id);
+        let mut runner = build(
+            request.clone(),
+            store.clone(),
+            range.clone(),
+            None,
+            None,
+            enabled.then(|| quota.clone()),
+        );
+        let error = block_on(runner.handle_request())
+            .err()
+            .expect("bad storage datum");
+        failures.push(format!("{error:?}"));
+        drop(runner);
+        assert_eq!(quota.in_use(), 0);
+        let trace = watch.trace.lock().unwrap();
+        assert_eq!(trace.opens.len(), usize::from(enabled));
+    }
+    assert_eq!(failures[0], failures[1], "expected datum flag {flag}");
+    assert!(
+        failures[0].contains(&format!("Unsupported datum flag {flag} ")),
+        "expected datum flag {flag}, got {failures:?}"
+    );
 }

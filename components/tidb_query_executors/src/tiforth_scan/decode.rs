@@ -563,7 +563,7 @@ fn class(source: Source<'_>) -> u8 {
 
 impl VarColumn {
     /// The bytes (vector lanes) of one cell.
-    fn units(&self, row: usize) -> usize {
+    pub(super) fn units(&self, row: usize) -> usize {
         let bytes = match &self.cells[row] {
             VarCell::Null => 0,
             VarCell::Staged { code, start, end } => usize::from(code.is_some()) + (end - start),
@@ -691,50 +691,4 @@ fn lanes(bytes: Buffer, count: usize, memory: &HostMemory) -> Result<ScalarBuffe
         *value = f32::from_le_bytes(lane.try_into().expect("f32 width"));
     }
     Ok(values.freeze())
-}
-
-/// Arrow pages over rows `0..limit` in which no variable-width column holds
-/// more than `max` bytes (vector lanes). A single cell above `max` ends the
-/// pages before its row, with its error.
-pub(super) fn split(
-    columns: &[&VarColumn],
-    limit: usize,
-    max: usize,
-) -> (Vec<(usize, usize)>, Option<(usize, Error)>) {
-    let mut parts = Vec::with_capacity(1);
-    let mut start = 0;
-    let mut used = vec![0usize; columns.len()];
-    for row in 0..limit {
-        if let Some(units) = columns
-            .iter()
-            .map(|column| column.units(row))
-            .find(|&units| units > max)
-        {
-            if row > start {
-                parts.push((start, row - start));
-            }
-            let error = other_err!(
-                "TiForth scan: a cell of {} bytes exceeds the Arrow offsets of a page",
-                units
-            );
-            if parts.is_empty() {
-                parts.push((0, 0));
-            }
-            return (parts, Some((row, error)));
-        }
-        if columns
-            .iter()
-            .zip(&used)
-            .any(|(column, &used)| used + column.units(row) > max)
-        {
-            parts.push((start, row - start));
-            start = row;
-            used.iter_mut().for_each(|used| *used = 0);
-        }
-        for (column, used) in columns.iter().zip(&mut used) {
-            *used += column.units(row);
-        }
-    }
-    parts.push((start, limit - start));
-    (parts, None)
 }

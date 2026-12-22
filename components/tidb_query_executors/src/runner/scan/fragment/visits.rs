@@ -83,7 +83,7 @@ impl Case {
         .unwrap()
         .into_option()
         .expect("bind the computed projection");
-        builder.projection(2, &output_id, plan);
+        builder.projection(2, &output_id, plan, projection.get_projection().get_exprs());
         if let Some(n) = self.limit {
             if !self.native_limit {
                 builder.limit(3, "limit-visits", n as u64, false);
@@ -109,7 +109,7 @@ impl Case {
             }
         }
         let schema = stream.schema().to_vec();
-        let mut result = if self.native_limit {
+        let result = if self.native_limit {
             let mut native =
                 crate::BatchLimitExecutor::new(stream, self.limit.unwrap(), false).unwrap();
             block_on(native.next_batch(128))
@@ -242,6 +242,129 @@ fn only_the_first_reachable_overflow_is_reported() {
                 case.limit = Some(n);
                 case.check(before(), (n == 34).then_some(delta));
             }
+        }
+    }
+}
+
+// Force the scan's i32 offset boundary after every two 2-byte cells.
+// A storage failure on page two invalidates this entire batch, including
+// the page-one survivors, even at a native cut below the response writer.
+#[test]
+fn first_use_spans_all_arrow_parts_before_exposing_any_survivors() {
+    use crate::{
+        tiforth_direct::{DirectChain, DirectColumns},
+        tiforth_scan::ArrowSink,
+    };
+    for (visits, expected) in [
+        (vec![0, 1, 3, 4], vec![0, 1, 4]),
+        (vec![4, 1, 4, 3, 0], vec![4, 1, 4, 0]),
+    ] {
+        for bad_kept in [false, true] {
+            let mut text = field(FieldTypeTp::VarString, 16, 0, FieldTypeFlag::BINARY);
+            text.set_charset("binary".into());
+            let fields = vec![
+                text,
+                field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::empty()),
+            ];
+            let config = Arc::new(EvalConfig::default());
+            let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+            let filter = selection(vec![
+                not_null(ScalarFuncSig::StringIsNull, 0, &fields),
+                call(ScalarFuncSig::GtInt, column(1, &fields), literal(0)),
+                call(ScalarFuncSig::LtInt, column(1, &fields), literal(9)),
+            ]);
+            let quota = Arc::new(MemoryQuota::new(1 << 20));
+            let memory = OperatorMemory::from(quota.clone());
+            let capture = RouteCapture::new("split".into(), "parts".into());
+            {
+                let mut columns = LazyBatchColumnVec::from(
+                    (0..2)
+                        .map(|_| {
+                            tidb_query_datatype::codec::batch::LazyBatchColumn::raw_with_capacity(5)
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                for column in columns.as_mut_slice() {
+                    column.mut_raw().push_empty_n(5);
+                }
+                let source = MockExecutor::new(
+                    fields.clone(),
+                    vec![BatchExecuteResult {
+                        physical_columns: columns,
+                        logical_rows: visits.clone(),
+                        warnings: EvalWarnings::default(),
+                        is_drained: Ok(BatchExecIsDrain::Drain),
+                    }],
+                );
+                let mut builder = Builder::new(
+                    &fields,
+                    config.clone(),
+                    memory.host(),
+                    NonZeroUsize::new(2).unwrap(),
+                );
+                let bound = builder
+                    .selection(
+                        1,
+                        "first-use-split",
+                        filter.get_selection(),
+                        config.clone(),
+                        &settings,
+                    )
+                    .unwrap();
+                assert!(matches!(bound, Binding::Bound(())));
+                let handle = DirectColumns::default();
+                let mut chain = DirectChain::new(handle.clone());
+                let mut stream = builder
+                    .finish(source, Some(&mut chain), &Routes::new(true, None))
+                    .unwrap();
+                chain.replace(Vec::new(), false).unwrap();
+                chain.finish(&fields, None);
+                let mut sink = handle
+                    .sink(memory.host(), Some(capture.clone()))
+                    .with_part_limit(4);
+                sink.begin_page(5);
+                for i in 0..5 {
+                    if i == 3 && !bad_kept {
+                        sink.push_null(0).unwrap();
+                    } else {
+                        sink.push_v2(0, b"ab").unwrap();
+                    }
+                    if i == 3 || i == 2 {
+                        sink.push_datum(1, &[datum::COMPACT_BYTES_FLAG, 2, b'x'])
+                            .unwrap();
+                    } else {
+                        sink.push_int(1, 1).unwrap();
+                    }
+                }
+                assert!(
+                    sink.publish(5, &mut EvalContext::new(config.clone()))
+                        .is_none()
+                );
+                let out = block_on(stream.next_batch(32));
+                if bad_kept {
+                    assert!(out.logical_rows.is_empty());
+                    assert!(
+                        format!("{:?}", out.is_drained.unwrap_err())
+                            .contains("Unsupported datum flag 2")
+                    );
+                } else {
+                    out.is_drained.unwrap();
+                    assert_eq!(out.logical_rows, expected);
+                    let direct = handle.take(5).unwrap().unwrap();
+                    assert!(direct.split());
+                    assert_eq!(
+                        direct.demand.as_ref().unwrap().decoded,
+                        [(0, 0), (0, 1), (0, 3), (0, 4), (1, 0), (1, 1), (1, 4)]
+                    );
+                }
+            }
+            let receipts = capture.take_boundary();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].rows, 5);
+            if !bad_kept {
+                assert_eq!(receipts[0].bytes, 30);
+            }
+            assert_eq!(quota.in_use(), 0);
         }
     }
 }

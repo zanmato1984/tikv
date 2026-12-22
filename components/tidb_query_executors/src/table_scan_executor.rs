@@ -142,7 +142,6 @@ impl<S: Storage, F: KvFormat, D: ArrowSink> BatchTableScanExecutor<S, F, D> {
             primary_column_ids,
             is_column_filled,
             sink,
-            legacy_scratch: Vec::new(),
         };
         let wrapper = ScanExecutor::new(ScanExecutorOptions {
             executor_name: ExecutorName::batch_table_scan,
@@ -251,9 +250,6 @@ struct TableScanExecutorImpl<D: ArrowSink = NoSink> {
 
     /// The columns a TiForth chain reads as Arrow (`tiforth_scan`).
     sink: D,
-
-    /// A legacy BIGINT datum rewritten before a claimed column stages it.
-    legacy_scratch: Vec<u8>,
 }
 
 impl<D: ArrowSink> TableScanExecutorImpl<D> {
@@ -299,34 +295,8 @@ impl<D: ArrowSink> TableScanExecutorImpl<D> {
             if let Some(index) = some_index {
                 let index = *index;
                 if !self.is_column_filled[index] {
-                    let field = &self.schema[index];
-                    let legacy = field.as_accessor().tp()
-                        == tidb_query_datatype::FieldTypeTp::LongLong
-                        && matches!(
-                            val[0],
-                            datum::COMPACT_BYTES_FLAG | datum::BYTES_FLAG | datum::FLOAT_FLAG
-                        );
                     if self.sink.claims(index) {
-                        if legacy {
-                            use row::v2::V1CompatibleEncoder;
-                            let mut scratch = std::mem::take(&mut self.legacy_scratch);
-                            scratch.clear();
-                            let written = scratch.write_legacy_bigint_datum(val, field);
-                            let pushed = match written {
-                                Ok(()) => self.sink.push_datum(index, &scratch),
-                                Err(e) => Err(e.into()),
-                            };
-                            self.legacy_scratch = scratch;
-                            pushed?;
-                        } else {
-                            self.sink.push_datum(index, val)?;
-                        }
-                    } else if legacy {
-                        use row::v2::V1CompatibleEncoder;
-                        columns[index]
-                            .mut_raw()
-                            .begin_concat_extend()
-                            .write_legacy_bigint_datum(val, field)?;
+                        self.sink.push_datum(index, val)?;
                     } else {
                         columns[index].mut_raw().push(val);
                     }

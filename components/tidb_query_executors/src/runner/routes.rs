@@ -25,8 +25,8 @@ struct Capture {
     boundary: Mutex<Vec<BoundaryReceipt>>,
 }
 
-/// One timed conversion at the TiForth boundary, timed with two clock
-/// reads:
+/// One boundary record per native batch and direction. Each conversion
+/// interval has two clock reads. Row remapping is outside these intervals.
 ///
 /// - `in`: a scan converting the stored cells it staged into TiForth's Arrow
 ///   layout (`tiforth_scan`, phase B), once per scan page with rows.

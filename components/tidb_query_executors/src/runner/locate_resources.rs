@@ -13,8 +13,8 @@ use super::*;
 fn dual_locate_refunds_first_input_when_second_is_denied() {
     const ORIGIN_CANARY: usize = 501;
     const OTHER_CANARY: usize = 607;
-    // Both strings and the third argument are now imported by the
-    // scan. It decodes the integer position before packing string offsets.
+    // The bound input imports each string at first use, including its
+    // Arrow offsets. The position argument has not been reached yet.
     let input = fixture("locate/tikv/binary-literal.json");
     let mut case = binary_case("binary_overloads", &input, true);
     let root = case.dag.mut_executors().last_mut().unwrap();
@@ -91,7 +91,7 @@ fn dual_locate_refunds_first_input_when_second_is_denied() {
         assert_eq!(warnings.warning_cnt, 0);
 
         let denial = memory.denial().expect("a scan block rejected by TiKV");
-        assert_eq!(denial.site, crate::tiforth_scan::INT_VALUES);
+        assert_eq!(denial.site, crate::tiforth_scan::OFFSETS);
         assert_eq!(denial.attempts, 1);
         assert!(denial.in_use >= ORIGIN_CANARY);
         assert!(denial.in_use <= cap);

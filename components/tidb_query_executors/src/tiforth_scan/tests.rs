@@ -153,11 +153,33 @@ fn scanned(
         pushed.map_err(|e| e.to_string())?;
     }
     let mut ctx = EvalContext::new(config.clone());
-    let failure = sink
-        .publish(cells.len(), &mut ctx)
-        .map(|(row, error)| (row, error.to_string()));
+    // Inspect the codec prefix directly. A bound reader rejects this
+    // entire input batch if any requested value fails to decode.
+    let slot = sink.slots.as_ref().unwrap()[0].as_ref().unwrap();
+    if slot.target.decode.is_none() {
+        assert!(sink.publish(cells.len(), &mut ctx).is_none());
+        return Ok((handle.take(cells.len()).unwrap().unwrap(), None));
+    }
+    let (column, failure) = convert(slot, cells.len(), &mut ctx, &sink.memory, part_limit)
+        .map_err(|e| e.to_string())?;
     let rows = failure.as_ref().map_or(cells.len(), |(row, _)| *row);
-    let page = handle.take(rows).unwrap().expect("a published page");
+    let parts = column
+        .parts
+        .into_iter()
+        .map(|(start, array)| Part {
+            start,
+            len: array.len(),
+            columns: vec![Some(array)],
+        })
+        .collect();
+    let page = DirectPage::new(
+        rows,
+        parts,
+        Arc::from([None]),
+        Arc::from([column.classes]),
+        handle.claims().unwrap().clone(),
+    );
+    let failure = failure.map(|(row, error)| (row, error.to_string()));
     Ok((page, failure))
 }
 
@@ -247,16 +269,6 @@ fn integers_of_every_width_and_source() {
         cells.push(Cell::Default(datum::DATUM_DATA_NULL.to_vec()));
         same(&format!("{tp:?} {flags:?}"), &native, cells, &config);
     }
-    // A full-width BIGINT reads the first eight bytes of a longer payload.
-    let bigint = field(FieldTypeTp::LongLong, 20, 0, none);
-    let mut long = 0x0102_0304_0506_0708_i64.to_le_bytes().to_vec();
-    long.push(0xff);
-    same(
-        "long BIGINT payload",
-        &bigint,
-        vec![Cell::V2(long)],
-        &config,
-    );
 }
 
 /// A COUNT key reads any integer declaration as its 64-bit word.
@@ -523,12 +535,70 @@ fn decode_error_keeps_rows_before_it() {
     assert_eq!(decoded.as_ref(), prefix.unwrap().as_ref());
 }
 
+#[test]
+fn borrowed_json_consumes_the_native_frame_and_reports_the_same_error() {
+    use tidb_query_datatype::codec::mysql::{JsonDecoder, JsonEncoder, JsonType};
+
+    let mut cases = vec![
+        vec![],
+        vec![0xff],
+        vec![JsonType::I64 as u8, 1],
+        vec![JsonType::Literal as u8],
+        vec![JsonType::String as u8, 3, b'a'],
+        vec![JsonType::String as u8, 0x80],
+        vec![JsonType::Opaque as u8, 1, 0x80],
+        vec![JsonType::Opaque as u8, 1, 2, b'a'],
+        vec![JsonType::Opaque as u8, 1, 1, b'a', 0xee],
+    ];
+    for kind in [JsonType::Array, JsonType::Object] {
+        // A complete header declaring one more byte than is available.
+        cases.push(vec![kind as u8, 0, 0, 0, 0, 9, 0, 0, 0]);
+    }
+    for text in [r#"{"a": [1, true]}"#, "[null]", r#""abc""#, "5", "false"] {
+        let mut raw = vec![];
+        raw.write_json(text.parse::<Json>().unwrap().as_ref())
+            .unwrap();
+        raw.push(0xee);
+        cases.push(raw);
+    }
+    for bytes in cases {
+        let mut native = bytes.as_slice();
+        let mut borrowed = native;
+        let expected = native
+            .read_json()
+            .map(|j| {
+                let j = j.as_ref();
+                (j.get_type(), j.value().to_vec())
+            })
+            .map_err(|e| format!("{e:?}"));
+        let actual = borrowed
+            .read_json_ref()
+            .map(|j| {
+                assert_eq!(j.value().as_ptr(), bytes[1..].as_ptr());
+                (j.get_type(), j.value().to_vec())
+            })
+            .map_err(|e| format!("{e:?}"));
+        assert_eq!(actual, expected, "{bytes:?}");
+        assert_eq!(borrowed, native, "{bytes:?}");
+    }
+}
+
 /// A row v2 payload of an invalid width fails in phase A with the error of
 /// native's `write_v2_as_datum`.
 #[test]
 fn invalid_payload_width_fails_in_phase_a() {
     let config = config();
+    let mut long = 0x0102_0304_0506_0708_i64.to_le_bytes().to_vec();
+    long.push(0xff);
     for (native, payload) in [
+        (
+            field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::empty()),
+            long.clone(),
+        ),
+        (
+            field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::UNSIGNED),
+            long,
+        ),
         (
             field(FieldTypeTp::Tiny, 4, 0, FieldTypeFlag::empty()),
             vec![1, 2, 3],
@@ -791,7 +861,8 @@ fn restore_replaces_the_staged_key_datum() {
     assert_eq!(sink.last_datum(0), None);
     sink.push_null(0).unwrap();
     assert!(sink.publish(2, &mut ctx).is_none());
-    let page = handle.take(2).unwrap().unwrap();
+    let mut page = handle.take(2).unwrap().unwrap();
+    page.activate(0, &[0, 1], &mut ctx).unwrap();
     let bytes = page.column(0).unwrap();
     let bytes = bytes.as_any().downcast_ref::<BinaryArray>().unwrap();
     assert_eq!(bytes.iter().collect::<Vec<_>>(), [Some(&b"a  "[..]), None]);
@@ -827,7 +898,10 @@ fn publish_records_the_in_receipt() {
             sink.push_v2(0, payload).unwrap();
         }
         assert!(sink.publish(cells.len(), &mut ctx).is_none(), "{round}");
-        handle.take(cells.len()).unwrap().unwrap();
+        let mut page = handle.take(cells.len()).unwrap().unwrap();
+        page.activate(0, &[1, 0, 1], &mut ctx).unwrap();
+        page.activate(0, &[0], &mut ctx).unwrap();
+        assert_eq!(page.demand.as_ref().unwrap().decoded, [(0, 0), (0, 1)]);
     }
     // An empty page records nothing.
     sink.begin_page(1);

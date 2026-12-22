@@ -4,12 +4,14 @@
 //! Only the source reads TiKV columns. Between operators, a slot mapping
 //! changes the view of the Arrow arrays, preserving the batch's traversal,
 //! input origin and error. Selection passes the full page to its parent.
+mod split;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{FieldRef, Schema};
 use async_trait::async_trait;
 use broken_pipeline::PipeOperator;
+use split::{Read, Split};
 use tidb_query_common::{
     Result,
     execute_stats::ExecSummaryCollectorEnabled,
@@ -17,7 +19,7 @@ use tidb_query_common::{
     storage::IntervalRange,
 };
 use tidb_query_datatype::{
-    codec::batch::LazyBatchColumnVec,
+    codec::{batch::LazyBatchColumnVec, data_type::LogicalRows},
     expr::{EvalConfig, EvalContext, EvalWarnings},
 };
 use tiforth_functions::statement::StatementSettings;
@@ -55,31 +57,141 @@ fn page(
     )?))
 }
 
+/// The only source batch in flight. A BP input carries the traversal,
+/// not placeholders for unrequested columns. Views bind against one
+/// immutable layout and ask for the columns they use, at first evaluation.
+type Source = Arc<Mutex<Option<SourceBatch>>>;
+
+struct SourceBatch {
+    inputs: SourceColumns,
+    fields: Arc<Schema>,
+    memory: HostMemory,
+    physical: Vec<usize>,
+    columns: LazyBatchColumnVec,
+    direct: Option<DirectPage>,
+    ready: Vec<Option<ArrayRef>>,
+    failure: Option<tidb_query_common::error::Error>,
+}
+
+impl SourceBatch {
+    fn read(&mut self, view: &View, batch: &Batch, selection: bool) -> Result<Read> {
+        let slots = &view.slots;
+        let mut gathered =
+            tiforth_memory::HostVec::new(self.memory.clone(), SiteId::host(0x4b04), 0);
+        let active = match batch.rows() {
+            RecordBatchRows::All => &self.physical[..],
+            RecordBatchRows::Slice { offset, len } => &self.physical[*offset..*offset + *len],
+            RecordBatchRows::Gather(indices) => {
+                if slots.iter().any(|&i| self.ready[i].is_none()) {
+                    gathered.try_reserve(indices.len()).map_err(diagnostic)?;
+                    for &row in indices.values() {
+                        gathered
+                            .try_push(self.physical[row as usize])
+                            .map_err(diagnostic)?;
+                    }
+                }
+                &gathered[..]
+            }
+        };
+
+        for &i in view.reads.as_deref().unwrap_or(slots) {
+            if self.ready[i].is_none() {
+                let slot = self.inputs.slots[i];
+                self.inputs.activate(slot, active, self.direct.as_mut())?;
+                if self
+                    .direct
+                    .as_ref()
+                    .is_some_and(|p| p.split() && p.has(slot))
+                {
+                    continue;
+                }
+                if !self.direct.as_ref().is_some_and(|d| d.has(slot))
+                    && !matches!(batch.rows(), RecordBatchRows::All)
+                {
+                    self.columns[slot].ensure_decoded(
+                        &mut self.inputs.context,
+                        &self.inputs.native[i],
+                        LogicalRows::from_slice(active),
+                    )?;
+                }
+                self.ready[i] = Some(self.inputs.array(
+                    i,
+                    &mut self.columns,
+                    &self.physical,
+                    &self.fields,
+                    &self.memory,
+                    self.direct.as_ref(),
+                )?);
+            }
+        }
+        if self.direct.as_ref().is_some_and(DirectPage::split) {
+            return Split::new(self, view, batch, selection);
+        }
+        let arrays = slots
+            .iter()
+            .map(|&i| self.ready[i].as_ref().unwrap().clone())
+            .collect();
+        let input = page(&view.fields, arrays, self.physical.len()).map_err(diagnostic)?;
+        Ok(Read::One(
+            batch
+                .with_page(input)
+                .map_err(|e| diagnostic(format!("{e:?}")))?,
+        ))
+    }
+}
+
 /// Input columns in the order a pipe bound them. Before the first
 /// Projection, these slots address the union imported from the source.
 /// After it, they address the preceding Projection's outputs.
 struct View {
     fields: Arc<Schema>,
     slots: Vec<usize>,
+    // Present when evaluation order differs from the pipe's input layout.
+    reads: Option<Vec<usize>>,
+    source: Option<Source>,
 }
 
 impl View {
-    fn read(&self, input: &Batch) -> std::result::Result<Batch, ArrowError> {
+    fn read(&self, input: &Batch, selection: bool) -> std::result::Result<Read, ArrowError> {
         let source = input.page();
-        let columns = self
-            .slots
-            .iter()
-            .map(|&slot| source.column(slot).clone())
-            .collect();
+        let columns = if let Some(handle) = &self.source {
+            let mut guard = handle.lock().unwrap();
+            let source = guard.as_mut().expect("source in flight");
+            return source.read(self, input, selection).map_err(|error| {
+                source.failure = Some(error);
+                invalid("failed to import source column")
+            });
+        } else {
+            self.slots
+                .iter()
+                .map(|&slot| source.column(slot).clone())
+                .collect()
+        };
         let view = page(&self.fields, columns, source.num_rows())?;
         input
             .with_page(view)
+            .map(Read::One)
             .map_err(|e| invalid(&format!("{e:?}")))
     }
 }
 
+// A non-repeating projection of input references remaps the bound
+// slots without reading the columns. This BP pipe forwards the traversal
+// (including any deferred SQL error) to the next view of those slots.
+struct Aliases;
+impl PipeOperator<TiForthTypes> for Aliases {
+    fn name(&self) -> &str {
+        "projection"
+    }
+    fn pipe(&self, _: &Context, _: usize, input: Option<Batch>) -> Output {
+        Ok(OpOutput::PipeEven(
+            input.ok_or_else(|| invalid("missing alias input"))?,
+        ))
+    }
+}
+
 enum Kind {
-    Selection { work: u64 },
+    Selection { work: u64, first: bool, last: bool },
     Projection,
     Limit,
 }
@@ -91,10 +203,43 @@ struct Stage {
     view: Option<View>,
     kind: Kind,
     pending: Vec<Mutex<Option<Batch>>>,
+    split: Mutex<Option<Box<Split>>>,
     memory: HostMemory,
     produced: Arc<AtomicUsize>,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
+}
+
+#[cfg(feature = "testexport")]
+impl Stage {
+    fn observe_input(&self, task: usize, batch: &Batch) {
+        let selection = matches!(self.kind, Kind::Selection { .. });
+        if let Some(observer) = &self.observer {
+            let mut trace = observer.lock().unwrap();
+            #[cfg(test)]
+            trace
+                .stage_inputs
+                .push(batch.page().columns().iter().map(Arc::downgrade).collect());
+            if matches!(self.kind, Kind::Selection { first: true, .. }) {
+                trace.pipe_inputs += 1;
+                trace.input_layouts.push((task, batch.schema()));
+                #[cfg(test)]
+                if let RecordBatchRows::Gather(visits) = batch.rows() {
+                    trace
+                        .gathers
+                        .push((batch.page().num_rows(), visits.values().to_vec()));
+                }
+            } else if !selection && trace.projection_input.is_none() {
+                let bytes = batch
+                    .page()
+                    .columns()
+                    .iter()
+                    .map(|c| c.get_buffer_memory_size())
+                    .sum();
+                trace.projection_input = Some((batch.schema(), batch.len(), bytes));
+            }
+        }
+    }
 }
 
 impl PipeOperator<TiForthTypes> for Stage {
@@ -105,19 +250,35 @@ impl PipeOperator<TiForthTypes> for Stage {
     fn pipe(&self, ctx: &Context, task: usize, input: Option<Batch>) -> Output {
         let selection = matches!(self.kind, Kind::Selection { .. });
         let mut original = None;
+        let mut split = None;
         let input = match (input, &self.view) {
             (Some(input), Some(view)) => {
                 // A Selection sees a projection of its own input page. Use
                 // that page's domain, even if it came from a Projection.
-                let batch = view
-                    .read(&input)?
-                    .with_origin(if selection {
-                        Origin::Input
-                    } else {
-                        Origin::Detached
-                    })
-                    .map_err(|e| invalid(&format!("{e:?}")))?;
-                if let Kind::Selection { work } = self.kind {
+                #[cfg(feature = "testexport")]
+                if matches!(self.kind, Kind::Selection { first: true, .. }) {
+                    if let Some(observer) = &self.observer {
+                        let mut trace = observer.lock().unwrap();
+                        let last = trace.source_terminal;
+                        trace.source_pages.push((input.len(), last, Vec::new()));
+                    }
+                }
+                let batch = match view.read(&input, selection)? {
+                    Read::One(batch) => Some(
+                        batch
+                            .with_origin(if selection {
+                                Origin::Input
+                            } else {
+                                Origin::Detached
+                            })
+                            .map_err(|e| invalid(&format!("{e:?}")))?,
+                    ),
+                    Read::Split(parts) => {
+                        split = Some(parts);
+                        None
+                    }
+                };
+                if let Kind::Selection { work, .. } = self.kind {
                     record_executor_work(
                         ExecutorName::batch_selection,
                         work.saturating_mul(input.len() as u64),
@@ -125,35 +286,12 @@ impl PipeOperator<TiForthTypes> for Stage {
                     original = Some(input);
                 }
                 #[cfg(feature = "testexport")]
-                if let Some(observer) = &self.observer {
-                    let mut trace = observer.lock().unwrap();
-                    #[cfg(test)]
-                    trace
-                        .stage_inputs
-                        .push(batch.page().columns().iter().map(Arc::downgrade).collect());
-                    if selection {
-                        let last = trace.source_terminal;
-                        trace.source_pages.push((batch.len(), last, Vec::new()));
-                        trace.pipe_inputs += 1;
-                        trace.input_layouts.push((task, batch.schema()));
-                        #[cfg(test)]
-                        if let RecordBatchRows::Gather(visits) = batch.rows() {
-                            trace
-                                .gathers
-                                .push((batch.page().num_rows(), visits.values().to_vec()));
-                        }
-                    } else if trace.projection_input.is_none() {
-                        let bytes = batch
-                            .page()
-                            .columns()
-                            .iter()
-                            .map(|c| c.get_buffer_memory_size())
-                            .sum();
-                        trace.projection_input = Some((batch.schema(), batch.len(), bytes));
-                    }
+                if let Some(batch) = batch.as_ref() {
+                    self.observe_input(task, batch);
                 }
-                Some(batch)
+                batch
             }
+            (Some(input), None) if matches!(self.kind, Kind::Projection) => Some(input),
             (Some(input), None) => {
                 record_executor_work(ExecutorName::batch_limit, input.len() as u64);
                 #[cfg(feature = "testexport")]
@@ -165,6 +303,7 @@ impl PipeOperator<TiForthTypes> for Stage {
                 Some(input)
             }
             (None, _) => {
+                split = self.split.lock().unwrap().take();
                 if selection {
                     original = self.pending[task].lock().unwrap().take();
                 }
@@ -175,7 +314,44 @@ impl PipeOperator<TiForthTypes> for Stage {
                 None
             }
         };
-        let mut output = self.pipe.pipe(ctx, task, input)?;
+        let mut output = if let Some(mut split) = split {
+            let output = split.step(self, ctx, task)?;
+            if matches!(
+                output,
+                OpOutput::SourcePipeHasMore(_) | OpOutput::Blocked(_)
+            ) {
+                *self.split.lock().unwrap() = Some(split);
+            }
+            output
+        } else {
+            self.pipe.pipe(ctx, task, input)?
+        };
+        #[cfg(feature = "testexport")]
+        if matches!(
+            self.kind,
+            Kind::Selection {
+                first: true,
+                last: false,
+                ..
+            }
+        ) {
+            if let (Some(observer), Some(input)) = (&self.observer, &original) {
+                let rows = match &output {
+                    OpOutput::PipeEven(batch) | OpOutput::SourcePipeHasMore(batch) => {
+                        Some(batch.len())
+                    }
+                    OpOutput::PipeSinkNeedsMore => Some(0),
+                    _ => None,
+                };
+                if let Some(rows) = rows {
+                    observer
+                        .lock()
+                        .unwrap()
+                        .ordered_inputs
+                        .push((input.len(), rows));
+                }
+            }
+        }
         let more = matches!(
             output,
             OpOutput::SourcePipeHasMore(_) | OpOutput::Blocked(_)
@@ -195,7 +371,7 @@ impl PipeOperator<TiForthTypes> for Stage {
                 if matches!(self.kind, Kind::Projection) {
                     let last = trace.source_terminal;
                     trace.observe_projection(batch.page(), batch.len(), last);
-                } else {
+                } else if !matches!(self.kind, Kind::Selection { last: false, .. }) {
                     trace
                         .source_pages
                         .last_mut()
@@ -217,7 +393,9 @@ struct Node {
     tp: ExecType,
     summary: ExecSummaryCollectorEnabled,
     produced: Arc<AtomicUsize>,
-    typed: Option<TypedInputs>,
+    typed: Vec<TypedInputs>,
+    #[cfg(feature = "testexport")]
+    stage: usize,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
 }
@@ -227,9 +405,11 @@ pub(crate) struct Builder {
     fields: Vec<FieldType>,
     imports: SourceColumns,
     layouts: Vec<FieldRef>,
+    source: Source,
     memory: HostMemory,
     tasks: NonZeroUsize,
     projected: bool,
+    aliases: Option<Vec<usize>>,
     stages: Vec<SharedPipeOp<TiForthTypes>>,
     nodes: Vec<Node>,
     limits: Vec<Arc<Limit>>,
@@ -251,9 +431,11 @@ impl Builder {
                 context: EvalContext::new(config),
             },
             layouts: Vec::new(),
+            source: Arc::default(),
             memory,
             tasks,
             projected: false,
+            aliases: None,
             nodes: Vec::new(),
             stages: Vec::new(),
             limits: Vec::new(),
@@ -268,6 +450,10 @@ impl Builder {
     fn view(&mut self, fields: Arc<Schema>, mut slots: Vec<usize>) -> View {
         if !self.projected {
             for (slot, field) in slots.iter_mut().zip(fields.fields()) {
+                let position = *slot;
+                if let Some(mapping) = &self.aliases {
+                    *slot = mapping[position];
+                }
                 let at =
                     self.imports
                         .slots
@@ -282,12 +468,17 @@ impl Builder {
                     let next = self.layouts.len();
                     self.layouts.push(field.clone());
                     self.imports.slots.push(*slot);
-                    self.imports.native.push(self.fields[*slot].clone());
+                    self.imports.native.push(self.fields[position].clone());
                     next
                 });
             }
         }
-        View { fields, slots }
+        View {
+            fields,
+            slots,
+            reads: None,
+            source: (!self.projected).then(|| self.source.clone()),
+        }
     }
 
     fn append(
@@ -312,21 +503,31 @@ impl Builder {
             Kind::Projection => ExecType::TypeProjection,
             Kind::Limit => ExecType::TypeLimit,
         };
+        let next_condition = matches!(kind, Kind::Selection { first: false, .. });
         self.stages.push(Arc::new(Stage {
             pipe,
             kind,
             view,
             pending,
+            split: Mutex::default(),
             memory: self.memory.clone(),
             produced: produced.clone(),
             #[cfg(feature = "testexport")]
             observer: observer.clone(),
         }));
+        if next_condition {
+            let node = self.nodes.last_mut().expect("preceding condition");
+            node.produced = produced;
+            node.typed.extend(typed);
+            return;
+        }
         self.nodes.push(Node {
+            #[cfg(feature = "testexport")]
+            stage: self.stages.len() - 1,
             tp,
             summary: ExecSummaryCollectorEnabled::new(slot),
             produced,
-            typed,
+            typed: typed.into_iter().collect(),
             #[cfg(feature = "testexport")]
             observer,
         });
@@ -341,50 +542,117 @@ impl Builder {
         settings: &StatementSettings,
     ) -> Result<Binding<()>> {
         let conditions = desc.get_conditions();
-        let inputs = match BoundInputs::bind_inputs(
-            conditions,
-            &self.fields,
-            config,
-            settings,
-            id,
-            true,
-            false,
-        )? {
-            Binding::Native(reason) => return Ok(Binding::Native(reason)),
-            Binding::Bound(inputs) => inputs,
-        };
-        let fields = BoundInputs::fields(&inputs.logical);
-        let logical = inputs.logical_schema(&fields)?;
-        crate::tiforth_resolved::attempt(id);
-        let plan = SelectionPlan::compile_local(&inputs.bound, logical).map_err(diagnostic)?;
-        let config = ExpressionConfig::default()
-            .context(inputs.statement())
-            .diagnostics(inputs.reporter());
-        let pipe = SelectionPipe::from_bound(plan, self.memory.clone(), self.tasks.get())
-            .with_config(config)
-            .map_err(diagnostic)?;
-        let view = self.view(inputs.arrow, inputs.typed.slots().to_vec());
         fn work(expr: &Expr) -> u64 {
             1 + u64::from(expr.get_tp() == ExprType::ColumnRef)
                 + expr.get_children().iter().map(work).sum::<u64>()
         }
-        let kind = Kind::Selection {
-            work: conditions.iter().map(work).sum(),
-        };
-        self.append(
-            slot,
-            id,
-            kind,
-            Arc::new(pipe),
-            Some(view),
-            Some(inputs.typed),
-        );
+        // Bind the entire descriptor before committing any of its pipes.
+        // A refusal must leave the preceding fragment untouched.
+        let mut plans = Vec::new();
+        for condition in conditions {
+            let inputs = match BoundInputs::bind_inputs(
+                std::slice::from_ref(condition),
+                &self.fields,
+                config.clone(),
+                settings,
+                id,
+                true,
+                false,
+            )? {
+                Binding::Native(reason) => return Ok(Binding::Native(reason)),
+                Binding::Bound(inputs) => inputs,
+            };
+            let fields = BoundInputs::fields(&inputs.logical);
+            let logical = inputs.logical_schema(&fields)?;
+            let plan = SelectionPlan::compile_local(&inputs.bound, logical).map_err(diagnostic)?;
+            let config = ExpressionConfig::default()
+                .context(inputs.statement())
+                .diagnostics(inputs.reporter());
+            let pipe = SelectionPipe::from_bound(plan, self.memory.clone(), self.tasks.get())
+                .with_config(config)
+                .map_err(diagnostic)?;
+            plans.push((inputs, pipe, work(condition)));
+        }
+        if plans.is_empty() {
+            return Ok(Binding::Native("K28".into()));
+        }
+        crate::tiforth_resolved::attempt(id);
+        for (i, (inputs, pipe, work)) in plans.into_iter().enumerate() {
+            let view = self.view(inputs.arrow, inputs.typed.slots().to_vec());
+            let kind = Kind::Selection {
+                work,
+                first: i == 0,
+                last: i + 1 == conditions.len(),
+            };
+            self.append(
+                slot,
+                id,
+                kind,
+                Arc::new(pipe),
+                Some(view),
+                Some(inputs.typed),
+            );
+        }
         Ok(Binding::Bound(()))
     }
 
-    pub(crate) fn projection(&mut self, slot: usize, id: &str, plan: Plan) {
+    pub(crate) fn aliases(&mut self, slot: usize, id: &str, exprs: &[Expr]) -> bool {
+        if self.projected || exprs.is_empty() {
+            return false;
+        }
+        let Some(offsets) = exprs
+            .iter()
+            .map(crate::tiforth_bigint::column_offset)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let mut seen = vec![false; self.fields.len()];
+        for &i in &offsets {
+            if i >= seen.len() || std::mem::replace(&mut seen[i], true) {
+                return false;
+            }
+        }
+        self.fields = offsets.iter().map(|&i| self.fields[i].clone()).collect();
+        self.aliases = Some(match &self.aliases {
+            None => offsets,
+            Some(prior) => offsets.iter().map(|&i| prior[i]).collect(),
+        });
+        self.append(slot, id, Kind::Projection, Arc::new(Aliases), None, None);
+        true
+    }
+
+    pub(crate) fn projection(&mut self, slot: usize, id: &str, plan: Plan, exprs: &[Expr]) {
         let (input, slots, fields, pipe, typed) = plan.into_pipe(id, &mut self.tasks);
-        let view = self.view(input, slots);
+        // Specialized plans can lay out operands in call order or in a
+        // compact schema. The native RPN instead visits expressions in
+        // declaration order, with ascending offsets inside each expression.
+        // Compute that order before aliases translate offsets to scan slots.
+        let order = if !self.projected && slots.len() > 1 && typed.is_none() {
+            fn mark(expr: &Expr, at: usize, first: &mut [usize]) {
+                if let Some(slot) = crate::tiforth_bigint::column_offset(expr) {
+                    first[slot] = first[slot].min(at);
+                }
+                for arg in expr.get_children() {
+                    mark(arg, at, first);
+                }
+            }
+            let mut first = vec![usize::MAX; self.fields.len()];
+            for (at, expr) in exprs.iter().enumerate() {
+                mark(expr, at, &mut first);
+            }
+            let key = |i: usize| (first[slots[i]], slots[i]);
+            let positions = 0..slots.len();
+            (!positions.clone().map(key).is_sorted()).then(|| {
+                let mut sorted: Vec<_> = positions.collect();
+                sorted.sort_unstable_by_key(|&i| key(i));
+                sorted
+            })
+        } else {
+            None
+        };
+        let mut view = self.view(input, slots);
+        view.reads = order.map(|indices| indices.into_iter().map(|i| view.slots[i]).collect());
         self.projected = true;
         self.fields = fields;
         self.append(slot, id, Kind::Projection, pipe, Some(view), typed);
@@ -412,7 +680,11 @@ impl Builder {
                 if self.projected {
                     chain.replace(needs, false)
                 } else {
-                    chain.pass(Some(needs))
+                    let result = chain.pass(Some(needs));
+                    if let Some(offsets) = &self.aliases {
+                        chain.aliases(offsets);
+                    }
+                    result
                 }
             })
             .unwrap_or_default();
@@ -420,8 +692,11 @@ impl Builder {
         let observers: Vec<_> = self
             .nodes
             .iter()
-            .enumerate()
-            .filter_map(|(i, node)| node.observer.as_ref().map(|observer| (i, observer)))
+            .filter_map(|node| {
+                node.observer
+                    .as_ref()
+                    .map(|observer| (node.stage, observer))
+            })
             .collect();
         let fragment = Fragment::compile_pipes(
             self.stages,
@@ -445,9 +720,11 @@ impl Builder {
             fragment,
             direct,
             fields: self.fields,
-            imports: self.imports,
+            source: self.source,
+            imports: Some(self.imports),
             memory: self.memory,
             projected: self.projected,
+            aliases: self.aliases.filter(|_| !self.projected),
             limits: self.limits,
             scan_limit: self.scan_limit,
             nodes: self.nodes,
@@ -461,11 +738,13 @@ pub(crate) struct Stream<Src> {
     src: Src,
     input: Arc<Schema>,
     fields: Vec<FieldType>,
-    imports: SourceColumns,
+    source: Source,
+    imports: Option<SourceColumns>,
     memory: HostMemory,
     direct: DirectColumns,
     fragment: Fragment,
     projected: bool,
+    aliases: Option<Vec<usize>>,
     limits: Vec<Arc<Limit>>,
     scan_limit: Option<Arc<Limit>>,
     nodes: Vec<Node>,
@@ -558,92 +837,119 @@ impl<Src: BatchExecutor> Stream<Src> {
             self.arrow = Some(ArrowOutput::new(WriteBack::Projection));
         }
 
-        let mut parts = direct.as_ref().map(DirectPage::ranges).unwrap_or_default();
-        if parts.len() < 2 || !source.is_sorted() {
-            parts.clear();
-            parts.push((0, usize::MAX));
-        } else {
-            self.imports.decode_selection_batch(
-                &mut child.physical_columns,
-                &source,
-                &self.input,
-                direct.as_ref(),
-            )?;
-        }
         let mut failure = None;
-        let mut offset = 0;
-        for (i, &(start, len)) in parts.iter().enumerate() {
-            let end = if i + 1 == parts.len() {
-                source.len()
-            } else {
-                offset + source[offset..].partition_point(|&row| row < start + len)
-            };
-            let active = &source[offset..end];
-            offset = end;
-            let last = terminal && i + 1 == parts.len();
-            let (physical, visits) = native_rows(active, &self.memory)?;
-            let batch = if active.is_empty() {
-                None
-            } else {
-                let arrays = self.imports.arrays(
-                    &mut child.physical_columns,
-                    &physical,
-                    &self.input,
-                    &self.memory,
-                    direct.as_ref(),
-                )?;
-                let input = page(&self.input, arrays, physical.len()).map_err(diagnostic)?;
-                Some(Batch::new(input, visits).map_err(|e| diagnostic(format!("{e:?}")))?)
-            };
-            #[cfg(feature = "testexport")]
-            for watch in self.nodes.iter().filter_map(|node| node.observer.as_ref()) {
-                watch.lock().unwrap().source_terminal = last;
+        let last = terminal;
+        let (physical, visits) = native_rows(&source, &self.memory)?;
+        let batch = if source.is_empty() {
+            None
+        } else {
+            let input =
+                page(&Arc::new(Schema::empty()), Vec::new(), physical.len()).map_err(diagnostic)?;
+            Some(Batch::new(input, visits).map_err(|e| diagnostic(format!("{e:?}")))?)
+        };
+        let physical = match physical {
+            std::borrow::Cow::Borrowed(_) => source,
+            std::borrow::Cow::Owned(sorted) => sorted,
+        };
+        *self.source.lock().unwrap() = Some(SourceBatch {
+            inputs: self.imports.take().expect("one source page in flight"),
+            fields: self.input.clone(),
+            memory: self.memory.clone(),
+            physical,
+            columns: std::mem::replace(&mut child.physical_columns, LazyBatchColumnVec::empty()),
+            direct,
+            ready: vec![None; self.input.fields().len()],
+            failure: None,
+        });
+        #[cfg(feature = "testexport")]
+        for watch in self.nodes.iter().filter_map(|node| node.observer.as_ref()) {
+            watch.lock().unwrap().source_terminal = last;
+        }
+        // A LIMIT above a non-scan must pull its child even at zero.
+        // It then drops the child's failure with its entire row set
+        // (limit_executor.rs, next_batch, ordinary LIMIT branch).
+        let discard = self.satisfied();
+        let delivery = self.fragment.feed(batch, last);
+        let mut loaded = self.source.lock().unwrap().take().unwrap();
+        child.physical_columns = loaded.columns;
+        child
+            .warnings
+            .merge(&mut loaded.inputs.context.take_warnings());
+        self.imports = Some(loaded.inputs);
+        let physical = loaded.physical;
+        let direct = loaded.direct;
+        for node in &self.nodes {
+            for typed in &node.typed {
+                typed.take_warnings(&mut child.warnings);
+                if let Some(error) = typed.take_error() {
+                    failure = Some(error);
+                }
             }
-            let delivery = self.fragment.feed(batch, last);
-            for node in &self.nodes {
-                if let Some(typed) = &node.typed {
-                    typed.take_warnings(&mut child.warnings);
-                    if let Some(error) = typed.take_error() {
-                        failure = Some(error);
-                    }
+            #[cfg(feature = "testexport")]
+            if let Some(observer) = &node.observer {
+                let mut trace = observer.lock().unwrap();
+                trace.finishes += usize::from(delivery.finished);
+                trace.resumes += usize::from(delivery.resumed);
+            }
+        }
+        if discard && (loaded.failure.is_some() || delivery.error.is_some() || failure.is_some()) {
+            child.is_drained = Ok(BatchExecIsDrain::Drain);
+            child.logical_rows.clear();
+            self.arrow = None;
+            return Ok(());
+        }
+        if let Some(error) = loaded.failure {
+            return Err(error);
+        }
+        for page in delivery.pages {
+            self.emit(page, &physical, &mut columns, &mut rows)?;
+        }
+        if let Some(error) = delivery.error {
+            failure.get_or_insert_with(|| {
+                diagnostic(crate::tiforth_resolved::projection_failure(error))
+            });
+        }
+        if failure.is_none() && self.satisfied() {
+            if !last {
+                let end = self.fragment.feed(None, true);
+                if let Some(error) = end.error {
+                    return Err(diagnostic(error));
+                }
+                if !end.pages.is_empty() {
+                    return Err(diagnostic("unexpected output after satisfied LIMIT"));
                 }
                 #[cfg(feature = "testexport")]
-                if let Some(observer) = &node.observer {
-                    let mut trace = observer.lock().unwrap();
-                    trace.finishes += usize::from(delivery.finished);
-                    trace.resumes += usize::from(delivery.resumed);
+                for watch in self.nodes.iter().filter_map(|node| node.observer.as_ref()) {
+                    watch.lock().unwrap().finishes += usize::from(end.finished);
                 }
             }
-            for page in delivery.pages {
-                self.emit(page, &physical, &mut columns, &mut rows)?;
+            // A native child can return an error after this valid
+            // prefix. Satisfying LIMIT makes that error unreachable.
+            child.is_drained = Ok(BatchExecIsDrain::Drain);
+        }
+        let mut direct = direct;
+        if let Some(offsets) = &self.aliases {
+            if let Some(page) = direct.as_mut() {
+                page.aliases(offsets);
             }
-            if let Some(error) = delivery.error {
-                failure.get_or_insert_with(|| {
-                    diagnostic(crate::tiforth_resolved::projection_failure(error))
-                });
-                break;
-            }
-            if failure.is_some() {
-                break;
-            }
-            if self.satisfied() {
-                if !last {
-                    let end = self.fragment.feed(None, true);
-                    if let Some(error) = end.error {
-                        return Err(diagnostic(error));
-                    }
-                    if !end.pages.is_empty() {
-                        return Err(diagnostic("unexpected output after satisfied LIMIT"));
-                    }
-                    #[cfg(feature = "testexport")]
-                    for watch in self.nodes.iter().filter_map(|node| node.observer.as_ref()) {
-                        watch.lock().unwrap().finishes += usize::from(end.finished);
-                    }
-                }
-                // A native child can return an error after this valid
-                // prefix. Satisfying LIMIT makes that error unreachable.
-                child.is_drained = Ok(BatchExecIsDrain::Drain);
-                break;
+            if !self.root && child.physical_columns.columns_len() > 0 {
+                let source = &mut child.physical_columns;
+                let output = offsets
+                    .iter()
+                    .map(|&i| {
+                        std::mem::replace(
+                            &mut source[i],
+                            tidb_query_datatype::codec::batch::LazyBatchColumn::raw_with_capacity(
+                                0,
+                            ),
+                        )
+                    })
+                    .collect();
+                child.physical_columns =
+                    LazyBatchColumnVec::with_columns_and_extra_common_handle_keys(
+                        output,
+                        source.take_extra_common_handle_keys(),
+                    );
             }
         }
         if self.projected {

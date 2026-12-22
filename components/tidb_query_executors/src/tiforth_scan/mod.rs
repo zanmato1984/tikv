@@ -14,29 +14,22 @@
 //!   storage read, as native's raw fill, and it raises the errors native's fill
 //!   raises: the width of a row v2 integer, date or time payload, a missing NOT
 //!   NULL value, a corrupt key.
-//! - Phase B runs when the scan publishes the page ([`ScanSink::publish`]). It
-//!   converts the staged page to Arrow column by column. This is the one
-//!   inbound boundary conversion: it is timed with two clock reads per page and
-//!   recorded as the `in` boundary receipt. Every value goes through the
-//!   decoder native's consumers use on the same datum (`decode_*_datum`, or the
-//!   payload reader the datum written from a v2 payload reaches), with the
-//!   scan's `EvalContext`, so values, errors and warnings (time zone, SQL mode)
-//!   are native's. The value is then laid out as the stage-side import laid it
-//!   out.
+//! - Phase B starts at a bound expression's first use of a slot. [`Demand`]
+//!   marks its live physical rows and decodes only those cells. Later
+//!   references share the resulting Arrow arrays. The batch records one inbound
+//!   receipt summing conversion time and bytes.
 //!
-//! A slot the response encoder outputs but no TiForth stage reads is staged
-//! and not decoded: the encoder writes its stored cells as native writes a
-//! raw column ([`Staged::write_datum`]).
+//! A projection of distinct column references passes through the same
+//! cells. The response encoder writes output-only slots as native raw
+//! columns ([`Staged::write_datum`]), converting for chunk output.
 //!
-//! Errors keep native's order. A phase-A error at row j ends the scan as
-//! native's does, with rows before it. Phase B decodes those rows; a decode
-//! error at row k publishes rows before k and reports k's error, unless
-//! phase A failed, whose error native's consumers would report instead.
+//! A phase-A error ends the scan after the preceding rows. A phase-B
+//! failure invalidates the whole current native batch, even if Arrow
+//! must represent it with several pages. The original scan error takes
+//! precedence. Expression errors follow the separate BP prefix protocol.
 //!
-//! Differences from native's lazy decode, all needing corrupt data:
+//! Limits on malformed storage and Arrow input sizes:
 //!
-//! - Decoding is eager: a corrupt cell fails the page even when a Selection or
-//!   LIMIT later drops its row.
 //! - A stored integer outside its declared width (TINYINT through INT, and
 //!   MEDIUMINT's 24 bits in Int32 storage) fails the decode; native passes the
 //!   64-bit word on. Nothing is truncated.
@@ -51,11 +44,12 @@ mod gather;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow_array::ArrayRef;
 use arrow_schema::{DataType, Field, FieldRef, Fields, TimeUnit};
 pub(crate) use gather::gather;
+use smallvec::SmallVec;
 use tidb_query_common::{Result, error::Error};
 use tidb_query_datatype::{
     FieldTypeAccessor, FieldTypeTp,
@@ -76,7 +70,7 @@ use tipb::FieldType;
 use crate::{
     interface::BatchExecuteResult,
     runner::{BoundaryReceipt, RouteCapture},
-    tiforth_direct::{Claims, DirectColumns, DirectPage, Part},
+    tiforth_direct::{DirectColumns, DirectPage, Part},
     tiforth_field::TIKV_CARRIERS,
 };
 
@@ -103,7 +97,7 @@ pub(crate) const STAGING: SiteId = SiteId::host(0x4b19);
 const PART_LIMIT: usize = i32::MAX as usize;
 
 /// Receives the scan columns a TiForth chain reads as Arrow, cell by cell in
-/// the scan loop (phase A), and converts each page at its end (phase B).
+/// the scan loop (phase A) and hands them to the first-use decoder (phase B).
 ///
 /// The native column of a claimed slot holds an empty raw entry per row,
 /// filled in bulk ([`ArrowSink::fill_placeholders`]); nothing native reads
@@ -451,17 +445,16 @@ enum V2Check {
     None,
     Signed,
     Unsigned,
-    /// BIGINT reads the first eight bytes of a longer payload.
-    BigInt {
-        unsigned: bool,
-    },
 }
 
 impl V2Check {
     fn of(tp: FieldTypeTp, unsigned: bool) -> Self {
         match tp {
-            FieldTypeTp::LongLong => Self::BigInt { unsigned },
-            FieldTypeTp::Tiny | FieldTypeTp::Short | FieldTypeTp::Int24 | FieldTypeTp::Long => {
+            FieldTypeTp::LongLong
+            | FieldTypeTp::Tiny
+            | FieldTypeTp::Short
+            | FieldTypeTp::Int24
+            | FieldTypeTp::Long => {
                 if unsigned {
                     Self::Unsigned
                 } else {
@@ -483,14 +476,6 @@ impl V2Check {
             }
             Self::Unsigned => {
                 decode_v2_u64(payload)?;
-            }
-            Self::BigInt { unsigned } => {
-                let payload = payload.get(..8).unwrap_or(payload);
-                if unsigned {
-                    decode_v2_u64(payload)?;
-                } else {
-                    decode_v2_i64(payload)?;
-                }
             }
         }
         Ok(())
@@ -589,14 +574,6 @@ impl Staged {
         &self.bytes[start..end]
     }
 
-    /// The staged bytes of the first `rows` cells.
-    fn bytes_before(&self, rows: usize) -> u64 {
-        match rows {
-            0 => 0,
-            rows => self.ends[rows - 1],
-        }
-    }
-
     #[inline]
     pub(crate) fn source(&self, row: usize) -> Source<'_> {
         let (start, end) = self.span(row);
@@ -639,7 +616,10 @@ struct Slot {
 
 /// The sink of a scan whose columns a TiForth chain reads
 /// (`DirectColumns::sink`).
+type StagingPool = Arc<Mutex<Option<Vec<Option<Slot>>>>>;
+
 pub(crate) struct ScanSink {
+    spare: StagingPool,
     handle: DirectColumns,
     memory: HostMemory,
     capture: Option<RouteCapture>,
@@ -659,6 +639,7 @@ impl ScanSink {
             memory,
             capture,
             slots: None,
+            spare: Arc::default(),
             part_limit: PART_LIMIT,
         }
     }
@@ -691,6 +672,9 @@ impl ArrowSink for ScanSink {
     }
 
     fn begin_page(&mut self, capacity: usize) {
+        if self.slots.is_none() {
+            self.slots = self.spare.lock().unwrap().take();
+        }
         if self.slots.is_none() {
             let memory = &self.memory;
             let slots = match self.handle.claims() {
@@ -775,189 +759,217 @@ impl ArrowSink for ScanSink {
         }
     }
 
-    fn publish(&mut self, rows: usize, ctx: &mut EvalContext) -> Option<(usize, Error)> {
+    fn publish(&mut self, rows: usize, _ctx: &mut EvalContext) -> Option<(usize, Error)> {
         let claims = self.handle.claims()?.clone();
-        let slots = self.slots.as_mut()?;
-        let timer = tikv_util::time::Instant::now();
-        let converted = convert(slots, &claims, rows, ctx, &self.memory, self.part_limit);
-        let ns = timer.saturating_elapsed().as_nanos() as u64;
-        if let Some(capture) = &self.capture {
-            if converted.page.rows() > 0 {
-                capture.record_boundary(BoundaryReceipt {
-                    direction: "in",
-                    ns,
-                    rows: converted.page.rows() as u64,
-                    bytes: converted.bytes,
-                });
+        let mut pending = self.slots.take()?;
+        let stored: Vec<_> = pending
+            .iter_mut()
+            .map(|slot| match slot {
+                Some(slot) if slot.target.decode.is_none() => Some(Arc::new(std::mem::replace(
+                    &mut slot.staged,
+                    Staged::new(&self.memory),
+                ))),
+                _ => None,
+            })
+            .collect();
+        let input = Demand {
+            aliases: None,
+            spare: Some(self.spare.clone()),
+            slots: pending,
+            part_limit: self.part_limit,
+            memory: self.memory.clone(),
+            capture: self.capture.clone(),
+            receipt: BoundaryReceipt {
+                direction: "in",
+                rows: rows as u64,
+                bytes: 0,
+                ns: 0,
+            },
+            #[cfg(test)]
+            decoded: Vec::new(),
+        };
+        let part = Part {
+            start: 0,
+            len: rows,
+            columns: vec![None; stored.len()],
+        };
+        let classes = vec![None; stored.len()];
+        let mut page = DirectPage::new(rows, vec![part], stored.into(), classes.into(), claims);
+        page.demand = Some(input);
+        self.handle.publish(page);
+        None
+    }
+}
+
+/// A column has a single owner until its first consumer takes it. After
+/// that point, its domain can only shrink. Keep the physical indices of
+/// inactive cells as holes, just like LazyBatchColumn::ensure_decoded.
+pub(crate) struct Demand {
+    aliases: Option<Vec<usize>>,
+    spare: Option<StagingPool>,
+    slots: Vec<Option<Slot>>,
+    part_limit: usize,
+    memory: HostMemory,
+    capture: Option<RouteCapture>,
+    receipt: BoundaryReceipt,
+    #[cfg(test)]
+    pub(crate) decoded: Vec<(usize, usize)>,
+}
+
+impl Drop for Demand {
+    fn drop(&mut self) {
+        if let Some(pool) = &self.spare {
+            *pool.lock().unwrap() = Some(std::mem::take(&mut self.slots));
+        }
+        if self.receipt.rows != 0 {
+            if let Some(capture) = &self.capture {
+                capture.record_boundary(self.receipt);
             }
         }
-        if converted.failure.is_some() {
-            // This scan cannot reuse staging after a terminal decode failure.
-            // Release its grants even if the parent keeps the runner open.
-            self.slots = None;
+    }
+}
+
+impl Demand {
+    pub(crate) fn aliases(&mut self, offsets: &[usize]) {
+        self.aliases = Some(
+            offsets
+                .iter()
+                .map(|&slot| self.aliases.as_ref().map_or(slot, |a| a[slot]))
+                .collect(),
+        );
+    }
+    pub(crate) fn activate(
+        &mut self,
+        index: usize,
+        active: &[usize],
+        ctx: &mut EvalContext,
+    ) -> Result<Option<Decoded>> {
+        if active.is_empty() {
+            return Ok(None);
         }
-        self.handle.publish(converted.page);
-        converted.failure
+        let index = self.aliases.as_ref().map_or(index, |a| a[index]);
+        let Some(slot) = self
+            .slots
+            .get_mut(index)
+            .filter(|slot| slot.as_ref().is_some_and(|s| s.target.decode.is_some()))
+        else {
+            return Ok(None);
+        };
+        let slot = slot.as_mut().unwrap();
+        let rows = self.receipt.rows as usize;
+        if slot.staged.len() < rows {
+            return Err(other_err!("TiForth scan: incomplete column {}", index));
+        }
+        // Reuse the admitted tag buffer for the bitmap. The high bit is
+        // free in all five staging tags. Visits can repeat or run backwards.
+        const LIVE: u8 = 0x80;
+        for &row in active {
+            if row >= rows {
+                return Err(other_err!("TiForth scan: row outside the page"));
+            }
+            slot.staged.tags[row] |= LIVE;
+        }
+        let mut bytes = 0;
+        for row in 0..rows {
+            if slot.staged.tags[row] & LIVE == 0 {
+                slot.staged.tags[row] = NULL;
+            } else {
+                slot.staged.tags[row] &= !LIVE;
+                let (start, end) = slot.staged.span(row);
+                bytes += (end - start) as u64;
+                #[cfg(test)]
+                self.decoded.push((index, row));
+            }
+        }
+        let timer = tikv_util::time::Instant::now();
+        let converted = convert(slot, rows, ctx, &self.memory, self.part_limit);
+        self.receipt.ns += timer.saturating_elapsed().as_nanos() as u64;
+        self.receipt.bytes += bytes;
+        match converted {
+            Ok((column, None)) => Ok(Some(column)),
+            Ok((_, Some((_, error)))) | Err(error) => {
+                self.spare = None;
+                Err(error)
+            }
+        }
     }
 }
 
-struct Converted {
-    page: DirectPage,
-    failure: Option<(usize, Error)>,
-    /// The stored bytes phase B read.
-    bytes: u64,
+/// One physical column, before intersection with existing page breaks.
+/// Keep the common fixed-width and one-page cases inline.
+pub(crate) struct Decoded {
+    pub(crate) parts: SmallVec<[(usize, ArrayRef); 1]>,
+    pub(crate) classes: Option<Arc<[u8]>>,
 }
 
-/// Keep the failure of the lowest row; a later column's failure at the same
-/// row loses to the earlier column's.
-fn fail(failure: &mut Option<(usize, Error)>, limit: &mut usize, row: usize, error: Error) {
-    if failure.is_none() || row < *limit {
-        *limit = (*limit).min(row);
-        *failure = Some((row, error));
-    }
-}
-
-/// Phase B: decode the first `rows` staged rows of every decoded slot, split
-/// the page where a variable-width column would overflow its offsets, and
-/// hand the stored cells of the slots only the encoder reads to the page.
+/// The codec exposes a valid prefix for differential tests. A bound
+/// expression rejects the batch on any failure, including a late part.
 fn convert(
-    slots: &mut [Option<Slot>],
-    claims: &Arc<Claims>,
+    slot: &Slot,
     rows: usize,
     ctx: &mut EvalContext,
     memory: &HostMemory,
     part_limit: usize,
-) -> Converted {
-    let mut limit = rows;
-    let mut failure = None;
-    let mut pending: Vec<Option<decode::Pending>> = slots.iter().map(|_| None).collect();
-    for (index, slot) in slots.iter().enumerate() {
-        let Some(slot) = slot else { continue };
-        let Some(decoder) = &slot.target.decode else {
-            continue;
-        };
-        if slot.staged.len() < limit {
-            let error = other_err!(
-                "TiForth scan: column {} staged {} of {} rows",
-                index,
-                slot.staged.len(),
-                limit
-            );
-            fail(&mut failure, &mut limit, slot.staged.len(), error);
+) -> Result<(Decoded, Option<(usize, Error)>)> {
+    let (pending, mut failure) = decode::column(
+        slot.target.decode.as_ref().expect("claimed input"),
+        &slot.target.native,
+        &slot.staged,
+        rows,
+        ctx,
+        memory,
+    )?;
+    let mut limit = failure.as_ref().map_or(rows, |(row, _)| *row);
+    let mut parts = SmallVec::new();
+    let mut classes = None;
+    match pending {
+        decode::Pending::Fixed(array) => {
+            let array = if array.len() == limit {
+                array
+            } else {
+                array.slice(0, limit)
+            };
+            parts.push((0, array));
         }
-        match decode::column(
-            decoder,
-            &slot.target.native,
-            &slot.staged,
-            limit,
-            ctx,
-            memory,
-        ) {
-            Ok((column, error)) => {
-                if let Some((row, error)) = error {
-                    fail(&mut failure, &mut limit, row, error);
+        decode::Pending::Var(column) => {
+            let mut start = 0;
+            let mut used = 0;
+            for row in 0..limit {
+                let units = column.units(row);
+                if units > part_limit {
+                    limit = row;
+                    failure = Some((
+                        row,
+                        other_err!(
+                            "TiForth scan: a cell of {} bytes exceeds the Arrow offsets of a page",
+                            units
+                        ),
+                    ));
+                    break;
                 }
-                pending[index] = Some(column);
-            }
-            Err(error) => {
-                // Admission refused: no row of this page is decoded.
-                fail(&mut failure, &mut limit, 0, error);
-                break;
-            }
-        }
-    }
-
-    let variable: Vec<&decode::VarColumn> = pending
-        .iter()
-        .filter_map(|column| match column {
-            Some(decode::Pending::Var(column)) => Some(column),
-            _ => None,
-        })
-        .collect();
-    let (ranges, too_large) = decode::split(&variable, limit, part_limit);
-    if let Some((row, error)) = too_large {
-        fail(&mut failure, &mut limit, row, error);
-    }
-
-    let mut parts = Vec::with_capacity(ranges.len());
-    for (start, len) in ranges {
-        // After a refusal at row zero, use the empty columns below. Even
-        // a zero-length variable array would otherwise request offsets.
-        if start >= limit {
-            break;
-        }
-        let len = len.min(limit - start);
-        let columns = pending
-            .iter()
-            .zip(slots.iter())
-            .map(|(column, slot)| match (column, slot) {
-                (Some(decode::Pending::Fixed(array)), _) => Ok(Some(array.slice(start, len))),
-                (Some(decode::Pending::Var(column)), Some(slot)) => {
-                    column.build(&slot.staged, start, len, memory).map(Some)
+                if used + units > part_limit {
+                    parts.push((
+                        start,
+                        column.build(&slot.staged, start, row - start, memory)?,
+                    ));
+                    start = row;
+                    used = 0;
                 }
-                _ => Ok(None),
-            })
-            .collect::<Result<Vec<Option<ArrayRef>>>>();
-        match columns {
-            Ok(columns) => parts.push(Part {
-                start,
-                len,
-                columns,
-            }),
-            Err(error) => {
-                fail(&mut failure, &mut limit, start, error);
-                break;
+                used += units;
             }
+            if limit > start {
+                parts.push((
+                    start,
+                    column.build(&slot.staged, start, limit - start, memory)?,
+                ));
+            } else if parts.is_empty() {
+                parts.push((0, column.empty()));
+            }
+            classes = column.classes.map(|mut c| {
+                c.truncate(limit);
+                Arc::from(c)
+            });
         }
     }
-    if parts.is_empty() {
-        // An empty page still carries an (empty) column per decoded slot.
-        let columns = pending
-            .iter()
-            .map(|column| match column {
-                Some(decode::Pending::Fixed(array)) => Some(array.slice(0, 0)),
-                Some(decode::Pending::Var(column)) => Some(column.empty()),
-                None => None,
-            })
-            .collect();
-        parts.push(Part {
-            start: 0,
-            len: 0,
-            columns,
-        });
-    }
-
-    let classes: Arc<[Option<Arc<[u8]>>]> = pending
-        .iter()
-        .map(|column| match column {
-            Some(decode::Pending::Var(column)) => column
-                .classes
-                .as_ref()
-                .map(|classes| Arc::<[u8]>::from(&classes[..limit.min(classes.len())])),
-            _ => None,
-        })
-        .collect();
-    let bytes: u64 = slots
-        .iter()
-        .flatten()
-        .filter(|slot| slot.target.decode.is_some())
-        .map(|slot| slot.staged.bytes_before(limit.min(slot.staged.len())))
-        .sum();
-    // The stored cells of a slot only the encoder reads leave with the page;
-    // the next page stages into a new buffer.
-    let stored: Arc<[Option<Arc<Staged>>]> = slots
-        .iter_mut()
-        .map(|slot| match slot {
-            Some(slot) if slot.target.decode.is_none() => Some(Arc::new(std::mem::replace(
-                &mut slot.staged,
-                Staged::new(memory),
-            ))),
-            _ => None,
-        })
-        .collect();
-    Converted {
-        page: DirectPage::new(limit, parts, stored, classes, claims.clone()),
-        failure,
-        bytes,
-    }
+    Ok((Decoded { parts, classes }, failure))
 }

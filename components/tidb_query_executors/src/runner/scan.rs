@@ -466,20 +466,23 @@ fn both(
     }
 }
 
-/// The scan converted its pages (`in`) and the root's encoder wrote them
-/// (`out`), each with time and bytes; every scanned row was converted once.
-fn assert_receipts(outcome: &Outcome, scanned: u64) {
+/// Each input page is counted once. A pure alias hands its storage
+/// through to the encoder without any conversion on the way in.
+fn assert_receipts(outcome: &Outcome, scanned: u64, decoded: bool) {
     let inbound: Vec<_> = outcome
         .receipts
         .iter()
         .filter(|r| r.direction == "in")
         .collect();
     assert!(!inbound.is_empty(), "{:?}", outcome.receipts);
-    assert!(
-        inbound
-            .iter()
-            .all(|r| r.ns > 0 && r.rows > 0 && r.bytes > 0)
-    );
+    for r in &inbound {
+        assert!(r.rows > 0);
+        if decoded {
+            assert!(r.ns > 0 && r.bytes > 0, "{r:?}");
+        } else {
+            assert_eq!((r.ns, r.bytes), (0, 0));
+        }
+    }
     assert_eq!(
         inbound.iter().map(|r| r.rows).sum::<u64>(),
         scanned,
@@ -553,7 +556,7 @@ fn selection_roots_hand_every_type_to_the_encoder() {
             assert!(rows(&outcome.pages) > 0, "{id}");
             let trace = watch.trace.lock().unwrap();
             assert_eq!(trace.opens.len(), 1, "{id}: {:?}", trace.opens);
-            assert_receipts(&outcome, ROWS as u64);
+            assert_receipts(&outcome, ROWS as u64, true);
             assert_scan_decoded(&outcome);
         }
     }
@@ -587,10 +590,8 @@ fn limit_over_a_selection_root_keeps_the_page_prefix() {
 }
 
 /// A Projection reads every column it can output from the scan's pages.
-/// One column is projected twice: native passes a projection of distinct
-/// column references through undecoded (TypeDefault then copies v1 datums
-/// as stored), which TiForth's Projection does not do, today or here; any
-/// other projection native decodes, as TiForth does.
+/// The repeated reference forces both evaluators to decode the inputs.
+/// A list of distinct references would just forward the stored cells.
 #[test]
 fn projection_reads_every_type_from_scan_pages() {
     let fields = fields();
@@ -606,7 +607,7 @@ fn projection_reads_every_type_from_scan_pages() {
         );
         let outcome = both(&request, &entries, table_range(), None);
         assert!(rows(&outcome.pages) > 0);
-        assert_receipts(&outcome, ROWS as u64);
+        assert_receipts(&outcome, ROWS as u64, true);
         assert_scan_decoded(&outcome);
     }
 }
@@ -619,7 +620,7 @@ fn paged_requests_keep_native_pages_and_resume_ranges() {
     let entries = table_entries(&fields);
     let slots: Vec<usize> = (0..fields.len()).filter(|&slot| slot != VECTOR).collect();
     let output: Vec<u32> = (0..fields.len() as u32).collect();
-    let requests = [
+    let mut requests = vec![
         dag(
             vec![
                 scan(&fields),
@@ -636,23 +637,26 @@ fn paged_requests_keep_native_pages_and_resume_ranges() {
             output,
             EncodeType::TypeDefault,
         ),
-        dag(
-            vec![
-                scan(&fields),
-                project(slots.iter().map(|&slot| column(slot, &fields)).collect()),
-            ],
+    ];
+    for duplicate in [false, true] {
+        let mut expressions: Vec<_> = slots.iter().map(|&slot| column(slot, &fields)).collect();
+        if duplicate {
+            expressions.push(column(1, &fields));
+        }
+        requests.push(dag(
+            vec![scan(&fields), project(expressions)],
             (0..slots.len() as u32).collect(),
             EncodeType::TypeChunk,
-        ),
-    ];
-    for request in &requests {
+        ));
+    }
+    for (request, decoded) in requests.iter().zip([true, true, false, true]) {
         for size in [1, 31, 32, 33, 1000] {
             let outcome = both(request, &entries, table_range(), Some(size));
             if size < ROWS as u64 {
                 assert!(outcome.pages.len() > 1, "{size}");
             }
             assert!(outcome.pages.iter().all(|page| page.error.is_none()));
-            assert_receipts(&outcome, ROWS as u64);
+            assert_receipts(&outcome, ROWS as u64, decoded);
         }
     }
 }
@@ -747,22 +751,42 @@ fn index_scans_hand_every_type_to_tiforth() {
             );
             let outcome = both(&request, &entries, index_range(), None);
             assert!(rows(&outcome.pages) > 0, "{sig:?}");
-            assert_receipts(&outcome, ROWS as u64);
+            assert_receipts(&outcome, ROWS as u64, true);
             assert_scan_decoded(&outcome);
         }
     }
-    let expressions: Vec<_> = (0..fields.len())
+    let mut expressions: Vec<_> = (0..fields.len())
         .map(|slot| column(slot, &fields))
         .collect();
-    for paging in [None, Some(33)] {
-        let request = dag(
-            vec![index_scan(&fields), project(expressions.clone())],
-            output.clone(),
-            EncodeType::TypeChunk,
-        );
-        let outcome = both(&request, &entries, index_range(), paging);
-        assert_receipts(&outcome, ROWS as u64);
-        assert_scan_decoded(&outcome);
+    for duplicate in [false, true] {
+        if duplicate {
+            expressions.push(column(0, &fields));
+        }
+        for paging in [None, Some(33)] {
+            let request = dag(
+                vec![index_scan(&fields), project(expressions.clone())],
+                output.clone(),
+                EncodeType::TypeChunk,
+            );
+            let outcome = both(&request, &entries, index_range(), paging);
+            assert_receipts(&outcome, ROWS as u64, duplicate);
+            if duplicate {
+                assert_scan_decoded(&outcome);
+            } else {
+                let grants = &outcome.grants;
+                assert!(grants.grants(STAGING) > 0);
+                for site in [
+                    DIRECT,
+                    FIXED,
+                    PAYLOAD,
+                    DATUM_VALUES,
+                    VARIABLE_INPUT,
+                    DECIMAL_INPUT,
+                ] {
+                    assert_eq!(grants.grants(site), 0);
+                }
+            }
+        }
     }
 }
 

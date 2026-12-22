@@ -909,7 +909,18 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                             tasks,
                         )
                     });
-                    builder.projection(summary_slot_index, observer_id, plan);
+                    if !builder.aliases(
+                        summary_slot_index,
+                        observer_id,
+                        ed.get_projection().get_exprs(),
+                    ) {
+                        builder.projection(
+                            summary_slot_index,
+                            observer_id,
+                            plan,
+                            ed.get_projection().get_exprs(),
+                        );
+                    }
                     engine = Engine::Tiforth;
                     direct_stage = true;
                     executor

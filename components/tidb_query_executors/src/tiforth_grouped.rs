@@ -269,13 +269,18 @@ impl InputProjection {
         rows: &[usize],
         memory: &HostMemory,
         warnings: &mut EvalWarnings,
-        direct: Option<&crate::tiforth_direct::DirectPage>,
+        mut direct: Option<&mut crate::tiforth_direct::DirectPage>,
     ) -> Result<RecordBatch> {
         let result = (|| {
-            let arrays = self
-                .typed
-                .columns
-                .arrays(columns, rows, &self.raw, memory, direct)?;
+            let arrays = self.typed.columns.bound_arrays(
+                columns,
+                rows,
+                &self.raw,
+                memory,
+                direct.as_deref_mut(),
+            );
+            warnings.merge(&mut self.typed.columns.context.take_warnings());
+            let arrays = arrays?;
             let schema = crate::tiforth_bigint::observed_schema(&self.raw, &arrays);
             let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(rows.len()));
             let raw =
@@ -596,14 +601,18 @@ impl BlockingPlan {
         columns: &mut LazyBatchColumnVec,
         rows: &[usize],
         warnings: &mut EvalWarnings,
-        direct: Option<&crate::tiforth_direct::DirectPage>,
+        mut direct: Option<&mut crate::tiforth_direct::DirectPage>,
     ) -> Result<Option<Page>> {
         if rows.is_empty() {
             return Ok(None);
         }
-        let first = self
-            .first
-            .project(columns, rows, &self.input.memory, warnings, direct)?;
+        let first = self.first.project(
+            columns,
+            rows,
+            &self.input.memory,
+            warnings,
+            direct.as_deref_mut(),
+        )?;
         match &mut self.result {
             Output::Groups(_) => {
                 // As in FastHashAgg, a key error incurs no grouped work.
@@ -805,12 +814,12 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         *warnings = child.warnings;
         let direct = self.direct.take(child.physical_columns.rows_len());
         let drained = child.is_drained?;
-        let direct = direct?;
+        let mut direct = direct?;
         let page = self.plan.project(
             &mut child.physical_columns,
             &child.logical_rows,
             warnings,
-            direct.as_ref(),
+            direct.as_mut(),
         )?;
         let budget = matches!(self.plan.result, Output::Groups(Some(_)));
         self.plan.input.place(page, !budget && drained.stop());

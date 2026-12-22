@@ -245,7 +245,7 @@ impl Input {
         &self,
         result: BatchExecuteResult,
         key: usize,
-        direct: Option<crate::tiforth_direct::DirectPage>,
+        mut direct: Option<crate::tiforth_direct::DirectPage>,
     ) -> Result<bool> {
         let drained = result.is_drained?;
         // The route is selected only for an unpaged unary request.
@@ -254,6 +254,15 @@ impl Input {
         }
         let last = drained == BatchExecIsDrain::Drain;
         let rows = result.logical_rows;
+        if let Some(page) = direct.as_mut() {
+            // The dedicated COUNT input binds an integer word, which
+            // consults neither session settings nor warning state.
+            page.activate(
+                key,
+                &rows,
+                &mut tidb_query_datatype::expr::EvalContext::default(),
+            )?;
+        }
         let page = if rows.is_empty() {
             None
         } else if let Some(page) = direct.as_ref().filter(|page| page.has(key)) {

@@ -654,3 +654,112 @@ fn grouped_preserves_the_input_binding_refusal() {
         }
     }
 }
+
+#[test]
+fn first_use_at_group_key_argument_and_sort_key() {
+    let mut text = field(FieldTypeTp::VarChar, 20, 0);
+    text.set_collate(-46);
+    text.set_charset("utf8mb4".into());
+    let fields = [field(FieldTypeTp::LongLong, 20, 0), text];
+    for (shape, mut request) in [
+        (
+            "key",
+            grouped(&fields, &[1], vec![count(column(0, &fields))]),
+        ),
+        (
+            "argument",
+            grouped(&fields, &[0], vec![count(column(1, &fields))]),
+        ),
+        ("order", ordered(&fields, &[(1, false)], 2)),
+    ] {
+        let guard = selection(vec![call(GtInt, column(0, &fields), literal(0))]);
+        let end = request.mut_executors().pop().unwrap();
+        request.mut_executors().push(guard);
+        request.mut_executors().push(end);
+        for keep in [false, true] {
+            let input = vec![
+                vec![Datum::I64(3), Datum::Bytes(b"z".to_vec())],
+                vec![Datum::I64(if keep { 2 } else { 0 }), Datum::I64(7)],
+                vec![Datum::I64(1), Datum::Bytes(b"a".to_vec())],
+            ];
+            let (store, range) = fixture_storage(&request, &input);
+            let mut results = Vec::new();
+            for enabled in [false, true] {
+                let (reply, routes) = submit_page(&request, &store, &range, None, None, enabled);
+                let engine = if enabled { "tiforth" } else { "native" };
+                for route in &routes[1..] {
+                    assert_eq!(route["engine"], engine, "{shape}: {routes:?}");
+                }
+                let result = reply
+                    .map(|(response, token)| {
+                        assert!(token.is_none() && !response.has_error());
+                        let mut rows = decode(&response, 2);
+                        if shape != "order" {
+                            rows.sort_by_cached_key(Value::to_string);
+                        }
+                        rows
+                    })
+                    .map_err(|e| format!("{e:?}"));
+                results.push(result);
+            }
+            assert_eq!(results[0], results[1], "{shape}, keep={keep}");
+            if keep {
+                assert!(
+                    results[0]
+                        .as_ref()
+                        .unwrap_err()
+                        .contains("Unsupported datum flag 8")
+                );
+            } else {
+                assert_eq!(results[0].as_ref().unwrap().len(), 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn bad_output_only_cell_follows_native_response_encoding() {
+    let mut text = field(FieldTypeTp::VarString, 16, FieldTypeFlag::BINARY.bits());
+    text.set_charset("binary".into());
+    text.set_collate(63);
+    let fields = [field(FieldTypeTp::LongLong, 20, 0), text];
+    for encoding in [EncodeType::TypeDefault, EncodeType::TypeChunk] {
+        for alias in [false, true] {
+            let filter = selection(vec![call(GtInt, column(0, &fields), literal(0))]);
+            let mut nodes = vec![scan(&fields), filter];
+            if alias {
+                nodes.push(project(vec![column(1, &fields)]));
+            }
+            let mut request = dag(nodes, vec![if alias { 0 } else { 1 }]);
+            request.set_encode_type(encoding);
+            let input = vec![vec![Datum::I64(1), Datum::I64(7)]];
+            let (store, range) = fixture_storage(&request, &input);
+            let mut replies = Vec::new();
+            for enabled in [false, true] {
+                let (reply, routes) = submit_page(&request, &store, &range, None, None, enabled);
+                if enabled {
+                    assert_eq!(routes[1]["engine"], "tiforth", "{routes:?}");
+                }
+                replies.push(
+                    reply
+                        .map(|(response, token)| {
+                            assert!(token.is_none() && !response.has_error());
+                            (
+                                response.get_encode_type(),
+                                response
+                                    .get_chunks()
+                                    .iter()
+                                    .map(|c| c.get_rows_data().to_vec())
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                        .map_err(|e| format!("{e:?}")),
+                );
+            }
+            assert_eq!(replies[0], replies[1], "{encoding:?}, alias={alias}");
+            if encoding == EncodeType::TypeDefault {
+                assert!(replies[0].is_ok());
+            }
+        }
+    }
+}

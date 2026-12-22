@@ -135,8 +135,8 @@ pub(crate) struct Part {
 /// The claimed columns of one scan page. A variable-width column whose
 /// bytes overflow Arrow's i32 offsets splits the page into several Arrow
 /// pages (`parts`) over consecutive rows.
-#[derive(Clone)]
 pub(crate) struct DirectPage {
+    pub(crate) demand: Option<crate::tiforth_scan::Demand>,
     rows: usize,
     /// The scan page's row of row 0 (a slice of the page).
     base: usize,
@@ -157,6 +157,7 @@ impl DirectPage {
         claims: Arc<Claims>,
     ) -> Self {
         Self {
+            demand: None,
             rows,
             base: 0,
             parts: parts.into(),
@@ -164,6 +165,82 @@ impl DirectPage {
             classes,
             claims,
         }
+    }
+
+    pub(crate) fn aliases(&mut self, offsets: &[usize]) {
+        for part in &mut self.parts {
+            part.columns = offsets.iter().map(|&i| part.columns[i].take()).collect();
+        }
+        self.stored = offsets.iter().map(|&i| self.stored[i].clone()).collect();
+        self.classes = offsets.iter().map(|&i| self.classes[i].clone()).collect();
+        self.claims = Arc::new(Claims {
+            root: self.claims.root,
+            targets: offsets
+                .iter()
+                .map(|&i| self.claims.targets[i].clone())
+                .collect(),
+        });
+        if let Some(demand) = &mut self.demand {
+            demand.aliases(offsets);
+        }
+    }
+
+    /// A newly decoded variable column can add page boundaries. Intersect
+    /// them with existing slices, never copying an already-imported buffer.
+    pub(crate) fn activate(
+        &mut self,
+        slot: usize,
+        active: &[usize],
+        ctx: &mut tidb_query_datatype::expr::EvalContext,
+    ) -> Result<()> {
+        if self.has(slot) {
+            return Ok(());
+        }
+        let Some(demand) = &mut self.demand else {
+            return Ok(());
+        };
+        let Some(column) = demand.activate(slot, active, ctx)? else {
+            return Ok(());
+        };
+        if column.classes.is_some() {
+            Arc::make_mut(&mut self.classes)[slot] = column.classes;
+        }
+        if let [(_, array)] = column.parts.as_slice() {
+            for target in &mut self.parts {
+                target.columns[slot] = Some(if target.len == self.rows {
+                    array.clone()
+                } else {
+                    array.slice(target.start, target.len)
+                });
+            }
+            return Ok(());
+        }
+        let mut parts = SmallVec::new();
+        let mut start = 0;
+        let mut slices = column.parts.into_iter();
+        let (mut base, mut next) = slices.next().expect("decoded column");
+        while start < self.rows {
+            let previous = self.part_of(start).expect("existing page");
+            if start == base + next.len() {
+                (base, next) = slices.next().expect("remaining decoded rows");
+            }
+            let end = (previous.start + previous.len).min(base + next.len());
+            let len = end - start;
+            let mut columns: Vec<_> = previous
+                .columns
+                .iter()
+                .map(|c| c.as_ref().map(|c| c.slice(start - previous.start, len)))
+                .collect();
+            columns[slot] = Some(next.slice(start - base, len));
+            parts.push(Part {
+                start,
+                len,
+                columns,
+            });
+            start = end;
+        }
+        self.parts = parts;
+        Ok(())
     }
 
     pub fn rows(&self) -> usize {
@@ -184,6 +261,10 @@ impl DirectPage {
             [part] => part.columns.get(slot)?.as_ref(),
             _ => None,
         }
+    }
+
+    pub(crate) fn split(&self) -> bool {
+        self.parts.len() > 1
     }
 
     /// The Arrow pages, as (first row, rows).
@@ -242,6 +323,23 @@ impl DirectPage {
         data_type: &DataType,
         memory: &HostMemory,
     ) -> Result<ArrayRef> {
+        if let Some(&first) = rows.first() {
+            if let Some(part) = self.part_of(first) {
+                if first + rows.len() <= part.start + part.len
+                    && rows.iter().enumerate().all(|(i, &row)| row == first + i)
+                {
+                    if let Some(array) = part.columns[slot]
+                        .as_ref()
+                        .filter(|a| a.data_type() == data_type)
+                    {
+                        if first == part.start && rows.len() == part.len {
+                            return Ok(array.clone());
+                        }
+                        return Ok(array.slice(first - part.start, rows.len()));
+                    }
+                }
+            }
+        }
         let parts = self
             .parts
             .iter()
@@ -300,6 +398,7 @@ impl DirectPage {
             });
         }
         DirectPage {
+            demand: None,
             rows: len,
             base: self.base + offset,
             parts,
@@ -387,6 +486,7 @@ pub(crate) struct DirectChain {
     state: ChainState,
     /// The TiForth Selections passed so far.
     selections: usize,
+    aliases: Option<Vec<usize>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -421,7 +521,16 @@ impl DirectChain {
             needs: Vec::new(),
             state: ChainState::Passing,
             selections: 0,
+            aliases: None,
         }
+    }
+
+    pub(crate) fn aliases(&mut self, offsets: &[usize]) {
+        self.aliases = Some(offsets.iter().map(|&slot| self.scan_slot(slot)).collect());
+    }
+
+    fn scan_slot(&self, slot: usize) -> usize {
+        self.aliases.as_ref().map_or(slot, |slots| slots[slot])
     }
 
     /// A TiForth Selection keeping its input columns. `None` needs mean it
@@ -429,11 +538,10 @@ impl DirectChain {
     pub fn pass(&mut self, needs: Option<Vec<Need>>) -> Option<DirectColumns> {
         match (needs, &self.state) {
             (Some(needs), ChainState::Passing) => {
-                self.needs.extend(
-                    needs
-                        .into_iter()
-                        .map(|(slot, field)| (slot, field, Reader::Selection)),
-                );
+                for (slot, field) in needs {
+                    self.needs
+                        .push((self.scan_slot(slot), field, Reader::Selection));
+                }
                 self.selections += 1;
                 Some(self.handle.clone())
             }
@@ -455,8 +563,9 @@ impl DirectChain {
             ChainState::Replaced | ChainState::Broken => return None,
         }
         let reader = if count { Reader::Count } else { Reader::Stage };
-        self.needs
-            .extend(needs.into_iter().map(|(slot, field)| (slot, field, reader)));
+        for (slot, field) in needs {
+            self.needs.push((self.scan_slot(slot), field, reader));
+        }
         self.state = ChainState::Replaced;
         Some(self.handle.clone())
     }
@@ -480,9 +589,10 @@ impl DirectChain {
             ChainState::Broken => return,
             ChainState::Replaced => Vec::new(),
             ChainState::Passing => match root {
-                Some(offsets) if self.selections > 0 => {
-                    offsets.iter().map(|&offset| offset as usize).collect()
-                }
+                Some(offsets) if self.selections > 0 => offsets
+                    .iter()
+                    .map(|&offset| self.scan_slot(offset as usize))
+                    .collect(),
                 _ => return,
             },
         };

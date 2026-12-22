@@ -350,6 +350,14 @@ fn all_columns(fields: &[FieldType]) -> Vec<Expr> {
     (0..fields.len()).map(|slot| column(slot, fields)).collect()
 }
 
+// Include a duplicate so both engines evaluate the references. A pure
+// permutation forwards raw cells and cannot exercise Arrow decoding.
+fn evaluated_columns(fields: &[FieldType]) -> Vec<Expr> {
+    let mut exprs = all_columns(fields);
+    exprs.push(column(0, fields));
+    exprs
+}
+
 /// Projection directly over the scan: every integer column comes from the
 /// row format, beside VARCHAR, DECIMAL and the handle on their own paths.
 #[test]
@@ -357,7 +365,7 @@ fn projection_reads_integers_from_row_format() {
     let fields = fields();
     let width = fields.len();
     let request = dag(
-        vec![scan(&fields), project(all_columns(&fields))],
+        vec![scan(&fields), project(evaluated_columns(&fields))],
         (0..width as u32).collect(),
     );
     let (rows, watch) = both(request, width, false);
@@ -385,7 +393,7 @@ fn selection_and_projection_share_decoded_columns() {
                 column(1, &fields),
                 literal(0),
             )]),
-            project(all_columns(&fields)),
+            project(evaluated_columns(&fields)),
         ],
         (0..width as u32).collect(),
     );
@@ -868,12 +876,11 @@ fn outcome_with(
     result
 }
 
-/// Accepted difference: a v1 integer datum is decoded for every scanned row,
-/// not only for the rows a Selection keeps. A corrupt datum on a row the
-/// Selection filters out passes natively (the projection decodes only the
-/// surviving rows) and fails the direct decode with the datum path's error.
+/// Native LazyBatchColumn::ensure_decoded touches only the physical
+/// rows selected at the first use. Repeating the reference forces
+/// expression evaluation even for a projection of bare columns.
 #[test]
-fn corrupt_v1_datum_on_filtered_row_fails_direct_decode() {
+fn corrupt_v1_datum_is_decoded_only_on_surviving_rows() {
     let fields = fields();
     let request = dag(
         vec![
@@ -902,11 +909,32 @@ fn corrupt_v1_datum_on_filtered_row_fails_direct_decode() {
         outcome(&request, entries.clone(), false),
         Ok(vec![Datum::U64(7)])
     );
-    let error = outcome(&request, entries, true).unwrap_err();
-    assert!(
-        error.contains("Unsupported datum flag 2 for Int vector"),
-        "{error}"
-    );
+    assert_eq!(outcome(&request, entries, true), Ok(vec![Datum::U64(7)]));
+    let mut request = request;
+    request.mut_executors()[2] = project(vec![column(2, &fields), column(2, &fields)]);
+    for keep in [false, true] {
+        let entries = vec![
+            v1(1, vec![Datum::I64(5), Datum::U64(7)]),
+            v1(
+                2,
+                vec![
+                    Datum::I64(if keep { 1 } else { -1 }),
+                    Datum::Bytes(b"x".to_vec()),
+                ],
+            ),
+        ];
+        let native = outcome(&request, entries.clone(), false);
+        assert_eq!(outcome(&request, entries, true), native);
+        if keep {
+            let error = native.unwrap_err();
+            assert!(
+                error.contains("Unsupported datum flag 2 for Int vector"),
+                "{error}"
+            );
+        } else {
+            assert_eq!(native, Ok(vec![Datum::U64(7)]));
+        }
+    }
 }
 
 /// The catalog Selection under the host replay's
