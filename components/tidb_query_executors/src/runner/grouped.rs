@@ -130,6 +130,7 @@ fn run_page(
     let mut rows = decode(&response, request.get_output_offsets().len());
     if bypass {
         assert_eq!(last["plan_id"], "dag/1/page-forward");
+        assert_eq!(last["children"], serde_json::json!(["dag/0"]));
         assert_eq!(last["limit"], last_exec.get_top_n().get_limit());
         assert_eq!(last["paging_size"], page.unwrap());
         assert!(last.get("reason").is_none());

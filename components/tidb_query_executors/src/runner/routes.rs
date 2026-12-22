@@ -10,7 +10,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use tipb::ExecType;
+use tipb::{ExecType, Executor};
 
 /// Scope a capture to one SQL statement and storage fragment. Share the same
 /// capture for all pages. Independent fragments use different names even if
@@ -68,7 +68,14 @@ impl RouteCapture {
 #[derive(Clone, Default)]
 pub(crate) struct Routes {
     enabled: bool,
-    capture: Option<RouteCapture>,
+    plan: Option<Arc<CapturedPlan>>,
+}
+
+// Keep these links local to this DAG. The capture can outlive a page,
+// while a lookup may open its table scan after the builder has returned.
+struct CapturedPlan {
+    capture: RouteCapture,
+    children: Vec<Vec<String>>,
 }
 
 pub(super) enum Engine {
@@ -85,8 +92,23 @@ impl Engine {
 }
 
 impl Routes {
-    pub(crate) fn new(enabled: bool, capture: Option<RouteCapture>) -> Self {
-        Self { enabled, capture }
+    pub(crate) fn new(enabled: bool, input: Option<(RouteCapture, &[Executor])>) -> Self {
+        let plan = input.map(|(capture, dag)| {
+            let mut children = vec![Vec::new(); dag.len()];
+            // Same parent convention as build_executor_tree. Leave malformed
+            // edges to the runner's validation, including on a partial open.
+            for (slot, executor) in dag.iter().enumerate() {
+                let parent = match executor.get_parent_idx() {
+                    0 => slot + 1,
+                    index => index as usize,
+                };
+                if slot < parent && parent < dag.len() {
+                    children[parent].push(format!("{}/{slot}", capture.0.fragment));
+                }
+            }
+            Arc::new(CapturedPlan { capture, children })
+        });
+        Self { enabled, plan }
     }
 
     pub(crate) fn scan(&self, slot: usize, tp: ExecType) {
@@ -127,7 +149,8 @@ impl Routes {
                 }),
             ),
         };
-        if let Some(capture) = &self.capture {
+        if let Some(plan) = &self.plan {
+            let capture = &plan.capture;
             let suffix = if forward.is_some() {
                 "/page-forward"
             } else {
@@ -137,6 +160,7 @@ impl Routes {
                 "host": "tikv",
                 "stmt": capture.0.stmt,
                 "plan_id": format!("{}/{slot}{suffix}", capture.0.fragment),
+                "children": plan.children[slot],
                 "operator": format!("{tp:?}"),
                 "switch": switch,
                 "engine": name,
@@ -173,4 +197,20 @@ impl Routes {
             }
         }
     }
+}
+
+#[test]
+fn capture_uses_original_parent_slots_even_if_a_lookup_child_opens_late() {
+    let mut index = Executor::default();
+    index.set_parent_idx(2);
+    let dag = [index, Executor::default(), Executor::default()];
+    let capture = RouteCapture::new("lookup:1".into(), "right".into());
+    let routes = Routes::new(true, Some((capture.clone(), &dag)));
+    routes.scan(0, ExecType::TypeIndexScan);
+    routes.open(2, ExecType::TypeIndexLookUp, Engine::Host);
+    routes.scan(1, ExecType::TypeTableScan);
+    let rows = capture.take();
+    assert_eq!(rows[0]["children"], json!([]));
+    assert_eq!(rows[1]["children"], json!(["right/0", "right/1"]));
+    assert_eq!(rows[2]["children"], json!([]));
 }
