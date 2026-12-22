@@ -41,6 +41,8 @@ pub struct Trace {
     pub resumes: usize,
     pub arrow_types: Vec<DataType>,
     pub arrow_nullable: Vec<bool>,
+    #[cfg(test)]
+    pub arrow_null_counts: Vec<usize>,
     pub shared_columns: Vec<(usize, usize)>,
     pub encoded_schema: Vec<FieldType>,
     pub locate_binds: usize,

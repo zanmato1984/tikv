@@ -465,8 +465,8 @@ fn special_form_result_may_be_narrower_than_the_nullable_declaration() {
     use FieldTypeTp::LongLong;
     let fields = [field(LongLong, true), field(LongLong, true), field(LongLong, true)];
     let [c, a, b] = [0, 1, 2].map(|i| slot(i as i64, &fields[i]));
-    // TiDB declares every CASE nullable. Over NOT NULL branches with an ELSE,
-    // TiForth infers NOT NULL; the host's field keeps its declaration.
+    // TiDB declares CASE nullable. The output carries that declaration, and
+    // NOT NULL branches with an ELSE yield a page without NULL values.
     let declared = field(LongLong, false);
     let exprs = vec![call(ScalarFuncSig::CaseWhenInt, &declared, vec![c, a, b])];
     let columns = || {
@@ -481,7 +481,8 @@ fn special_form_result_may_be_narrower_than_the_nullable_declaration() {
     assert_eq!(rows(&actual), [["Some(5)", "Some(8)"].map(String::from).to_vec()]);
     let trace = observer.trace.lock().unwrap();
     assert_eq!(trace.opens, ["projection"]);
-    assert_eq!(trace.arrow_nullable, [false]);
+    assert_eq!(trace.arrow_nullable, [true]);
+    assert_eq!(trace.arrow_null_counts, [0]);
 }
 
 /// TiForth stores an INT at its declared width (#bootstrap:#130). The typed

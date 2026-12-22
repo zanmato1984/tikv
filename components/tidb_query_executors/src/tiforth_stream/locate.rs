@@ -217,6 +217,7 @@ mod tests {
             schema,
             memory,
             schedule,
+            crate::tiforth_field::wire(&result).declared_nullable(),
         )
         .unwrap();
         LocateFragment::new(expression, std::num::NonZeroUsize::MIN).expect("valid LOCATE topology")
@@ -324,10 +325,22 @@ mod tests {
             let memory = || crate::tiforth_memory::host_memory(quota.clone());
             let mut first = open_with_schedule(b"a", memory(), mini_batches(rows));
             let mut second = open_with_schedule(b"b", memory(), mini_batches(rows));
-            assert_eq!(positions(&first.push(Some(input.clone()), false).unwrap().pages), a);
-            assert_eq!(positions(&second.push(Some(input.clone()), false).unwrap().pages), b);
-            assert_eq!(positions(&first.push(Some(input.clone()), true).unwrap().pages), a);
-            assert_eq!(positions(&second.push(Some(input.clone()), true).unwrap().pages), b);
+            assert_eq!(
+                positions(&first.push(Some(input.clone()), false).unwrap().pages),
+                a
+            );
+            assert_eq!(
+                positions(&second.push(Some(input.clone()), false).unwrap().pages),
+                b
+            );
+            assert_eq!(
+                positions(&first.push(Some(input.clone()), true).unwrap().pages),
+                a
+            );
+            assert_eq!(
+                positions(&second.push(Some(input.clone()), true).unwrap().pages),
+                b
+            );
             drop((first, second));
             assert_eq!(quota.in_use(), 0);
         }

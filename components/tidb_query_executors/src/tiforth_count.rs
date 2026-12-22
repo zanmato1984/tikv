@@ -12,7 +12,7 @@ use std::{
     task::Poll,
 };
 
-use arrow_array::{Array, Int64Array, RecordBatch};
+use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use broken_pipeline::{OpOutput, SharedResumer, SourceOperator, TaskContext};
@@ -130,6 +130,14 @@ impl CountPlan {
             tasks,
         )
         .map_err(diagnostic)?;
+        let output = aggregate.output_schema();
+        let key_nullable = self.slots.iter().zip(&self.schema).all(|(&slot, field)| {
+            slot != 1 || crate::tiforth_field::wire(field).declared_nullable()
+        });
+        let declared_output = Arc::new(Schema::new(vec![
+            output.field(0).clone().with_nullable(key_nullable),
+            output.field(1).clone(),
+        ]));
         let reader = input.clone();
         let pull = tiforth_pipeline::pull::BatchPull::new::<HashAggTypes, _>(|sink| {
             product::run_to(aggregate, reader, memory, sink)
@@ -141,6 +149,7 @@ impl CountPlan {
             key: self.key,
             schema: self.schema,
             slots: self.slots,
+            declared_output,
             input,
             pull,
             direct: Default::default(),
@@ -229,18 +238,17 @@ impl Input {
         }
         let last = drained == BatchExecIsDrain::Drain;
         let rows = result.logical_rows;
-        let page = if rows.is_empty() {
+        let array: Option<ArrayRef> = if rows.is_empty() {
             None
         } else if let Some(keys) = direct.as_ref().and_then(|page| page.column(key)) {
             // The scan decoded the keys from the row format as 64-bit words
             // (product::bind takes BIGINT words; tiforth_resolved_count.rs).
-            let array = crate::tiforth_direct::read(keys, &rows, &DataType::Int64, &self.memory)?;
-            if !self.schema.field(0).is_nullable() && array.null_count() != 0 {
-                return Err(diagnostic("NULL in non-null group column"));
-            }
-            Some(Arc::new(
-                RecordBatch::try_new(self.schema.clone(), vec![array]).map_err(diagnostic)?,
-            ))
+            Some(crate::tiforth_direct::read(
+                keys,
+                &rows,
+                &DataType::Int64,
+                &self.memory,
+            )?)
         } else {
             // Decode selected rows directly into the admitted Arrow buffer;
             // don't materialize a second, uncharged vector of keys.
@@ -253,17 +261,21 @@ impl Input {
                 }
                 _ => Err(diagnostic("non-integer group column")),
             });
-            let array = Arc::new(product::input_keys(
+            Some(Arc::new(product::input_keys(
                 &self.memory,
                 len,
                 self.schema.field(0).is_nullable(),
                 values,
-            )?);
-            let page = Arc::new(
-                RecordBatch::try_new(self.schema.clone(), vec![array]).map_err(diagnostic)?,
-            );
-            Some(page)
+            )?))
         };
+        let page = array
+            .map(|array| {
+                let rows = array.len();
+                tiforth_types::record_batch_with_source_validity(&self.schema, vec![array], rows)
+                    .map(Arc::new)
+                    .map_err(diagnostic)
+            })
+            .transpose()?;
         self.place(page, last);
         Ok(last)
     }
@@ -361,6 +373,7 @@ pub(crate) struct CountExec<Src> {
     key: usize,
     schema: Vec<FieldType>,
     slots: Vec<usize>,
+    declared_output: Arc<Schema>,
     input: Arc<Input>,
     pull: tiforth_pipeline::pull::BatchPull<HashAggError>,
     /// The key column the scan decodes for this COUNT.
@@ -450,6 +463,8 @@ impl<Src: BatchExecutor> CountExec<Src> {
                 Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain))
             }
             Step::Output(Some(page)) => {
+                tiforth_types::check_declared_at(&self.declared_output, &page, 0..page.num_rows())
+                    .map_err(diagnostic)?;
                 let mut columns = Vec::with_capacity(2);
                 for slot in [1, 0] {
                     let array = page
@@ -566,6 +581,27 @@ mod tests {
                 .build(),
         );
         agg
+    }
+
+    #[test]
+    fn count_key_keeps_a_late_physical_null_until_host_receipt() {
+        let mut page = batch(&[5; 12], &(0..12).collect::<Vec<_>>(), BatchExecIsDrain::Drain);
+        let mut values = vec![Some(5); 12];
+        values[9] = None;
+        page.physical_columns = vec![VectorValue::Int(values.into())].into();
+        let src = MockExecutor::new(vec![key()], vec![page]);
+        let quota = Arc::new(MemoryQuota::new(1024 * 1024));
+        let mut exec = CountPlan::bind(&agg(), src.schema())
+            .unwrap()
+            .build(src, quota.clone(), NonZeroUsize::MIN)
+            .unwrap();
+
+        let result = block_on(exec.next_batch(32));
+        let error = result.is_drained.unwrap_err().to_string();
+        assert!(error.contains("NullabilityViolation"), "{error}");
+        assert!(result.logical_rows.is_empty());
+        drop(exec);
+        assert_eq!(quota.in_use(), 0);
     }
 
     #[test]
