@@ -125,9 +125,15 @@ fn bridge<Source: BatchExecutor>(
         vec![slot(0, &fields[0])],
     ));
     projection.set_exprs(outputs.into());
-    Plan::bind_resolved(&projection, fields, quota, config, id)
+    Plan::bind_resolved(&projection, fields, quota.clone(), config.clone(), id)
         .unwrap()
-        .build(source, id, std::num::NonZeroUsize::MIN)
+        .build(
+            source,
+            id,
+            projection.get_exprs(),
+            quota.clone(),
+            config.clone(),
+        )
         .expect("valid pipeline")
 }
 
@@ -148,9 +154,9 @@ fn run_decimal_projection(
 ) -> BatchExecuteResult {
     let quota = Arc::new(MemoryQuota::new(1 << 16));
     let observer = observe(tag);
-    let mut projection = Plan::bind_resolved(desc, fields, quota, config.clone(), tag)
+    let mut projection = Plan::bind_resolved(desc, fields, quota.clone(), config.clone(), tag)
         .unwrap()
-        .build(source, tag, std::num::NonZeroUsize::MIN)
+        .build(source, tag, desc.get_exprs(), quota.clone(), config.clone())
         .unwrap();
     let batch = block_on(projection.next_batch(rows));
     let trace = observer.trace.lock().unwrap();
@@ -742,7 +748,13 @@ fn wire_literals_match_native_working_words_and_binary_json() {
     let quota = Arc::new(MemoryQuota::new(4096));
     let mut enabled = Plan::bind_resolved(&desc, &[], quota.clone(), config.clone(), id)
         .unwrap()
-        .build(source(), id, std::num::NonZeroUsize::MIN)
+        .build(
+            source(),
+            id,
+            desc.get_exprs(),
+            quota.clone(),
+            config.clone(),
+        )
         .expect("valid pipeline");
     assert_eq!(native.schema(), enabled.schema());
     let original = block_on(native.next_batch(2));
@@ -987,7 +999,6 @@ fn working_product_in_case_evaluates_only_the_selected_arm() {
 #[test]
 fn working_product_selection_skips_overflow_on_excluded_rows() {
     let config = Arc::new(EvalConfig::new());
-    let statement = crate::tiforth_resolved::statement_settings(&config).unwrap();
     let lhs = decimal(64, 0);
     let rhs = decimal(18, 0);
     let amount = decimal(65, 0);
@@ -1018,22 +1029,22 @@ fn working_product_selection_skips_overflow_on_excluded_rows() {
     let quota = Arc::new(MemoryQuota::new(1 << 16));
     let mut selection = tipb::Selection::default();
     selection.set_conditions(vec![predicate.clone()].into());
-    let plan = |selection: &tipb::Selection| {
-        crate::tiforth_selection::typed::Plan::try_bind_resolved(
+    let execute = |selection: &tipb::Selection| {
+        let mut runner = crate::tiforth_stream::linear::selection_for_test(
             selection,
             &fields,
             quota.clone(),
             config.clone(),
-            &statement,
             tag,
+            std::num::NonZeroUsize::MIN,
         )
-        .unwrap()
-    };
-    let execute = |selection: &tipb::Selection| {
-        let mut runner = plan(selection)
-            .expect("Working product selection binds")
-            .build(source(), config.clone(), tag, std::num::NonZeroUsize::MIN)
-            .unwrap();
+        .expect("Working product selection binds")
+        .finish(
+            source(),
+            None,
+            &crate::runner::routes::Routes::new(true, None),
+        )
+        .unwrap();
         block_on(runner.next_batch(2))
     };
     assert!(format!("{:?}", execute(&selection).is_drained).contains("1690"));
@@ -1389,11 +1400,24 @@ fn working_decimal_branches_preserve_skipped_diagnostics() {
         let mut desc = Projection::default();
         desc.set_exprs(vec![guarded.clone()].into());
         let quota = Arc::new(MemoryQuota::new(1 << 20));
-        let plan = Plan::try_bind_resolved(&desc, &fields, quota, config.clone(), &statement, &tag)
-            .unwrap()
-            .expect("skipped diagnostic keeps the projection in TiForth");
+        let plan = Plan::try_bind_resolved(
+            &desc,
+            &fields,
+            quota.clone(),
+            config.clone(),
+            &statement,
+            &tag,
+        )
+        .unwrap()
+        .expect("skipped diagnostic keeps the projection in TiForth");
         let mut enabled = plan
-            .build(native_source(), &tag, std::num::NonZeroUsize::MIN)
+            .build(
+                native_source(),
+                &tag,
+                desc.get_exprs(),
+                quota.clone(),
+                config.clone(),
+            )
             .unwrap();
         let batch = block_on(enabled.next_batch(1));
         assert_eq!(
@@ -1503,11 +1527,24 @@ fn working_decimal_case_keeps_implicit_byte_truth_in_a_later_condition() {
     for (first, result, warnings) in [(1, "2.0000", 0), (0, "3.0000", 1)] {
         let tag = format!("working-decimal-case-byte-condition-{first}");
         let quota = Arc::new(MemoryQuota::new(1 << 20));
-        let plan = Plan::try_bind_resolved(&desc, &fields, quota, config.clone(), &statement, &tag)
-            .unwrap()
-            .expect("a later WHEN can report during implicit byte truth conversion");
+        let plan = Plan::try_bind_resolved(
+            &desc,
+            &fields,
+            quota.clone(),
+            config.clone(),
+            &statement,
+            &tag,
+        )
+        .unwrap()
+        .expect("a later WHEN can report during implicit byte truth conversion");
         let mut projection = plan
-            .build(source(first), &tag, std::num::NonZeroUsize::MIN)
+            .build(
+                source(first),
+                &tag,
+                desc.get_exprs(),
+                quota.clone(),
+                config.clone(),
+            )
             .unwrap();
         let output = block_on(projection.next_batch(1));
         assert_eq!(decimals(&output, 0)[0].unwrap().to_string(), result);
@@ -1656,7 +1693,7 @@ fn decimal_division_preserves_the_quotient_for_nested_comparisons() {
             let mut enabled = Plan::try_bind_resolved(
                 &descriptor,
                 &fields,
-                quota,
+                quota.clone(),
                 config.clone(),
                 &settings,
                 &id,
@@ -1668,7 +1705,13 @@ fn decimal_division_preserves_the_quotient_for_nested_comparisons() {
                     trace.trace.lock().unwrap()
                 )
             })
-            .build(source(), &id, std::num::NonZeroUsize::MIN)
+            .build(
+                source(),
+                &id,
+                descriptor.get_exprs(),
+                quota.clone(),
+                config.clone(),
+            )
             .unwrap();
             let enabled = block_on(enabled.next_batch(1));
             assert_eq!(trace.trace.lock().unwrap().opens.len(), 1, "{id}");

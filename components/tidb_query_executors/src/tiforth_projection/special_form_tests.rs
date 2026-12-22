@@ -173,7 +173,9 @@ fn both(
         .build(
             source(fields, columns(), &config),
             tag,
-            std::num::NonZeroUsize::MIN,
+            desc.get_exprs(),
+            quota.clone(),
+            config.clone(),
         )
         .expect("valid pipeline");
     let actual = block_on(product.next_batch(64));

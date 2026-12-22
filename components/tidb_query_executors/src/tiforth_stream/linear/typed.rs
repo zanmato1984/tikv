@@ -5,6 +5,7 @@ use tidb_query_datatype::{
     FieldTypeTp,
     codec::{batch::LazyBatchColumnVec, data_type::VectorValue},
 };
+use tikv_util::memory::MemoryQuota;
 use tipb::ScalarFuncSig;
 use tipb_helper::ExprDefBuilder as Expr;
 
@@ -50,16 +51,21 @@ fn typed_nonnull(
     );
     let config = Arc::new(EvalConfig::default());
     let quota = Arc::new(MemoryQuota::new(64 << 20));
-    let plan = Plan::bind_resolved(
+    let plan = selection_for_test(
         &desc,
         source.schema(),
         quota,
         config.clone(),
         "typed-nonnull",
+        NonZeroUsize::MIN,
     )
     .unwrap();
     let mut selected = plan
-        .build(source, config, "typed-nonnull", std::num::NonZeroUsize::MIN)
+        .finish(
+            source,
+            None,
+            &crate::runner::routes::Routes::new(true, None),
+        )
         .expect("valid pipeline");
     let BatchExecuteResult {
         logical_rows,
@@ -92,17 +98,9 @@ fn typed_nonnull_surviving_null_is_rejected_at_receipt() {
     assert!(error.contains("NullabilityViolation"), "{error}");
 }
 
-// Raft #refine task #17: each page binds its own physical validity and keeps
-// it until its survivors are received. SelectionExec drains a page inside one
-// Fragment::push, so a later page with another validity binds only after
-// the earlier page's compacted survivors were received. Page B stores NULLs in
-// both NOT NULL operands of a filtered row; pages A and C store none.
-// Survivors once came back one run at a time, hence the name (TiForth's
-// host test list runs it by that name). The typed Selection now evaluates
-// each page's whole mask and hands its survivors off once: Plan compiles a
-// local program, which never requires invocation services, and sets no row
-// demand, so the row-ordered path that still hands off runs is unreachable
-// here.
+// A and C carry only valid values. B contains a physical NULL in a
+// filtered row under each NOT NULL declaration. Each page keeps its own
+// Arrow schema through Selection and the receipt of its final survivors.
 #[cfg(feature = "testexport")]
 #[test]
 fn typed_nonnull_pages_keep_their_validity_binding_across_survivor_runs() {
@@ -180,10 +178,21 @@ fn typed_nonnull_pages_keep_their_validity_binding_across_survivor_runs() {
     let source = scan();
     let id = "typed-nonnull-pages";
     let observation = observe(id);
-    let plan =
-        Plan::bind_resolved(&desc, source.schema(), quota.clone(), config.clone(), id).unwrap();
+    let plan = selection_for_test(
+        &desc,
+        source.schema(),
+        quota.clone(),
+        config.clone(),
+        id,
+        NonZeroUsize::MIN,
+    )
+    .unwrap();
     let mut selected = plan
-        .build(source, config, id, std::num::NonZeroUsize::MIN)
+        .finish(
+            source,
+            None,
+            &crate::runner::routes::Routes::new(true, None),
+        )
         .expect("valid pipeline");
     let declared = selected.input.clone();
     for rows in [&[0, 2, 4][..], &[0, 2][..], &[1, 2][..]] {
@@ -203,7 +212,8 @@ fn typed_nonnull_pages_keep_their_validity_binding_across_survivor_runs() {
     );
     assert_eq!(trace.pipe_inputs, 3);
     // The binding changes exactly at the page boundaries. A and C carry the
-    // declared layout; B relaxes both operands and keeps the declared anchor.
+    // declared layout; B relaxes both operands. The traversal is not an extra
+    // column.
     let layouts: Vec<_> = trace
         .input_layouts
         .iter()
@@ -215,20 +225,10 @@ fn typed_nonnull_pages_keep_their_validity_binding_across_survivor_runs() {
     assert_eq!(layouts.len(), 3);
     assert_eq!(layouts[0], declared);
     assert_eq!(layouts[2], declared);
-    let anchor = declared.fields().len() - 1;
-    let relaxed: Vec<_> = layouts[1]
-        .fields()
-        .iter()
-        .map(|f| f.is_nullable())
-        .collect();
-    let wanted: Vec<_> = declared
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(slot, f)| f.is_nullable() || slot != anchor)
-        .collect();
-    assert_eq!(relaxed, wanted);
-    assert!(declared.fields()[..anchor].iter().all(|f| !f.is_nullable()));
+    assert_eq!(declared.fields().len(), 2);
+    assert!(declared.fields().iter().all(|f| !f.is_nullable()));
+    assert_eq!(layouts[1].fields().len(), 2);
+    assert!(layouts[1].fields().iter().all(|f| f.is_nullable()));
     assert_eq!(quota.in_use(), 0);
 }
 
@@ -287,10 +287,21 @@ fn int_operands_cross_at_their_declared_width() {
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let id = "typed-int-operands";
     let observation = observe(id);
-    let plan =
-        Plan::bind_resolved(&desc, source.schema(), quota.clone(), config.clone(), id).unwrap();
+    let plan = selection_for_test(
+        &desc,
+        source.schema(),
+        quota.clone(),
+        config.clone(),
+        id,
+        NonZeroUsize::MIN,
+    )
+    .unwrap();
     let mut selected = plan
-        .build(source, config, id, std::num::NonZeroUsize::MIN)
+        .finish(
+            source,
+            None,
+            &crate::runner::routes::Routes::new(true, None),
+        )
         .expect("valid pipeline");
     let output = block_on(selected.next_batch(32));
     assert!(output.is_drained.is_ok());
@@ -305,7 +316,7 @@ fn int_operands_cross_at_their_declared_width() {
         .iter()
         .map(|f| f.data_type().clone())
         .collect();
-    assert_eq!(types, [DataType::Int32, DataType::Int32, DataType::Int64]);
+    assert_eq!(types, [DataType::Int32, DataType::Int32]);
     drop(trace);
     drop(output);
     drop(selected);
@@ -369,10 +380,21 @@ fn compacted_survivors(id: &str, pages: &[(Vec<Option<f64>>, Vec<Option<f64>>, V
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let source = scan();
     let observation = observe(id);
-    let plan =
-        Plan::bind_resolved(&desc, source.schema(), quota.clone(), config.clone(), id).unwrap();
+    let plan = selection_for_test(
+        &desc,
+        source.schema(),
+        quota.clone(),
+        config.clone(),
+        id,
+        NonZeroUsize::MIN,
+    )
+    .unwrap();
     let mut selected = plan
-        .build(source, config, id, std::num::NonZeroUsize::MIN)
+        .finish(
+            source,
+            None,
+            &crate::runner::routes::Routes::new(true, None),
+        )
         .expect("valid pipeline");
     let mut handoffs = Vec::new();
     for (_, _, rows) in pages {

@@ -5,15 +5,16 @@
 use std::sync::Arc;
 
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
+use tidb_query_executors::runner::OperatorQuota;
 use tikv_util::{config::ReadableSize, memory::MemoryQuota};
 
 pub(super) struct CopConfigManager {
     memory_quota: Arc<MemoryQuota>,
-    tiforth_memory_quota: Arc<MemoryQuota>,
+    tiforth_memory_quota: OperatorQuota,
 }
 
 impl CopConfigManager {
-    pub fn new(memory_quota: Arc<MemoryQuota>, tiforth_memory_quota: Arc<MemoryQuota>) -> Self {
+    pub fn new(memory_quota: Arc<MemoryQuota>, tiforth_memory_quota: OperatorQuota) -> Self {
         Self {
             memory_quota,
             tiforth_memory_quota,
@@ -23,17 +24,18 @@ impl CopConfigManager {
 
 impl ConfigManager for CopConfigManager {
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
-        for (key, pool) in [
-            ("end_point_memory_quota", &self.memory_quota),
-            ("end_point_tiforth_memory_quota", &self.tiforth_memory_quota),
-        ] {
-            if let Some(quota) = change
-                .remove(key)
-                .filter(|quota| *quota != ConfigValue::None)
-            {
-                let cap: ReadableSize = quota.into();
-                pool.set_capacity(cap.0 as _);
-            }
+        let mut update = |key: &str| -> Option<usize> {
+            let Some(value) = change.remove(key).filter(|v| *v != ConfigValue::None) else {
+                return None;
+            };
+            let cap: ReadableSize = value.into();
+            Some(cap.0 as usize)
+        };
+        if let Some(size) = update("end_point_memory_quota") {
+            self.memory_quota.set_capacity(size);
+        }
+        if let Some(size) = update("end_point_tiforth_memory_quota") {
+            self.tiforth_memory_quota.set_capacity(size);
         }
         Ok(())
     }
@@ -47,7 +49,7 @@ mod tests {
     fn resize_does_not_move_outstanding_charges() {
         let admission = Arc::new(MemoryQuota::new(100));
         let operators = Arc::new(MemoryQuota::new(200));
-        let mut manager = CopConfigManager::new(admission.clone(), operators.clone());
+        let mut manager = CopConfigManager::new(admission.clone(), operators.clone().into());
         operators.alloc(75).unwrap();
         let mut change = ConfigChange::default();
         change.insert(

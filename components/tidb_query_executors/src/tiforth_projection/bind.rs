@@ -6,7 +6,6 @@ use arrow_schema::{Field, Schema};
 use tiforth_expression::BoundExpression;
 use tiforth_functions::{scalar::SessionCapabilities, statement::StatementSettings};
 use tiforth_host_binding::{CallMetadata, HostTree, NodeBinding, NodeKind, WireField};
-use tiforth_memory::HostMemory;
 use tiforth_operator::projection::Projection as ProjectionOperator;
 use tiforth_types::{LogicalField, LogicalSchema, SqlKind};
 use tipb::{Expr, ExprType, FieldType, Projection};
@@ -22,10 +21,7 @@ pub(crate) struct Plan {
     pub(super) slots: Vec<usize>,
     pub(super) result: Vec<FieldType>,
     pub(crate) typed: Option<super::resolved::TypedInputs>,
-    pub(super) binary: Option<Box<super::binary::BinaryInput>>,
-    pub(super) dual_binary: Option<Box<[super::binary::BinaryInput; 2]>>,
     pub(super) pipe: super::BoundPipe,
-    pub(super) memory: HostMemory,
 }
 
 /// Columns and calls without metadata over them, every node declared an
@@ -179,8 +175,7 @@ impl Plan {
             .map(|field| crate::tiforth_field::wire(field).declared_nullable())
             .collect();
         let pipe =
-            ProjectionOperator::build_bound(&outputs, logical, memory.clone(), 0, &output_nullable)
-                .ok()?;
+            ProjectionOperator::build_bound(&outputs, logical, memory, 0, &output_nullable).ok()?;
         let arrow = fields
             .iter()
             .map(|f| {
@@ -196,10 +191,7 @@ impl Plan {
             slots,
             result,
             pipe: super::BoundPipe::Projection(pipe),
-            memory,
             typed: None,
-            binary: None,
-            dual_binary: None,
         })
     }
 }

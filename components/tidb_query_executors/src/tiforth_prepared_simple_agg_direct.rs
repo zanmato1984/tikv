@@ -41,20 +41,29 @@ fn open(
     ordered: bool,
     feeds: Vec<BatchExecuteResult>,
     quota: Arc<MemoryQuota>,
-) -> PreparedAggregateExec<MockExecutor> {
+) -> BlockingExec<MockExecutor> {
     let src = MockExecutor::new(vec![FieldTypeTp::LongLong.into()], feeds);
     let config = Arc::new(EvalConfig::default());
     let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
-    PreparedSimpleAggPlan::bind(
+    BlockingPlan::bind_aggregate(
+        if ordered {
+            AggregateKind::Ordered
+        } else {
+            AggregateKind::Scalar
+        },
         &count(ordered),
         src.schema(),
-        config.clone(),
+        config,
         &settings,
-        ordered,
-        std::num::NonZeroUsize::MIN,
+        quota.into(),
+        NonZeroUsize::MIN,
+        "",
+        Default::default(),
     )
     .unwrap()
-    .build(config, src, quota, "")
+    .into_option()
+    .expect("aggregate bound")
+    .build(src, "")
 }
 
 fn ordered_feeds() -> Vec<BatchExecuteResult> {
@@ -94,25 +103,27 @@ fn ordered_delivers_before_next_feed_and_releases_on_drop() {
     let quota = Arc::new(MemoryQuota::new(128 * 1024));
     for cancel in [true, false] {
         let mut exec = open(true, ordered_feeds(), quota.clone());
-        assert_eq!(
-            read(block_on(exec.next_batch(1))),
-            (vec![], BatchExecIsDrain::Remain)
-        );
-        assert_eq!(
-            read(block_on(exec.next_batch(1))),
-            (vec![(None, 0)], BatchExecIsDrain::Remain)
-        );
+        let mut agg = count(true);
+        let mut native = crate::BatchStreamAggregationExecutor::new(
+            Arc::new(EvalConfig::default()),
+            MockExecutor::new(vec![FieldTypeTp::LongLong.into()], ordered_feeds()),
+            agg.take_group_by().into(),
+            agg.take_agg_func().into(),
+        )
+        .unwrap();
+        // Return the complete runs on the very call that consumed their
+        // input. The last run remains live across the batch boundary.
+        let first = read(block_on(exec.next_batch(1)));
+        assert_eq!(first, read(block_on(native.next_batch(1))));
+        assert_eq!(first, (vec![(None, 0)], BatchExecIsDrain::Remain));
         assert!(quota.in_use() > 0);
         if !cancel {
-            let mut rows = Vec::new();
-            loop {
-                let (page, status) = read(block_on(exec.next_batch(1)));
-                rows.extend(page);
-                if status == BatchExecIsDrain::Drain {
-                    break;
-                }
-            }
-            assert_eq!(rows, [(Some(2), 2), (Some(4), 1)]);
+            let last = read(block_on(exec.next_batch(1)));
+            assert_eq!(last, read(block_on(native.next_batch(1))));
+            assert_eq!(
+                last,
+                (vec![(Some(2), 2), (Some(4), 1)], BatchExecIsDrain::Drain)
+            );
         }
         drop(exec);
         assert_eq!(quota.in_use(), 0);
@@ -123,18 +134,26 @@ fn ordered_delivers_before_next_feed_and_releases_on_drop() {
 fn scalar_waits_for_eof_and_empty_partial_has_no_row() {
     let quota = Arc::new(MemoryQuota::new(128 * 1024));
     let mut scalar = open(false, ordered_feeds(), quota.clone());
-    for _ in 0..2 {
+    let mut native = crate::BatchSimpleAggregationExecutor::new(
+        Arc::new(EvalConfig::default()),
+        MockExecutor::new(vec![FieldTypeTp::LongLong.into()], ordered_feeds()),
+        count(false).take_agg_func().into(),
+    )
+    .unwrap();
+    for status in [BatchExecIsDrain::Remain, BatchExecIsDrain::Drain] {
         let result = block_on(scalar.next_batch(1));
-        assert!(result.logical_rows.is_empty());
-        assert!(result.is_drained.unwrap().is_remain());
+        let expected = block_on(native.next_batch(1));
+        assert_eq!(expected.is_drained.unwrap(), status);
+        assert_eq!(result.is_drained.unwrap(), status);
+        assert_eq!(result.logical_rows, expected.logical_rows);
+        if status.is_remain() {
+            assert!(result.logical_rows.is_empty());
+        } else {
+            let values = result.physical_columns[0].decoded().to_int_vec();
+            assert_eq!(values, expected.physical_columns[0].decoded().to_int_vec());
+            assert_eq!(values, [Some(3)]);
+        }
     }
-    let result = block_on(scalar.next_batch(1));
-    assert_eq!(result.physical_columns[0].decoded().to_int_vec(), [Some(3)]);
-    assert!(result.is_drained.unwrap().is_remain());
-    assert_eq!(
-        block_on(scalar.next_batch(1)).is_drained.unwrap(),
-        BatchExecIsDrain::Drain
-    );
     assert_eq!(quota.in_use(), 0);
 
     let mut empty = open(
@@ -179,38 +198,70 @@ fn integer_sum_avg_arguments_declare_decimal_65_0_from_the_native_rewrite() {
     let columns = [bigint().build()];
     let config = Arc::new(EvalConfig::default());
     let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
-    let PreparedSimpleAggPlan(plan) = PreparedSimpleAggPlan::bind(
+    let (expressions, _, declared) =
+        descriptor(AggregateKind::Scalar, "", &aggregation, &columns, &settings)
+            .unwrap()
+            .into_option()
+            .expect("native subtotal declarations");
+    let memory = Arc::new(MemoryQuota::new(1 << 20));
+    let plan = BlockingPlan::bind_aggregate(
+        AggregateKind::Scalar,
         &aggregation,
         &columns,
-        config,
+        config.clone(),
         &settings,
-        false,
-        std::num::NonZeroUsize::MIN,
+        memory.into(),
+        NonZeroUsize::MIN,
+        "",
+        Default::default(),
     )
-    .expect("bound");
-    let decimal = |precision, scale| SqlType::new(SqlKind::Decimal { precision, scale }).unwrap();
+    .unwrap()
+    .into_option()
+    .expect("scalar aggregate bound");
+    assert!(matches!(plan.result, Output::Scalar(2)));
+    assert!(plan.first.projection.is_none());
+    assert_eq!(plan.output, declared);
+    assert_eq!(plan.output, [sum, count_field(), avg]);
 
-    // Each argument is the CAST(... AS DECIMAL(65,0)) that the native SUM/AVG
-    // parsers append (rewrite_exp_for_sum_avg), and binds as DECIMAL(65,0).
-    assert_eq!(plan.projection.len(), 2);
-    for (slot, argument) in plan.projection.iter().enumerate() {
-        let cast = argument.ret_field_type(&columns);
+    // Compare against the upstream parser, including the exact field flags,
+    // then inspect the logical declaration of the actual projected slot.
+    use tidb_query_aggr::{AggrDefinitionParser, AllAggrDefinitionParser};
+    use tidb_query_datatype::expr::EvalContext;
+    let mut ctx = EvalContext::new(config);
+    let mut fields = Vec::new();
+    let mut args = Vec::new();
+    for def in aggregation.get_agg_func() {
+        AllAggrDefinitionParser
+            .parse(def.clone(), &mut ctx, &columns, &mut fields, &mut args)
+            .unwrap();
+    }
+    assert_eq!(fields, plan.output);
+    assert_eq!(expressions.arguments.len(), 2);
+    for (slot, argument) in expressions.arguments.iter().enumerate() {
+        let cast = argument.get_field_type();
+        assert_eq!(cast, args[slot].ret_field_type(&columns));
         assert_eq!(
             (cast.get_tp(), cast.get_flen(), cast.get_decimal()),
             (FieldTypeTp::NewDecimal as i32, 65, 0)
         );
-        let declared = DecimalIntermediateLayout::from_arrow_field(plan.input.field(slot));
-        assert_eq!(declared.unwrap().map(|(_, ty)| ty), Some(decimal(65, 0)));
+        assert_eq!(argument.get_sig(), tipb::ScalarFuncSig::CastIntAsDecimal);
+        let actual = plan.input.schema.field(slot);
+        let ty = tiforth_types::SqlType::new(tiforth_types::SqlKind::Decimal {
+            precision: 65,
+            scale: 0,
+        })
+        .unwrap();
+        let expected = tiforth_types::LogicalField {
+            id: slot as u64,
+            name: actual.name(),
+            sql_type: ty,
+            nullable: actual.is_nullable(),
+        };
+        let declared = tiforth_types::DecimalIntermediateLayout::from_arrow_field(actual).unwrap();
+        if let Some((_, ty)) = declared {
+            assert_eq!(ty, expected.sql_type);
+        } else {
+            assert_eq!(actual.data_type(), &DataType::Decimal256(65, 0));
+        }
     }
-
-    // Each result keeps the declaration TiDB sent.
-    let PreparedAggregate::Scalar(agg, 2) = &plan.aggregate else {
-        panic!("a scalar aggregate of two calls");
-    };
-    let result =
-        |name: &str| agg.output_types()[agg.output_schema().index_of(name).unwrap()].sql_type;
-    assert_eq!(result("aggregate_0"), decimal(41, 0));
-    assert_eq!(decimal_type(&sum), Some(result("aggregate_0")));
-    assert_eq!(result("aggregate_1"), decimal(24, 4));
-    assert_eq!(decimal_type(&avg), Some(result("aggregate_1")));
 }

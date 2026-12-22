@@ -327,7 +327,7 @@ impl Case {
         // Counts every granted host allocation of this run by site.
         let sites = crate::tiforth_count_test::observe_first_page(quota);
         let options = TiforthOptions {
-            quota: enabled.then(|| quota.clone()),
+            quota: enabled.then(|| quota.clone().into()),
             task_count: crate::runner::harness_task_count(),
             ..TiforthOptions::default()
         };

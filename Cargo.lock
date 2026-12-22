@@ -8581,6 +8581,7 @@ dependencies = [
  "tipb_helper",
  "tracker",
  "txn_types",
+ "yatp",
 ]
 
 [[package]]

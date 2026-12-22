@@ -15,7 +15,10 @@ use tidb_query_common::error::{Error, ErrorInner, EvaluateError};
 use tiforth_memory::{
     HostAllocator, HostBlock, HostMemory, HostRelease, MemoryError, RetainedLayout, SiteId,
 };
-use tikv_util::memory::{MemoryQuota, OwnedAllocated};
+use tikv_util::memory::MemoryQuota;
+
+mod poll;
+pub use poll::OperatorQuota;
 
 // TiDB ErrMemExceedThreshold. This is a SQL failure, not a read-pool
 // rejection: retrying the same request cannot reduce its working set.
@@ -29,22 +32,32 @@ pub(crate) const QUOTA_MESSAGE: &str =
 pub(crate) struct OperatorMemory(Arc<CoprocessorMemory>);
 
 struct CoprocessorMemory {
-    pool: Arc<MemoryQuota>,
+    quota: OperatorQuota,
+    balance: poll::Account,
     denied: AtomicBool,
 }
 
 impl From<Arc<MemoryQuota>> for OperatorMemory {
     fn from(pool: Arc<MemoryQuota>) -> Self {
-        Self(Arc::new(CoprocessorMemory {
-            pool,
+        Self::from(OperatorQuota::from(pool))
+    }
+}
+
+impl From<OperatorQuota> for OperatorMemory {
+    fn from(quota: OperatorQuota) -> Self {
+        let memory = Arc::new(CoprocessorMemory {
+            quota,
+            balance: poll::Account::default(),
             denied: AtomicBool::new(false),
-        }))
+        });
+        memory.quota.register(&memory);
+        Self(memory)
     }
 }
 
 impl OperatorMemory {
     pub(crate) fn pool(&self) -> &Arc<MemoryQuota> {
-        &self.0.pool
+        self.0.quota.pool()
     }
 
     pub(crate) fn host(&self) -> HostMemory {
@@ -103,7 +116,7 @@ impl HostAllocator for CoprocessorMemory {
         layout: RetainedLayout,
         site: SiteId,
     ) -> Result<HostBlock, MemoryError> {
-        let block = allocate_block(&self.pool, tikv_alloc::allocator(), layout, site);
+        let block = allocate_block(&self, tikv_alloc::allocator(), layout, site);
         if matches!(block, Err(MemoryError::Denied)) {
             self.denied.store(true, Ordering::Relaxed);
         }
@@ -114,17 +127,18 @@ impl HostAllocator for CoprocessorMemory {
 /// Each block keeps its own admission guard, not a borrow from the request.
 struct ChargedBlock<A> {
     allocator: A,
-    _charge: OwnedAllocated,
+    _charge: poll::Charge,
 }
 
 fn allocate_block<A: GlobalAlloc + Send + Sync + RefUnwindSafe + 'static>(
-    quota: &Arc<MemoryQuota>,
+    memory: &Arc<CoprocessorMemory>,
     allocator: A,
     layout: RetainedLayout,
     site: SiteId,
 ) -> Result<HostBlock, MemoryError> {
-    let mut charge = OwnedAllocated::new(Arc::clone(quota));
-    charge.alloc(layout.charge()).map_err(|_| {
+    #[cfg(feature = "testexport")]
+    let quota = memory.quota.pool();
+    let charge = memory.charge(layout.charge()).map_err(|_| {
         #[cfg(feature = "testexport")]
         crate::tiforth_count_test::capture_denial(quota, site, layout);
         MemoryError::Denied
@@ -288,7 +302,12 @@ mod tests {
         let allocator = OutOfMemory(Arc::clone(&quota), Arc::clone(&observed));
         let layout = RetainedLayout::new(1, 16, 7).unwrap();
         assert!(matches!(
-            allocate_block(&quota, allocator, layout, SITE),
+            allocate_block(
+                &OperatorMemory::from(quota.clone()).0,
+                allocator,
+                layout,
+                SITE
+            ),
             Err(MemoryError::AllocationFailure)
         ));
         assert_eq!(observed.load(Ordering::Relaxed), layout.charge());
