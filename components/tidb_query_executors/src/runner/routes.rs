@@ -22,6 +22,24 @@ struct Capture {
     stmt: String,
     fragment: String,
     opens: Mutex<Vec<Value>>,
+    boundary: Mutex<Vec<BoundaryReceipt>>,
+}
+
+/// One boundary record per native batch and direction. Each conversion
+/// interval has two clock reads. Row remapping is outside these intervals.
+///
+/// - `in`: a scan converting the stored cells it staged into TiForth's Arrow
+///   layout (`tiforth_scan`, phase B), once per scan page with rows.
+/// - `out`: the runner encoding a TiForth root's Arrow pages into the response,
+///   once per batch with rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundaryReceipt {
+    pub direction: &'static str,
+    pub ns: u64,
+    pub rows: u64,
+    /// `in`: the stored bytes the conversion read. `out`: the bytes it
+    /// appended to the response.
+    pub bytes: u64,
 }
 
 impl RouteCapture {
@@ -30,11 +48,20 @@ impl RouteCapture {
             stmt,
             fragment,
             opens: Mutex::new(Vec::new()),
+            boundary: Mutex::new(Vec::new()),
         }))
     }
 
     pub fn take(&self) -> Vec<Value> {
         std::mem::take(&mut *self.0.opens.lock().unwrap())
+    }
+
+    pub fn take_boundary(&self) -> Vec<BoundaryReceipt> {
+        std::mem::take(&mut *self.0.boundary.lock().unwrap())
+    }
+
+    pub(crate) fn record_boundary(&self, receipt: BoundaryReceipt) {
+        self.0.boundary.lock().unwrap().push(receipt);
     }
 }
 
@@ -49,7 +76,6 @@ pub(super) enum Engine {
     PageForward { limit: u64, paging_size: u64 },
     Tiforth,
     Native(Cow<'static, str>),
-    Unknown(crate::tiforth_resolved::UnknownId),
 }
 
 impl Engine {
@@ -59,7 +85,7 @@ impl Engine {
 }
 
 impl Routes {
-    pub(super) fn new(enabled: bool, capture: Option<RouteCapture>) -> Self {
+    pub(crate) fn new(enabled: bool, capture: Option<RouteCapture>) -> Self {
         Self { enabled, capture }
     }
 
@@ -68,9 +94,18 @@ impl Routes {
     }
 
     pub(super) fn open(&self, slot: usize, tp: ExecType, engine: Engine) {
+        self.record(slot, tp, engine, None);
+    }
+
+    /// A compiled pipeline has one TiKV executor at its root. Each
+    /// other operator still has its own physical summary slot.
+    pub(crate) fn stream(&self, slot: usize, tp: ExecType, root: usize) {
+        self.record(slot, tp, Engine::Tiforth, (slot != root).then_some(root));
+    }
+
+    fn record(&self, slot: usize, tp: ExecType, engine: Engine, owner: Option<usize>) {
         let switch = if self.enabled { "on" } else { "off" };
         let mut forward = None;
-        let mut cause = None;
         let (name, reason) = match engine {
             Engine::Host => ("host", None),
             Engine::PageForward { limit, paging_size } => {
@@ -82,11 +117,6 @@ impl Routes {
             Engine::Tiforth => {
                 debug_assert!(self.enabled);
                 ("tiforth", None)
-            }
-            Engine::Unknown(id) => {
-                debug_assert!(self.enabled);
-                cause = Some(id);
-                ("native", Some("K36".into()))
             }
             Engine::Native(reason) => (
                 "native",
@@ -111,6 +141,9 @@ impl Routes {
                 "switch": switch,
                 "engine": name,
             });
+            if let Some(owner) = owner {
+                row["folded_into"] = format!("{}/{owner}", capture.0.fragment).into();
+            }
             if let Some((limit, paging_size)) = forward {
                 row["limit"] = limit.into();
                 row["paging_size"] = paging_size.into();
@@ -118,21 +151,18 @@ impl Routes {
             if let Some(code) = reason {
                 row["reason"] = Value::String(code.into_owned());
             }
-            if let Some(id) = cause {
-                row["cause"] = Value::String(id.to_string());
-            }
             capture.0.opens.lock().unwrap().push(row);
         } else {
             // A normal storage request has no replay case ID. Keep its
             // observation in the request log without inventing an SQL ID.
-            if let Some((limit, paging_size)) = forward {
+            if let Some(owner) = owner {
+                tikv_util::debug!("DAG executor opened"; "host" => "tikv",
+                    "plan_id" => slot, "operator" => ?tp, "switch" => switch,
+                    "engine" => name, "folded_into" => owner);
+            } else if let Some((limit, paging_size)) = forward {
                 tikv_util::debug!("DAG executor opened"; "host" => "tikv",
                     "plan_id" => %format_args!("{slot}/page-forward"), "operator" => ?tp,
                     "switch" => switch, "engine" => name, "limit" => limit, "paging_size" => paging_size);
-            } else if let Some(id) = cause {
-                tikv_util::debug!("DAG executor opened"; "host" => "tikv",
-                    "plan_id" => slot, "operator" => ?tp, "switch" => switch,
-                    "engine" => name, "reason" => "K36", "cause" => %id);
             } else if let Some(code) = reason {
                 tikv_util::debug!("DAG executor opened"; "host" => "tikv",
                     "plan_id" => slot, "operator" => ?tp, "switch" => switch,

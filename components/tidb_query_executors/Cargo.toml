@@ -48,6 +48,7 @@ tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }
 tipb = { workspace = true }
 txn_types = { workspace = true }
+yatp = { workspace = true }
 
 [dev-dependencies]
 tracker = { workspace = true }

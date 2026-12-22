@@ -302,7 +302,7 @@ fn selection_over_two_ranges(case: &Case, split: usize, enabled: bool) -> Value 
     right.set_start(boundary);
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
-        quota: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone().into()),
         ..TiforthOptions::default()
     };
     let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
@@ -355,7 +355,7 @@ fn stop_selection(
     let (store, range) = fixture_storage(&request, &case.input);
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
-        quota: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone().into()),
         ..TiforthOptions::default()
     };
     let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
@@ -487,7 +487,7 @@ fn physical_bare_scan(
     let bytes = |raw| json_datum(&Datum::Bytes(raw));
     let parsed = bytes(request.write_to_bytes().unwrap());
     let options = TiforthOptions {
-        quota: enabled.then(|| quota.clone()),
+        quota: enabled.then(|| quota.clone().into()),
         task_count: crate::runner::harness_task_count(),
         ..TiforthOptions::default()
     };
@@ -899,7 +899,7 @@ fn paged_request_runs_one_task() {
             None,
             Arc::new(QuotaLimiter::default()),
             TiforthOptions {
-                quota: Some(quota.clone()),
+                quota: Some(quota.clone().into()),
                 task_count: NonZeroUsize::new(4).unwrap(),
                 ..TiforthOptions::default()
             },
@@ -958,7 +958,7 @@ fn deadline_is_checked_before_every_source_page() {
                 None,
                 Arc::new(QuotaLimiter::default()),
                 TiforthOptions {
-                    quota: enabled.then(|| quota.clone()),
+                    quota: enabled.then(|| quota.clone().into()),
                     task_count: NonZeroUsize::new(tasks).unwrap(),
                     ..TiforthOptions::default()
                 },
@@ -1064,7 +1064,7 @@ fn projection_imports_only_referenced_columns() {
             None,
             Arc::new(QuotaLimiter::default()),
             TiforthOptions {
-                quota: Some(quota.clone()),
+                quota: Some(quota.clone().into()),
                 task_count: crate::runner::harness_task_count(),
                 ..TiforthOptions::default()
             },

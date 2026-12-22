@@ -14,7 +14,7 @@ fn execute(case: &Case, quota: &Arc<MemoryQuota>, selected: bool, spec: &Value) 
     let route = observe(&case.id);
     let memory = observe_first_page(quota);
     let options = TiforthOptions {
-        quota: selected.then(|| quota.clone()),
+        quota: selected.then(|| quota.clone().into()),
         ..TiforthOptions::default()
     };
     let mut runner = case.runner(request, options);

@@ -68,7 +68,7 @@ fn dense_pages(case: &Case, quota: &Arc<MemoryQuota>, enabled: bool, stop: Dense
     let mut runner = case.runner(
         request,
         TiforthOptions {
-            quota: enabled.then(|| quota.clone()),
+            quota: enabled.then(|| quota.clone().into()),
             ..TiforthOptions::default()
         },
     );
@@ -148,8 +148,8 @@ fn dense_resources(case: &Case, full: &Value) -> Value {
         if let Some(pages) = deny_after {
             assert_eq!(result["rows"], json!(&want[..pages * 32]));
             // The first allocation of the next batch is refused: the scan's
-            // row-format decode of a claimed integer column (tiforth_direct),
-            // or the projection's input copy when it claims none.
+            // staging or decode of a claimed column (tiforth_scan), or the
+            // projection's input copy when it claims none.
             assert_eq!(result["error"]["code"], 8001);
             assert_eq!(
                 result["error"]["message"],
@@ -234,7 +234,7 @@ fn execute(spec: &Value) -> Value {
                 request,
                 storage.clone(),
                 TiforthOptions {
-                    quota: enabled.then(|| quota.clone()),
+                    quota: enabled.then(|| quota.clone().into()),
                     ..Default::default()
                 },
             );

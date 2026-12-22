@@ -1,17 +1,20 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 //! Read native unary batches at the TiKV runner's encoder boundary.
-use ::tiforth_memory::{ScalarLayout, SiteId};
+use ::tiforth_memory::ScalarLayout;
 use tikv_util::memory::OwnedAllocated;
 
 use super::*;
 
+/// The scan decodes the LOCATE inputs (`tiforth_scan`): a quota that
+/// admits less than two input copies refuses one of the scan's blocks, and
+/// every admitted block comes back.
 #[test]
 fn dual_locate_refunds_first_input_when_second_is_denied() {
     const ORIGIN_CANARY: usize = 501;
     const OTHER_CANARY: usize = 607;
-    const BINARY_INPUT: SiteId = SiteId::host(0x4b11);
-
+    // The bound input imports each string at first use, including its
+    // Arrow offsets. The position argument has not been reached yet.
     let input = fixture("locate/tikv/binary-literal.json");
     let mut case = binary_case("binary_overloads", &input, true);
     let root = case.dag.mut_executors().last_mut().unwrap();
@@ -62,7 +65,7 @@ fn dual_locate_refunds_first_input_when_second_is_denied() {
         let mut runner = case.runner(
             case.dag.clone(),
             TiforthOptions {
-                quota: Some(quota.clone()),
+                quota: Some(quota.clone().into()),
                 ..TiforthOptions::default()
             },
         );
@@ -87,13 +90,12 @@ fn dual_locate_refunds_first_input_when_second_is_denied() {
         assert!(chunk.get_rows_data().is_empty());
         assert_eq!(warnings.warning_cnt, 0);
 
-        let denial = memory
-            .denial()
-            .expect("second binary input rejected by TiKV");
-        assert_eq!(denial.site, BINARY_INPUT);
-        assert_eq!(denial.layout, haystack);
+        let denial = memory.denial().expect("a scan block rejected by TiKV");
+        assert_eq!(denial.site, crate::tiforth_scan::OFFSETS);
         assert_eq!(denial.attempts, 1);
-        assert_eq!(denial.in_use, ORIGIN_CANARY + needle.charge());
+        assert!(denial.in_use >= ORIGIN_CANARY);
+        assert!(denial.in_use <= cap);
+        assert!(denial.in_use + denial.layout.charge() > cap);
 
         let before_close = quota.in_use();
         assert_eq!(before_close, ORIGIN_CANARY);
@@ -159,7 +161,7 @@ fn drain(
 ) -> Value {
     let quota = Arc::new(MemoryQuota::new(if deny { 0 } else { 64 << 20 }));
     let options = TiforthOptions {
-        quota: selected.then(|| quota.clone()),
+        quota: selected.then(|| quota.clone().into()),
         ..TiforthOptions::default()
     };
     dag.mut_executors()

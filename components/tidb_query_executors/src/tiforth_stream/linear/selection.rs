@@ -5,31 +5,28 @@ use tidb_query_datatype::{
     FieldTypeTp,
     codec::{batch::LazyBatchColumnVec, data_type::VectorValue},
 };
+use tikv_util::memory::MemoryQuota;
 use tipb::ScalarFuncSig;
 use tipb_helper::ExprDefBuilder as Expr;
 
 use super::*;
-use crate::{BatchSelectionExecutor, util::mock_executor::MockExecutor};
+use crate::{
+    BatchSelectionExecutor, tiforth_bigint::integer_type, util::mock_executor::MockExecutor,
+};
 
-thread_local! {
-    static BIND_COUNTS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
-}
-
-pub(super) enum BoundEvent {
-    Plan,
-    Function,
-    CompileExpression,
-    Runtime,
-}
-
-impl BoundEvent {
-    pub(super) fn record(self) {
-        BIND_COUNTS.with(|counts| {
-            let mut values = counts.get();
-            values[self as usize] += 1;
-            counts.set(values);
-        });
-    }
+fn select(
+    desc: &Selection,
+    source: MockExecutor,
+    quota: Arc<MemoryQuota>,
+    config: Arc<EvalConfig>,
+    id: &str,
+    tasks: NonZeroUsize,
+) -> Result<Stream<MockExecutor>> {
+    selection_for_test(desc, source.schema(), quota, config, id, tasks)?.finish(
+        source,
+        None,
+        &crate::runner::routes::Routes::new(true, None),
+    )
 }
 
 fn binding() -> Selection {
@@ -78,10 +75,15 @@ fn reordered_and_repeated_offsets_survive_partial_child_error_with_warning() {
         BatchSelectionExecutor::new(query.clone(), scan(), desc.get_conditions().to_vec()).unwrap();
     let child = scan();
     let quota = Arc::new(MemoryQuota::new(4096));
-    let mut selected = Plan::bind(&desc, child.schema(), quota.clone())
-        .unwrap()
-        .build(child, query, "", std::num::NonZeroUsize::MIN)
-        .expect("valid pipeline");
+    let mut selected = select(
+        &desc,
+        child,
+        quota.clone(),
+        query,
+        "",
+        std::num::NonZeroUsize::MIN,
+    )
+    .expect("valid pipeline");
     let a = block_on(native.next_batch(32));
     let b = block_on(selected.next_batch(32));
     assert_eq!(a.logical_rows, [2, 0, 2]);
@@ -107,15 +109,15 @@ fn selection_allocation_refusal_preserves_the_child_error_if_present() {
             Ok(BatchExecIsDrain::Drain)
         });
         let quota = Arc::new(MemoryQuota::new(8));
-        let mut selected = Plan::bind(&binding(), child.schema(), quota.clone())
-            .unwrap()
-            .build(
-                child,
-                Arc::new(EvalConfig::default()),
-                "",
-                std::num::NonZeroUsize::MIN,
-            )
-            .expect("valid pipeline");
+        let mut selected = select(
+            &binding(),
+            child,
+            quota.clone(),
+            Arc::new(EvalConfig::default()),
+            "",
+            std::num::NonZeroUsize::MIN,
+        )
+        .expect("valid pipeline");
         let result = block_on(selected.next_batch(32));
         assert!(result.logical_rows.is_empty());
         assert_eq!(result.warnings.warning_cnt, 1);
@@ -170,10 +172,8 @@ fn two_comparisons_keep_the_childs_physical_offsets_and_one_query_account() {
         BatchSelectionExecutor::new(query.clone(), scan(), desc.get_conditions().to_vec()).unwrap();
     let source = scan();
     let quota = Arc::new(MemoryQuota::new(4096));
-    let pair = Plan::bind(&desc, source.schema(), quota.clone()).unwrap();
-    let mut selected = pair
-        .build(source, query, "", std::num::NonZeroUsize::MIN)
-        .expect("valid pipeline");
+    let mut selected =
+        select(&desc, source, quota.clone(), query, "", NonZeroUsize::MIN).expect("valid pipeline");
     let expected = block_on(native.next_batch(32));
     let actual = block_on(selected.next_batch(32));
     assert_eq!(expected.logical_rows, [0, 0]);
@@ -282,10 +282,15 @@ fn malformed_cells_follow_condition_slot_and_physical_row_order() {
                 .unwrap();
         let src = scan();
         let quota = Arc::new(MemoryQuota::new(4096));
-        let mut selected = Plan::bind(&desc, src.schema(), quota.clone())
-            .unwrap()
-            .build(src, query.clone(), "", std::num::NonZeroUsize::MIN)
-            .expect("valid pipeline");
+        let mut selected = select(
+            &desc,
+            src,
+            quota.clone(),
+            query.clone(),
+            "",
+            std::num::NonZeroUsize::MIN,
+        )
+        .expect("valid pipeline");
         let mut expected = block_on(native.next_batch(64));
         let mut actual = block_on(selected.next_batch(64));
         assert_eq!(actual.logical_rows, expected.logical_rows);
@@ -329,7 +334,25 @@ fn invalid_second_condition_declines_the_complete_request() {
     use tidb_query_datatype::FieldTypeFlag;
     let fields = vec![FieldTypeTp::LongLong.into(); 4];
     let quota = Arc::new(MemoryQuota::new(4096));
-    let accepts = |spec: &Selection| Plan::bind(spec, &fields, quota.clone()).is_some();
+    let accepts = |spec: &Selection| {
+        let config = Arc::new(EvalConfig::default());
+        let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+        let mut candidate = Builder::new(
+            &fields,
+            config.clone(),
+            crate::tiforth_memory::host_memory(quota.clone()),
+            NonZeroUsize::MIN,
+        );
+        let accepted = matches!(
+            candidate.selection(0, "", spec, config, &settings),
+            Ok(Binding::Bound(()))
+        );
+        if !accepted {
+            assert!(candidate.nodes.is_empty());
+            assert!(candidate.stages.is_empty());
+        }
+        accepted
+    };
     let good = pair_binding([2, 3]);
     assert!(accepts(&good));
     let mut sig = good.clone();
@@ -346,7 +369,30 @@ fn invalid_second_condition_declines_the_complete_request() {
     signed.mut_conditions()[1].mut_children()[0]
         .mut_field_type()
         .set_flag(FieldTypeFlag::UNSIGNED.bits());
-    assert!(!accepts(&signed));
+    // A ColumnRef is an offset. The source's signed type takes
+    // precedence over a conflicting wire hint, as in native RPN.
+    assert!(accepts(&signed));
+    let one = &[8, 2][..];
+    let two = &[8, 4][..];
+    let minus_one = &[8, 1][..];
+    let src = raw_source(
+        [&[one], &[two], &[minus_one], &[one]],
+        &[0],
+        Ok(BatchExecIsDrain::Drain),
+    );
+    let mut op = select(
+        &signed,
+        src,
+        quota.clone(),
+        Arc::new(EvalConfig::default()),
+        "",
+        NonZeroUsize::MIN,
+    )
+    .unwrap();
+    let result = block_on(op.next_batch(1));
+    assert_eq!(result.is_drained.unwrap(), BatchExecIsDrain::Drain);
+    assert_eq!(result.logical_rows, [0]);
+    drop(op);
     let mut index = good.clone();
     index.mut_conditions()[1].mut_children()[0].set_val(vec![0; 4]);
     assert!(!accepts(&index));
@@ -354,10 +400,8 @@ fn invalid_second_condition_declines_the_complete_request() {
     extra
         .mut_conditions()
         .push(good.get_conditions()[0].clone());
-    assert!(!accepts(&extra));
-    let mut child = good.clone();
-    child.set_child(tipb::Executor::default());
-    assert!(!accepts(&child));
+    // The complete descriptor can now have more than two conditions.
+    assert!(accepts(&extra));
     assert_eq!(quota.in_use(), 0);
 }
 
@@ -379,39 +423,44 @@ fn nonnull_pair_binds_original_and_evaluates_a_physical_null_in_tiforth() {
         Ok(BatchExecIsDrain::Drain),
     );
     src.schema[2].set_flag(FieldTypeFlag::NOT_NULL.bits());
-    BIND_COUNTS.with(|counts| counts.set([0; 4]));
-    let plan = Plan::bind(&desc, src.schema(), Arc::new(MemoryQuota::new(64 << 20))).unwrap();
-    let second = plan.bound.second.as_ref().unwrap();
-    assert!(!second.operands.schema.field(0).is_nullable());
-    let physical = second.operands.physical_nullable.as_ref().unwrap();
-    assert!(physical.field(0).is_nullable());
-    assert!(!physical.field(ROW_OFFSET).is_nullable());
-    assert_eq!(BIND_COUNTS.with(|counts| counts.get()), [1, 2, 2, 0]);
-    let mut selected = plan
-        .build(
-            src,
-            Arc::new(EvalConfig::default()),
-            "nonnull-wire",
-            std::num::NonZeroUsize::MIN,
-        )
-        .expect("valid pipeline");
+    let quota = Arc::new(MemoryQuota::new(64 << 20));
+    let mut selected = select(
+        &desc,
+        src,
+        quota.clone(),
+        Arc::new(EvalConfig::default()),
+        "nonnull-wire",
+        NonZeroUsize::MIN,
+    )
+    .unwrap();
+    assert!(!selected.input.field(2).is_nullable());
+    assert_eq!(selected.nodes.len(), 1);
+    assert_eq!(selected.nodes[0].typed.len(), 2);
     let result = block_on(selected.next_batch(32));
     assert_eq!(result.logical_rows, [1]);
     assert_eq!(result.is_drained.unwrap(), BatchExecIsDrain::Drain);
-    // The host does not bind a second predicate for the physical page.
-    assert_eq!(BIND_COUNTS.with(|counts| counts.get()), [1, 2, 2, 1]);
+    assert_eq!(quota.in_use(), 0);
 }
 
 #[test]
 fn fragment_errors_keep_native_sql_codes_and_report_program_failures() {
-    use tidb_query_common::error::{ErrorInner, EvaluateError};
+    use tidb_query_common::error::{Error, ErrorInner, EvaluateError};
     use tiforth_operator::expression_program::ProgramError;
 
     let native = Error::from(EvaluateError::Custom {
         code: 1292,
         msg: "native truncation".to_owned(),
     });
-    let err = fragment_error(ArrowError::ExternalError(Box::new(native)));
+    let mut selected = select(
+        &binding(),
+        source(Err(native)),
+        Arc::new(MemoryQuota::new(1 << 20)),
+        Arc::new(EvalConfig::default()),
+        "",
+        NonZeroUsize::MIN,
+    )
+    .unwrap();
+    let err = block_on(selected.next_batch(32)).is_drained.unwrap_err();
     let ErrorInner::Evaluate(native) = *err.0 else {
         panic!("expected a native evaluation error");
     };
@@ -419,7 +468,7 @@ fn fragment_errors_keep_native_sql_codes_and_report_program_failures() {
     assert_eq!(native.to_string(), "native truncation");
 
     let failure = ProgramError::Layout(tiforth_types::ErrorCode::NullabilityViolation);
-    let err = fragment_error(failure.into());
+    let err = diagnostic(crate::tiforth_resolved::projection_failure(failure.into()));
     let ErrorInner::Evaluate(program) = *err.0 else {
         panic!("expected a TiForth diagnostic");
     };
@@ -427,7 +476,7 @@ fn fragment_errors_keep_native_sql_codes_and_report_program_failures() {
     assert!(
         program
             .to_string()
-            .ends_with("TiForth Selection: Layout(NullabilityViolation)"),
+            .ends_with("expression projection: Layout(NullabilityViolation)"),
         "{program}"
     );
 }
@@ -451,20 +500,20 @@ fn second_projection_refusal_returns_the_original_page_and_preserves_a_prior_err
             &demand,
             status,
         );
-        // Enough for two input columns and their predicate mask. The final
-        // page also needs a third full-width column of physical row offsets.
+        // Enough for the first pair. The second condition reads another
+        // pair of columns while the original page is still resident.
         let quota = Arc::new(MemoryQuota::new(1408));
         let id = "ordered-second-refusal";
         let observation = observe(id);
-        let mut selected = Plan::bind(&desc, src.schema(), quota.clone())
-            .unwrap()
-            .build(
-                src,
-                Arc::new(EvalConfig::default()),
-                id,
-                std::num::NonZeroUsize::MIN,
-            )
-            .expect("valid pipeline");
+        let mut selected = select(
+            &desc,
+            src,
+            quota.clone(),
+            Arc::new(EvalConfig::default()),
+            id,
+            std::num::NonZeroUsize::MIN,
+        )
+        .expect("valid pipeline");
         let mut actual = block_on(selected.next_batch(64));
         let error = actual.is_drained.unwrap_err().to_string();
         if child_failed {
@@ -485,7 +534,7 @@ fn second_projection_refusal_returns_the_original_page_and_preserves_a_prior_err
         assert_eq!(actual.warnings.warning_cnt, 1);
         let trace = observation.trace.lock().unwrap();
         assert_eq!(trace.ordered_inputs, [(64, 64)]);
-        assert_eq!((trace.native, trace.pipe_inputs, trace.finishes), (0, 0, 0));
+        assert_eq!((trace.native, trace.pipe_inputs, trace.finishes), (0, 1, 0));
         assert_eq!(trace.selection_fragments.len(), 1);
         assert_eq!(quota.in_use(), 0);
     }
@@ -531,15 +580,15 @@ fn one_task_resumes_for_real_pages_and_continues_the_same_second_input() {
         let quota = Arc::new(MemoryQuota::new(4096));
         let src = scan();
         let observation = observe("ordered-task");
-        let mut exec = Plan::bind(&desc, src.schema(), quota.clone())
-            .unwrap()
-            .build(
-                src,
-                query.clone(),
-                "ordered-task",
-                std::num::NonZeroUsize::MIN,
-            )
-            .expect("valid pipeline");
+        let mut exec = select(
+            &desc,
+            src,
+            quota.clone(),
+            query.clone(),
+            "ordered-task",
+            std::num::NonZeroUsize::MIN,
+        )
+        .expect("valid pipeline");
         for rows in [&[2, 0, 2][..], &[][..], &[0][..]] {
             let a = block_on(native.next_batch(64));
             let b = block_on(exec.next_batch(64));
@@ -554,18 +603,15 @@ fn one_task_resumes_for_real_pages_and_continues_the_same_second_input() {
         let trace = observation.trace.lock().unwrap();
         assert_eq!(
             trace.selection_fragments,
-            [(
-                1,
-                1,
-                vec!["ordered selection input".into(), "selection".into()]
-            )]
+            [(1, 1, vec!["selection".into(), "selection".into()])]
         );
         assert_eq!(trace.ordered_inputs, [(4, 4), (2, 2)]);
         assert_eq!(trace.pipe_inputs, 2);
         // A page's survivors leave in one offer (#187): no continuation.
         assert_eq!(trace.continuations, 0);
         assert_eq!(trace.resumes, 1);
-        assert_eq!(trace.finishes, usize::from(!child_failed));
+        // An upstream failure is terminal after the prefix is delivered.
+        assert_eq!(trace.finishes, 1);
         assert_eq!(quota.in_use(), 0);
     }
 }
@@ -573,172 +619,116 @@ fn one_task_resumes_for_real_pages_and_continues_the_same_second_input() {
 #[cfg(feature = "testexport")]
 #[test]
 fn two_bp_tasks_share_the_complete_bound_selection_and_both_compiled_functions() {
-    use std::sync::Mutex;
-
-    use broken_pipeline::{
-        OpOutput, Pipeline, PipelineChannel, SinkOperator, SourceOperator, TaskContext, TaskStatus,
-        compile,
-    };
-    use tiforth_operator::Batch;
-
     use crate::tiforth_projection_test::observe;
-
-    struct Terminals {
-        input: [Mutex<Option<Batch>>; 2],
-        output: [Mutex<Vec<i64>>; 2],
-        memory: HostMemory,
-    }
-    type Output = std::result::Result<OpOutput<Batch>, ArrowError>;
-    impl SourceOperator<TiForthTypes> for Terminals {
-        fn name(&self) -> &str {
-            "two native inputs"
-        }
-        fn source(&self, _: &TaskContext<TiForthTypes>, task: usize) -> Output {
-            Ok(OpOutput::Finished(self.input[task].lock().unwrap().take()))
-        }
-    }
-    impl SinkOperator<TiForthTypes> for Terminals {
-        fn name(&self) -> &str {
-            "two native outputs"
-        }
-        fn sink(&self, _: &TaskContext<TiForthTypes>, task: usize, page: Option<Batch>) -> Output {
-            let batch = materialize(&page.unwrap(), &self.memory)?;
-            let offsets = batch
-                .column(ROW_OFFSET)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            self.output[task]
-                .lock()
-                .unwrap()
-                .extend_from_slice(offsets.values());
-            Ok(OpOutput::PipeSinkNeedsMore)
-        }
-    }
-
     let one = &[8, 2][..];
     let two = &[8, 4][..];
-    let batches = [[2, 1, 0, 2], [1, 0, 1, 2]];
-    let mut children = batches.each_ref().map(|rows| {
-        raw_source(
-            [&[one; 3], &[two; 3], &[one, two, one], &[two; 3]],
-            rows,
-            Ok(BatchExecIsDrain::Drain),
-        )
-        .results
-        .next()
-        .unwrap()
-    });
-    let schema = vec![FieldTypeTp::LongLong.into(); 4];
-    let quota = Arc::new(MemoryQuota::new(4096));
-    BIND_COUNTS.with(|counts| counts.set([0; 4]));
-    let plan = Plan::bind(&pair_binding([2, 3]), &schema, quota.clone()).unwrap();
-    let ids = (
-        Arc::as_ptr(&plan.bound) as usize,
-        Arc::as_ptr(&plan.bound.first.predicate) as usize,
-        Arc::as_ptr(&plan.bound.second.as_ref().unwrap().predicate) as usize,
-    );
-    let observation = observe("two-task-binding");
-    let (mut native, pipes) = plan.operators(
+    let mut batches = Vec::new();
+    for rows in [[2, 1, 0, 2], [1, 0, 1, 2]] {
+        batches.push(
+            raw_source(
+                [&[one; 3], &[two; 3], &[one, two, one], &[two; 3]],
+                &rows,
+                Ok(BatchExecIsDrain::Remain),
+            )
+            .results
+            .next()
+            .unwrap(),
+        );
+    }
+    batches.last_mut().unwrap().is_drained = Ok(BatchExecIsDrain::Drain);
+    let source = MockExecutor::new(vec![FieldTypeTp::LongLong.into(); 4], batches);
+    // Two parallel pipes each admit a continuation slot per task
+    // (expression_program/parked.rs). Run under the normal host quota,
+    // then separately exercise the 4 KiB budget of the old single pipe.
+    let quota = Arc::new(MemoryQuota::new(64 << 20));
+    let id = "two-task-binding";
+    let observation = observe(id);
+    let watch: crate::tiforth_stream::probe::Watch = Arc::default();
+    observation.trace.lock().unwrap().stream = Some(watch.clone());
+    let plan = selection_for_test(
+        &pair_binding([2, 3]),
+        source.schema(),
+        quota.clone(),
         Arc::new(EvalConfig::default()),
-        2,
-        Some(observation.trace.clone()),
-    );
-    let terminals = Arc::new(Terminals {
-        input: std::array::from_fn(|task| {
-            Mutex::new(Some(Batch::all(Arc::new(
-                native
-                    .prepare(
-                        task,
-                        &plan.bound.first.operands,
-                        &mut children[task],
-                        &plan.memory,
-                        None,
-                    )
-                    .unwrap(),
-            ))))
-        }),
-        output: Default::default(),
-        memory: plan.memory.clone(),
-    });
-    let pipeline = Pipeline::new(
-        "two-task ordered selection",
-        vec![PipelineChannel::new(terminals.clone(), pipes)],
-        terminals.clone(),
-    );
-    let compiled = compile(&pipeline, 2).expect("valid pipeline");
-    let [stage] = compiled.pipelinexes() else {
-        panic!("expected one stage")
-    };
-    let group = stage.pipe_exec().task_group();
-    assert_eq!(group.num_tasks(), 2);
-    let ctx = TaskContext::new(
-        (),
-        Arc::new(|| unreachable!()),
-        Arc::new(|_| unreachable!()),
-    );
-    let mut finished = [false; 2];
-    while finished != [true, true] {
-        for (task, done) in finished.iter_mut().enumerate() {
-            if !*done {
-                match group.task().run(&ctx, task).unwrap() {
-                    TaskStatus::Continue => (),
-                    TaskStatus::Finished => *done = true,
-                    _ => panic!("unexpected BP task status"),
-                }
-            }
-        }
+        id,
+        NonZeroUsize::new(2).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(plan.stages.len(), 2);
+    assert_eq!(plan.nodes.len(), 1);
+    // One bind per condition and one attempt for the whole descriptor.
+    // Neither constructing the task group nor feeding the two lanes binds again.
+    let binds = observation.trace.lock().unwrap().bind_attempts;
+    assert_eq!(binds, plan.stages.len() + 1);
+    let a = Arc::downgrade(&plan.stages[0]);
+    let b = Arc::downgrade(&plan.stages[1]);
+    assert!(!a.ptr_eq(&b));
+    let mut selected = plan
+        .finish(
+            source,
+            None,
+            &crate::runner::routes::Routes::new(true, None),
+        )
+        .unwrap();
+    for (expected, end) in [(vec![2, 0, 2], false), (vec![0, 2], true)] {
+        let batch = block_on(selected.next_batch(64));
+        assert_eq!(batch.logical_rows, expected);
+        assert_eq!(batch.is_drained.unwrap().stop(), end);
     }
-    for (id, child) in children.iter_mut().enumerate() {
-        native.restore(id, child);
-    }
-    assert_eq!(*terminals.output[0].lock().unwrap(), [2, 0, 2]);
-    assert_eq!(*terminals.output[1].lock().unwrap(), [0, 2]);
     let trace = observation.trace.lock().unwrap();
-    assert_eq!(
-        trace.ordered_task_bindings,
-        [(0, ids.0, ids.1, ids.2), (1, ids.0, ids.1, ids.2)]
-    );
     assert_eq!(trace.pipe_inputs, 2);
-    // Each page's survivors leave in one offer (#187): no continuation.
     assert_eq!(trace.continuations, 0);
-    let counts = BIND_COUNTS.with(|counts| counts.get());
-    assert_eq!(counts, [1, 2, 2, 1]);
-    let [
-        plan_binds,
-        function_binds,
-        expression_compiles,
-        runtime_graphs,
-    ] = counts;
-    let task_ids: Vec<_> = trace
-        .ordered_task_bindings
-        .iter()
-        .map(|visit| visit.0)
-        .collect();
-    let shared = trace
-        .ordered_task_bindings
-        .iter()
-        .all(|&(_, p, a, b)| (p, a, b) == ids);
-    eprintln!(
-        concat!(
-            r#"TIKV_WHERE_BINDING {{"plan_binds":{},"function_binds":{},"expression_compiles":{},"runtime_graphs":{},"#,
-            r#""stages":{},"tasks":{},"task_ids":{:?},"same_plan_and_programs":{},"inputs":{},"continuations":{}}}"#
-        ),
-        plan_binds,
-        function_binds,
-        expression_compiles,
-        runtime_graphs,
-        compiled.pipelinexes().len(),
-        group.num_tasks(),
-        task_ids,
-        shared,
-        trace.pipe_inputs,
-        trace.continuations
+    assert_eq!(trace.bind_attempts, binds);
+    assert_eq!(
+        trace.selection_fragments,
+        [(1, 2, vec!["selection".into(), "selection".into()])]
     );
-    // The task group and both BP graphs retain the Selection pipe.
-    drop(group);
-    drop(compiled);
-    drop(pipeline);
+    let probe = watch.lock().unwrap();
+    for lane in [0, 1] {
+        let calls: Vec<_> = probe.calls.iter().filter(|c| c.0 == lane).collect();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].2.ptr_eq(&a));
+        assert!(calls[1].2.ptr_eq(&b));
+    }
+    drop(probe);
+    drop(trace);
+    drop(selected);
+    assert!(a.upgrade().is_none() && b.upgrade().is_none());
+    assert_eq!(quota.in_use(), 0);
+
+    let quota = Arc::new(MemoryQuota::new(4096));
+    let watch = crate::tiforth_count_test::observe_first_page(&quota);
+    let src = raw_source(
+        [&[one; 3], &[two; 3], &[one, two, one], &[two; 3]],
+        &[2, 1, 0, 2],
+        Ok(BatchExecIsDrain::Drain),
+    );
+    let mut op = select(
+        &pair_binding([2, 3]),
+        src,
+        quota.clone(),
+        Arc::new(EvalConfig::default()),
+        "",
+        NonZeroUsize::new(2).unwrap(),
+    )
+    .unwrap();
+    let result = block_on(op.next_batch(64));
+    assert!(result.logical_rows.is_empty());
+    assert!(
+        result
+            .is_drained
+            .unwrap_err()
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("denied")
+    );
+    let denied = watch.denial().unwrap();
+    assert_eq!(
+        denied.site,
+        ::tiforth_memory::SiteId::engine(::tiforth_memory::EngineSpace::Core, 0x490e)
+    );
+    assert!(denied.in_use + denied.layout.charge() > quota.capacity());
+    drop(op);
     assert_eq!(quota.in_use(), 0);
 }
 
@@ -763,15 +753,15 @@ fn ordered_literal_inputs_bind_both_positions_and_signedness() {
         );
         let child = source(Ok(BatchExecIsDrain::Drain));
         let quota = Arc::new(MemoryQuota::new(4096));
-        let mut filtered = Plan::bind(&spec, child.schema(), quota.clone())
-            .unwrap()
-            .build(
-                child,
-                Arc::new(EvalConfig::default()),
-                "",
-                std::num::NonZeroUsize::MIN,
-            )
-            .expect("valid pipeline");
+        let mut filtered = select(
+            &spec,
+            child,
+            quota.clone(),
+            Arc::new(EvalConfig::default()),
+            "",
+            std::num::NonZeroUsize::MIN,
+        )
+        .expect("valid pipeline");
         let batch = block_on(filtered.next_batch(32));
         assert_eq!(batch.logical_rows, expected);
         assert_eq!(batch.is_drained.unwrap(), BatchExecIsDrain::Drain);
@@ -867,15 +857,15 @@ fn surviving_physical_null_in_a_nonnull_pair_is_rejected_at_receipt() {
             vec![None; 2],
         ],
     ]);
-    let plan = Plan::bind(&desc, source.schema(), Arc::new(MemoryQuota::new(64 << 20))).unwrap();
-    let mut selected = plan
-        .build(
-            source,
-            Arc::new(EvalConfig::default()),
-            "nonnull-survivor",
-            std::num::NonZeroUsize::MIN,
-        )
-        .expect("valid pipeline");
+    let mut selected = select(
+        &desc,
+        source,
+        Arc::new(MemoryQuota::new(64 << 20)),
+        Arc::new(EvalConfig::default()),
+        "nonnull-survivor",
+        std::num::NonZeroUsize::MIN,
+    )
+    .expect("valid pipeline");
     let first = block_on(selected.next_batch(32));
     assert_eq!(first.logical_rows, [0]);
     assert_eq!(first.is_drained.unwrap(), BatchExecIsDrain::Remain);
@@ -915,16 +905,15 @@ fn single_comparison_checks_a_nonnull_declaration_at_receipt() {
             [vec![1], vec![1]]
         );
         let source = nonnull_pages(pages);
-        let plan =
-            Plan::bind(&desc, source.schema(), Arc::new(MemoryQuota::new(64 << 20))).unwrap();
-        let mut selected = plan
-            .build(
-                source,
-                Arc::new(EvalConfig::default()),
-                "nonnull-single-filtered",
-                tasks,
-            )
-            .expect("valid pipeline");
+        let mut selected = select(
+            &desc,
+            source,
+            Arc::new(MemoryQuota::new(64 << 20)),
+            Arc::new(EvalConfig::default()),
+            "nonnull-single-filtered",
+            tasks,
+        )
+        .expect("valid pipeline");
         let first = block_on(selected.next_batch(32));
         assert_eq!(first.logical_rows, [1], "{tasks}");
         assert_eq!(first.is_drained.unwrap(), BatchExecIsDrain::Remain);
@@ -954,16 +943,15 @@ fn single_comparison_checks_a_nonnull_declaration_at_receipt() {
             [vec![0], vec![0, 1]]
         );
         let source = nonnull_pages(pages);
-        let plan =
-            Plan::bind(&desc, source.schema(), Arc::new(MemoryQuota::new(64 << 20))).unwrap();
-        let mut selected = plan
-            .build(
-                source,
-                Arc::new(EvalConfig::default()),
-                "nonnull-single-survivor",
-                tasks,
-            )
-            .expect("valid pipeline");
+        let mut selected = select(
+            &desc,
+            source,
+            Arc::new(MemoryQuota::new(64 << 20)),
+            Arc::new(EvalConfig::default()),
+            "nonnull-single-survivor",
+            tasks,
+        )
+        .expect("valid pipeline");
         let first = block_on(selected.next_batch(32));
         assert_eq!(first.logical_rows, [0], "{tasks}");
         assert_eq!(first.is_drained.unwrap(), BatchExecIsDrain::Remain);
@@ -1014,16 +1002,15 @@ fn ordered_pair_checks_the_first_comparison_on_final_survivors() {
                 [vec![0], native_last]
             );
             let source = nonnull_pages(pages);
-            let plan =
-                Plan::bind(&desc, source.schema(), Arc::new(MemoryQuota::new(64 << 20))).unwrap();
-            let mut selected = plan
-                .build(
-                    source,
-                    Arc::new(EvalConfig::default()),
-                    "nonnull-ordered",
-                    tasks,
-                )
-                .expect("valid pipeline");
+            let mut selected = select(
+                &desc,
+                source,
+                Arc::new(MemoryQuota::new(64 << 20)),
+                Arc::new(EvalConfig::default()),
+                "nonnull-ordered",
+                tasks,
+            )
+            .expect("valid pipeline");
             let first = block_on(selected.next_batch(32));
             assert_eq!(first.logical_rows, [0], "{tasks}");
             assert_eq!(
@@ -1049,8 +1036,7 @@ fn ordered_pair_checks_the_first_comparison_on_final_survivors() {
 
 // Raft #refine task #17: a page keeps the validity binding it started with.
 // Page B stores a NULL in NOT NULL `left` (so it is relaxed and binds the
-// physical program); pages A and C do not. Each survivor run of a page is a
-// separate BP output, after which Selection parks with the rest of its page.
+// physical program). Pages A and C use the declared schema.
 fn validity_pages() -> Vec<[Vec<Option<i64>>; 4]> {
     let page = |left: Vec<Option<i64>>, right: Vec<Option<i64>>| {
         let rows = left.len();
@@ -1102,7 +1088,7 @@ fn native_validity_rows() -> Vec<Vec<usize>> {
     rows
 }
 
-// SelectionExec drains a page inside one Fragment::push, so B binds only
+// The host feeds one page at a time, so B binds only
 // after every run of A was received, and C only after B.
 #[cfg(feature = "testexport")]
 #[test]
@@ -1111,20 +1097,18 @@ fn nonnull_pages_keep_their_validity_binding_across_survivor_runs() {
     let expected = native_validity_rows();
     let source = nonnull_pages(validity_pages());
     let quota = Arc::new(MemoryQuota::new(64 << 20));
-    let plan = Plan::bind(&nonnull_less(), source.schema(), quota.clone()).unwrap();
-    let declared = plan.bound.first.operands.schema.clone();
-    let physical = plan.bound.first.operands.physical_nullable.clone().unwrap();
-    assert_ne!(declared, physical);
     let id = "nonnull-page-bindings";
     let observation = observe(id);
-    let mut selected = plan
-        .build(
-            source,
-            Arc::new(EvalConfig::default()),
-            id,
-            std::num::NonZeroUsize::MIN,
-        )
-        .expect("valid pipeline");
+    let mut selected = select(
+        &nonnull_less(),
+        source,
+        quota.clone(),
+        Arc::new(EvalConfig::default()),
+        id,
+        NonZeroUsize::MIN,
+    )
+    .unwrap();
+    let declared = selected.input.clone();
     for rows in &expected {
         let result = block_on(selected.next_batch(32));
         assert_eq!(&result.logical_rows, rows);
@@ -1140,162 +1124,66 @@ fn nonnull_pages_keep_their_validity_binding_across_survivor_runs() {
     assert_eq!(trace.continuations, 0);
     // The binding changes exactly at the page boundaries: A and C use the
     // declared layout and program, B the lazily adapted one.
-    assert_eq!(
-        trace.input_layouts,
-        [(0, declared.clone()), (0, physical), (0, declared)]
-    );
+    assert_eq!(trace.input_layouts.len(), 3);
+    assert_eq!(trace.input_layouts[0], (0, declared.clone()));
+    assert_eq!(trace.input_layouts[2], (0, declared.clone()));
+    let (lane, relaxed) = &trace.input_layouts[1];
+    assert_eq!(*lane, 0);
+    assert_eq!(declared.fields().len(), 2);
+    assert!(declared.fields().iter().all(|f| !f.is_nullable()));
+    assert!(relaxed.field(0).is_nullable());
+    assert!(!relaxed.field(1).is_nullable());
     assert_eq!(quota.in_use(), 0);
 }
 
-// Two BP tasks share the bound Selection. One task parks mid-page while the
-// other binds a page with a different physical validity; the parked page then
-// finishes with its own binding, and both pass the host receipt.
+// BP finishes each page in one offer and parks the lane for another
+// source page. Exercise both orders of physical validity on that lane.
 #[cfg(feature = "testexport")]
 #[test]
-fn a_parked_page_finishes_with_its_binding_after_another_task_binds_another_validity() {
-    use std::sync::Mutex;
-
-    use broken_pipeline::{
-        OpOutput, Pipeline, PipelineChannel, SinkOperator, SourceOperator, TaskContext, TaskStatus,
-        compile,
-    };
-    use tiforth_operator::Batch;
-
+fn parked_tasks_resume_with_their_own_page_validity() {
     use crate::tiforth_projection_test::observe;
-
-    struct Terminals {
-        declared: Arc<Schema>,
-        input: [Mutex<Option<Batch>>; 2],
-        output: [Mutex<Vec<usize>>; 2],
-        memory: HostMemory,
-    }
-    type Output = std::result::Result<OpOutput<Batch>, ArrowError>;
-    impl SourceOperator<TiForthTypes> for Terminals {
-        fn name(&self) -> &str {
-            "two native pages"
+    for reverse in [false, true] {
+        let mut pages = validity_pages();
+        if reverse {
+            pages.swap(0, 1);
         }
-        fn source(&self, _: &TaskContext<TiForthTypes>, task: usize) -> Output {
-            Ok(OpOutput::Finished(self.input[task].lock().unwrap().take()))
-        }
-    }
-    impl SinkOperator<TiForthTypes> for Terminals {
-        fn name(&self) -> &str {
-            "two host receipts"
-        }
-        fn sink(&self, _: &TaskContext<TiForthTypes>, task: usize, page: Option<Batch>) -> Output {
-            let batch = materialize(&page.unwrap(), &self.memory)?;
-            // The receipt SelectionExec::select applies to every survivor run.
-            tiforth_types::check_declared_at(&self.declared, &batch, 0..batch.num_rows())
-                .map_err(|code| ArrowError::ComputeError(format!("{code:?}")))?;
-            let offsets = batch
-                .column(ROW_OFFSET)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            self.output[task]
-                .lock()
-                .unwrap()
-                .extend(offsets.values().iter().map(|&row| row as usize));
-            Ok(OpOutput::PipeSinkNeedsMore)
-        }
-    }
-
-    let expected = native_validity_rows();
-    // Task 0 receives A and task 1 receives B. Park each in turn.
-    for parked in [0, 1] {
-        let other = 1 - parked;
-        let mut source = nonnull_pages(validity_pages());
-        let schema = source.schema().to_vec();
-        let mut children = [
-            source.results.next().unwrap(),
-            source.results.next().unwrap(),
-        ];
+        let expected = native_nonnull_rows(pages.clone(), &nonnull_less());
         let quota = Arc::new(MemoryQuota::new(64 << 20));
-        let plan = Plan::bind(&nonnull_less(), &schema, quota.clone()).unwrap();
-        let declared = plan.bound.first.operands.schema.clone();
-        let physical = plan.bound.first.operands.physical_nullable.clone().unwrap();
         let observation = observe("nonnull-parked-binding");
-        let (mut native, pipes) = plan.operators(
+        let watch: crate::tiforth_stream::probe::Watch = Arc::default();
+        observation.trace.lock().unwrap().stream = Some(watch.clone());
+        let mut selected = select(
+            &nonnull_less(),
+            nonnull_pages(pages),
+            quota.clone(),
             Arc::new(EvalConfig::default()),
-            2,
-            Some(observation.trace.clone()),
-        );
-        let terminals = Arc::new(Terminals {
-            declared: declared.clone(),
-            input: std::array::from_fn(|task| {
-                Mutex::new(Some(Batch::all(Arc::new(
-                    native
-                        .prepare(
-                            task,
-                            &plan.bound.first.operands,
-                            &mut children[task],
-                            &plan.memory,
-                            None,
-                        )
-                        .unwrap(),
-                ))))
-            }),
-            output: Default::default(),
-            memory: plan.memory.clone(),
-        });
-        let pipeline = Pipeline::new(
-            "parked validity binding",
-            vec![PipelineChannel::new(terminals.clone(), pipes)],
-            terminals.clone(),
-        );
-        let compiled = compile(&pipeline, 2).expect("valid pipeline");
-        let [stage] = compiled.pipelinexes() else {
-            panic!("expected one stage")
-        };
-        let group = stage.pipe_exec().task_group();
-        assert_eq!(group.num_tasks(), 2);
-        let ctx = TaskContext::new(
-            (),
-            Arc::new(|| unreachable!()),
-            Arc::new(|_| unreachable!()),
-        );
-        let finish = |task: usize| {
-            for _ in 0..64 {
-                match group.task().run(&ctx, task).unwrap() {
-                    TaskStatus::Continue => (),
-                    TaskStatus::Finished => return,
-                    _ => panic!("unexpected BP task status"),
-                }
-            }
-            panic!("BP task {task} did not finish");
-        };
-        // The first task delivers its whole page in one offer (#187) before
-        // the other task binds the other validity.
-        for _ in 0..16 {
-            if !terminals.output[parked].lock().unwrap().is_empty() {
-                break;
-            }
-            match group.task().run(&ctx, parked).unwrap() {
-                TaskStatus::Continue => (),
-                _ => panic!("the first task finished before its page"),
-            }
+            "nonnull-parked-binding",
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .unwrap();
+        for (i, rows) in expected.iter().enumerate() {
+            let page = block_on(selected.next_batch(32));
+            assert_eq!(&page.logical_rows, rows);
+            assert_eq!(page.is_drained.unwrap().stop(), i == 2);
         }
-        assert_eq!(*terminals.output[parked].lock().unwrap(), expected[parked]);
-        finish(other);
-        assert_eq!(*terminals.output[other].lock().unwrap(), expected[other]);
-        finish(parked);
-        assert_eq!(*terminals.output[parked].lock().unwrap(), expected[parked]);
-        let layouts = [declared, physical];
-        {
-            let trace = observation.trace.lock().unwrap();
-            assert_eq!(
-                trace.input_layouts,
-                [
-                    (parked, layouts[parked].clone()),
-                    (other, layouts[other].clone())
-                ]
-            );
-            assert_eq!(trace.continuations, 0);
+        let trace = observation.trace.lock().unwrap();
+        let layouts: Vec<_> = trace
+            .input_layouts
+            .iter()
+            .map(|(lane, s)| (*lane, s.field(0).is_nullable()))
+            .collect();
+        assert_eq!(layouts, [(0, reverse), (1, !reverse), (0, false)]);
+        assert_eq!(trace.continuations, 0);
+        let probe = watch.lock().unwrap();
+        for lane in [0, 1] {
+            let wait = probe.waits.iter().find(|w| w.0 == lane && !w.1).unwrap();
+            let wake = probe.waits.iter().find(|w| w.0 == lane && w.1).unwrap();
+            assert!(wait.2.ptr_eq(&wake.2));
         }
-        // The task group and both BP graphs retain the Selection pipe.
-        drop(group);
-        drop(compiled);
-        drop(pipeline);
+        drop(probe);
+        drop(trace);
+        // The parallel continuation array belongs to the compiled pipe.
+        drop(selected);
         assert_eq!(quota.in_use(), 0);
     }
 }
@@ -1338,10 +1226,9 @@ fn special_forms_pass_the_native_integer_call_check() {
     }
 }
 
-/// An IFNULL or COALESCE condition returns a value, not a truth, so this
-/// Selection keeps it native; the native fallback check still binds it.
+/// Bind IFNULL and COALESCE as truth expressions through the catalog.
 #[test]
-fn value_returning_special_form_condition_stays_native() {
+fn value_returning_special_forms_bind_under_sql_truth() {
     let ty = FieldTypeTp::LongLong;
     for sig in [ScalarFuncSig::IfNullInt, ScalarFuncSig::CoalesceInt] {
         let mut desc = Selection::default();
@@ -1355,7 +1242,28 @@ fn value_returning_special_form_condition_stays_native() {
             .into(),
         );
         let child = source(Ok(BatchExecIsDrain::Drain));
-        assert!(Plan::bind(&desc, child.schema(), Arc::new(MemoryQuota::new(4096))).is_none());
+        let config = Arc::new(EvalConfig::default());
+        let mut native = BatchSelectionExecutor::new(
+            config.clone(),
+            source(Ok(BatchExecIsDrain::Drain)),
+            desc.get_conditions().to_vec(),
+        )
+        .unwrap();
+        let mut actual = select(
+            &desc,
+            child,
+            Arc::new(MemoryQuota::new(4096)),
+            config,
+            "",
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+        let batch = block_on(actual.next_batch(32));
+        assert_eq!(
+            batch.logical_rows,
+            block_on(native.next_batch(32)).logical_rows
+        );
+        assert_eq!(batch.is_drained.unwrap(), BatchExecIsDrain::Drain);
         let statement =
             crate::tiforth_resolved::statement_settings(&EvalConfig::default()).unwrap();
         for expr in desc.get_conditions() {
@@ -1370,4 +1278,156 @@ fn value_returning_special_form_condition_stays_native() {
             );
         }
     }
+}
+
+#[test]
+fn a_nested_first_predicate_preserves_the_valid_prefix() {
+    use tiforth_types::SqlKind;
+
+    use crate::tiforth_projection::resolved::BoundInputs;
+
+    let mut bigint = FieldType::from(FieldTypeTp::LongLong);
+    bigint.set_flen(20);
+    let mut boolean = bigint.clone();
+    boolean.set_flen(1);
+    let config = Arc::new(EvalConfig::default());
+    let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+    for nested in [false, true] {
+        let column = Expr::column_ref(0, bigint.clone());
+        let left = if nested {
+            Expr::scalar_func(ScalarFuncSig::PlusInt, bigint.clone())
+                .push_child(column)
+                .push_child(Expr::constant_int(i64::MAX))
+        } else {
+            column
+        };
+        let comparison = Expr::scalar_func(ScalarFuncSig::GtInt, boolean.clone())
+            .push_child(left)
+            .push_child(Expr::column_ref(1, bigint.clone()))
+            .build();
+        let inputs = BoundInputs::new(
+            std::slice::from_ref(&comparison),
+            &[bigint.clone(), bigint.clone()],
+            config.clone(),
+            &settings,
+            "first-mask",
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let fields = BoundInputs::fields(&inputs.logical);
+        let logical = inputs.logical_schema(&fields).unwrap();
+        let predicate = &inputs.bound[0];
+        assert_eq!(predicate.may_report(), nested);
+        assert_eq!(predicate.result_type().sql_type.kind, SqlKind::Boolean);
+        // Both trees can be compiled by a general Selection.
+        SelectionPlan::compile_local(std::slice::from_ref(predicate), logical).unwrap();
+        let mut desc = Selection::default();
+        desc.set_conditions(vec![comparison].into());
+        let src = MockExecutor::new(
+            vec![bigint.clone(), bigint.clone()],
+            vec![BatchExecuteResult {
+                physical_columns: vec![
+                    VectorValue::Int(vec![Some(0), Some(1)].into()),
+                    VectorValue::Int(vec![Some(-1), Some(-1)].into()),
+                ]
+                .into(),
+                logical_rows: vec![0, 1],
+                warnings: EvalWarnings::default(),
+                is_drained: Ok(BatchExecIsDrain::Drain),
+            }],
+        );
+        let mut actual = select(
+            &desc,
+            src,
+            Arc::new(MemoryQuota::new(1 << 20)),
+            config.clone(),
+            "first-mask",
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+        let batch = block_on(actual.next_batch(32));
+        if nested {
+            assert_eq!(batch.logical_rows, [0]);
+            assert!(
+                batch
+                    .is_drained
+                    .unwrap_err()
+                    .to_string()
+                    .contains("out of range")
+            );
+        } else {
+            assert_eq!(batch.logical_rows, [0, 1]);
+            assert_eq!(batch.is_drained.unwrap(), BatchExecIsDrain::Drain);
+        }
+    }
+}
+
+#[test]
+fn receipt_uses_final_visits_after_limit_and_filter() {
+    for n in [NonZeroUsize::MIN, NonZeroUsize::new(4).unwrap()] {
+        for (filter, limit, violation) in [(false, 2, false), (true, 4, false), (false, 3, true)] {
+            let mut scan = nonnull_pages(vec![[
+                vec![Some(9), None, None],
+                vec![Some(9), None, Some(4)],
+                vec![Some(1), Some(2), None],
+                vec![Some(2), Some(1), None],
+            ]]);
+            // The third physical row fails the first predicate. The second
+            // passes it, but can be removed by a later predicate or LIMIT.
+            scan.results.as_mut_slice()[0].logical_rows = vec![2, 0, 0, 1, 1];
+            let mut desc = Selection::default();
+            desc.mut_conditions()
+                .push(nonnull_condition(ScalarFuncSig::NullEqInt, 0, 1));
+            if filter {
+                desc.mut_conditions()
+                    .push(nonnull_condition(ScalarFuncSig::LtInt, 2, 3));
+            }
+            let mut plan = selection_for_test(
+                &desc,
+                scan.schema(),
+                Arc::new(MemoryQuota::new(64 << 20)),
+                Arc::new(EvalConfig::default()),
+                "receipt-limit",
+                n,
+            )
+            .unwrap();
+            plan.limit(1, "prefix", limit, false);
+            let mut op = plan
+                .finish(scan, None, &crate::runner::routes::Routes::new(true, None))
+                .unwrap();
+            let page = block_on(op.next_batch(32));
+            if violation {
+                let error = page.is_drained.unwrap_err().to_string();
+                assert!(error.contains("NullabilityViolation"), "{error}");
+            } else {
+                assert_eq!(page.is_drained.unwrap(), BatchExecIsDrain::Drain);
+                assert_eq!(page.logical_rows, [0, 0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn receipt_skips_unreferenced_columns_and_rejected_physical_nulls() {
+    let mut scan = nonnull_pages(vec![[
+        vec![Some(1), None],
+        vec![Some(2), Some(3)],
+        vec![None; 2],
+        vec![None; 2],
+    ]]);
+    scan.results.as_mut_slice()[0].logical_rows = vec![1, 0, 1, 0];
+    let mut op = select(
+        &nonnull_less(),
+        scan,
+        Arc::new(MemoryQuota::new(64 << 20)),
+        Arc::new(EvalConfig::default()),
+        "receipt-filtered",
+        NonZeroUsize::MIN,
+    )
+    .unwrap();
+    let result = block_on(op.next_batch(32));
+    assert_eq!(result.is_drained.unwrap(), BatchExecIsDrain::Drain);
+    assert_eq!(result.logical_rows, [0, 0]);
+    assert_eq!(result.physical_columns.columns_len(), 4);
 }

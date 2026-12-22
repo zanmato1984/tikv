@@ -81,7 +81,7 @@ fn mixed_fsp_after_time_projection() {
                 req.clone(),
                 fixture_storage(&req, &input),
                 TiforthOptions {
-                    quota: enabled.then(|| Arc::new(MemoryQuota::new(64 << 20))),
+                    quota: enabled.then(|| Arc::new(MemoryQuota::new(64 << 20)).into()),
                     capture: Some(capture.clone()),
                     ..Default::default()
                 },
@@ -167,7 +167,7 @@ fn datetime_string_warning_width() {
             req.clone(),
             fixture_storage(&req, &rows),
             TiforthOptions {
-                quota: Some(Arc::new(MemoryQuota::new(64 << 20))),
+                quota: Some(Arc::new(MemoryQuota::new(64 << 20)).into()),
                 capture: Some(capture.clone()),
                 ..Default::default()
             },
