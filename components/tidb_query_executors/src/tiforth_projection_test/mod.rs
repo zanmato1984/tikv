@@ -78,6 +78,14 @@ impl Trace {
                 .iter()
                 .map(|f| f.is_nullable())
                 .collect();
+            #[cfg(test)]
+            {
+                self.arrow_null_counts = page
+                    .columns()
+                    .iter()
+                    .map(|column| column.null_count())
+                    .collect();
+            }
             self.shared_columns = (0..page.num_columns())
                 .flat_map(|i| {
                     (i + 1..page.num_columns()).filter_map(move |j| {
