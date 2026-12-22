@@ -916,3 +916,104 @@ fn publish_records_the_in_receipt() {
     }
     assert_eq!(receipts.iter().map(|r| r.bytes).sum::<u64>(), staged as u64);
 }
+
+/// A claimed column stays unreadable through first use, including a gather.
+/// The other column is still a regular native column with the same row count.
+#[test]
+fn first_use_reads_only_the_claimed_page_and_never_the_native_slot() {
+    let config = config();
+    let native = field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::empty());
+    let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+    let mut bound = crate::tiforth_projection::resolved::BoundInputs::new(
+        &[column_ref(&native)],
+        std::slice::from_ref(&native),
+        config.clone(),
+        &settings,
+        "external-scan",
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    let handle = DirectColumns::default();
+    handle.enable(Claims {
+        targets: vec![
+            ScanTarget::decode(&native, bound.arrow.fields()[0].clone()),
+            None,
+        ],
+        root: false,
+    });
+    let mem = memory();
+    let mut sink = handle.sink(mem.clone(), None);
+    let mut ctx = EvalContext::new(config.clone());
+    let mut columns = LazyBatchColumnVec::from(vec![
+        LazyBatchColumn::raw_with_capacity(0),
+        LazyBatchColumn::raw_with_capacity(2),
+    ]);
+    sink.begin_page(2);
+    for v in [7, 9] {
+        sink.push_int(0, v).unwrap();
+        columns[1]
+            .mut_raw()
+            .push(native_datum(&native, &Cell::Int(v)));
+    }
+    sink.fill_placeholders(&mut columns, 2);
+    columns.assert_columns_equal_length();
+    assert!(matches!(columns[0], LazyBatchColumn::External(2)));
+    assert_eq!(&columns[1].raw()[1], native_datum(&native, &Cell::Int(9)));
+    assert!(sink.publish(columns.rows_len(), &mut ctx).is_none());
+    let mut page = handle.take(2).unwrap().unwrap();
+    let got = bound
+        .typed
+        .columns
+        .bound_arrays(
+            &mut columns,
+            &[1, 0, 1],
+            &bound.arrow,
+            &mem,
+            Some(&mut page),
+        )
+        .unwrap();
+    let (expected, _) = imported(
+        &native,
+        &[Cell::Int(9), Cell::Int(7), Cell::Int(9)],
+        &config,
+    );
+    assert_eq!(got[0].as_ref(), expected.unwrap().as_ref());
+    assert!(matches!(columns[0], LazyBatchColumn::External(2)));
+    assert!(
+        bound
+            .typed
+            .columns
+            .bound_arrays(&mut columns, &[1, 0, 1], &bound.arrow, &mem, None)
+            .is_err()
+    );
+
+    // A failed native row must truncate a claimed prefix as well.
+    columns[1].truncate(1);
+    columns.truncate_into_equal_length();
+    assert!(matches!(columns[0], LazyBatchColumn::External(1)));
+    assert_eq!(columns.rows_len(), 1);
+    columns[0].clear();
+    assert!(columns[0].is_empty());
+}
+
+#[test]
+fn external_slots_reject_native_decoding_and_both_response_encodings() {
+    let mut column = LazyBatchColumn::External(2);
+    let mut ctx = EvalContext::default();
+    let native = field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::empty());
+    let mut bytes = Vec::new();
+    assert!(!column.is_raw() && !column.is_decoded());
+    for error in [
+        column
+            .ensure_all_decoded_for_test(&mut ctx, &native)
+            .unwrap_err(),
+        column.encode(1, &native, &mut ctx, &mut bytes).unwrap_err(),
+        column
+            .encode_chunk(&mut ctx, &[1, 0], &native, &mut bytes)
+            .unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("externally owned scan column"));
+    }
+    assert!(bytes.is_empty());
+}

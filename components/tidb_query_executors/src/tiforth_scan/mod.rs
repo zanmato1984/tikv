@@ -54,7 +54,7 @@ use tidb_query_common::{Result, error::Error};
 use tidb_query_datatype::{
     FieldTypeAccessor, FieldTypeTp,
     codec::{
-        batch::LazyBatchColumnVec,
+        batch::{LazyBatchColumn, LazyBatchColumnVec},
         datum,
         datum_codec::EvaluableDatumEncoder,
         row::v2::{V1CompatibleEncoder, decode_v2_i64, decode_v2_u64},
@@ -100,9 +100,8 @@ const PART_LIMIT: usize = i32::MAX as usize;
 /// Receives the scan columns a TiForth chain reads as Arrow, cell by cell in
 /// the scan loop (phase A) and hands them to the first-use decoder (phase B).
 ///
-/// The native column of a claimed slot holds an empty raw entry per row,
-/// filled in bulk ([`ArrowSink::fill_placeholders`]); nothing native reads
-/// it.
+/// A claimed slot stores only its row count in the native batch. The scan
+/// owns its values and offsets until it hands them to the Arrow reader.
 pub trait ArrowSink: Send + 'static {
     /// Whether scan column `slot` is staged here instead of a TiKV column.
     fn claims(&self, slot: usize) -> bool;
@@ -134,8 +133,7 @@ pub trait ArrowSink: Send + 'static {
     /// native writes as a row v2 payload.
     fn restore_last(&mut self, slot: usize, payload: &[u8]) -> Result<()>;
 
-    /// Give each claimed column of `columns` one empty raw entry per row,
-    /// for the first `rows` rows.
+    /// Record the number of complete rows in each externally owned column.
     fn fill_placeholders(&self, columns: &mut LazyBatchColumnVec, rows: usize);
 
     /// Phase B over the first `rows` rows. Returns the row whose decode failed
@@ -757,7 +755,8 @@ impl ArrowSink for ScanSink {
         let Some(slots) = &self.slots else { return };
         for (index, slot) in slots.iter().enumerate() {
             if slot.is_some() {
-                columns[index].mut_raw().push_empty_n(rows);
+                debug_assert!(columns[index].is_empty());
+                columns[index] = LazyBatchColumn::External(rows);
             }
         }
     }

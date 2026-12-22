@@ -284,16 +284,10 @@ fn first_use_spans_all_arrow_parts_before_exposing_any_survivors() {
             let memory = OperatorMemory::from(quota.clone());
             let capture = RouteCapture::new("split".into(), "parts".into());
             {
-                let mut columns = LazyBatchColumnVec::from(
-                    (0..2)
-                        .map(|_| {
-                            tidb_query_datatype::codec::batch::LazyBatchColumn::raw_with_capacity(5)
-                        })
-                        .collect::<Vec<_>>(),
-                );
-                for column in columns.as_mut_slice() {
-                    column.mut_raw().push_empty_n(5);
-                }
+                let columns = LazyBatchColumnVec::from(vec![
+                    tidb_query_datatype::codec::batch::LazyBatchColumn::External(5);
+                    2
+                ]);
                 let source = MockExecutor::new(
                     fields.clone(),
                     vec![BatchExecuteResult {
@@ -404,16 +398,10 @@ fn receipt_follows_survivors_across_scan_parts() {
         {
             let config = Arc::new(EvalConfig::default());
             let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
-            let mut columns = LazyBatchColumnVec::from(
-                (0..2)
-                    .map(|_| {
-                        tidb_query_datatype::codec::batch::LazyBatchColumn::raw_with_capacity(5)
-                    })
-                    .collect::<Vec<_>>(),
-            );
-            for column in columns.as_mut_slice() {
-                column.mut_raw().push_empty_n(5);
-            }
+            let columns = LazyBatchColumnVec::from(vec![
+                    tidb_query_datatype::codec::batch::LazyBatchColumn::External(5);
+                    2
+                ]);
             let source = MockExecutor::new(
                 fields.clone(),
                 vec![BatchExecuteResult {
