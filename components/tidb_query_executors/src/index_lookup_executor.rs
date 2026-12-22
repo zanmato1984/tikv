@@ -114,6 +114,7 @@ where
     intermediate_results: Vec<BatchExecuteResult>,
     intermediate_channel_index: usize,
     table_scan_child_index: usize,
+    routes: crate::runner::routes::Routes,
     table_scan_exec_summary: [ExecSummary; 1],
 }
 
@@ -125,6 +126,7 @@ pub struct BuildIndexLookUpExecutorOptions<Src, Accessor> {
     pub accessor: Option<Accessor>,
     pub intermediate_channel_index: usize,
     pub table_scan_child_index: usize,
+    pub(crate) routes: crate::runner::routes::Routes,
 }
 
 #[inline]
@@ -143,6 +145,7 @@ pub fn build_index_lookup_executor<
         accessor,
         intermediate_channel_index,
         table_scan_child_index,
+        routes,
     }: BuildIndexLookUpExecutorOptions<Src, Accessor>,
 ) -> Result<impl BatchExecutor<StorageStats = S::Statistics>> {
     if index_lookup.get_keep_order() {
@@ -163,7 +166,7 @@ pub fn build_index_lookup_executor<
         .map(|&offset| src_schema[offset].clone())
         .collect();
 
-    Ok(BatchIndexLookUpExecutor::<_, _, _, F>::new(
+    let mut executor = BatchIndexLookUpExecutor::<_, _, _, F>::new(
         config,
         src,
         TableScanParams {
@@ -183,7 +186,9 @@ pub fn build_index_lookup_executor<
         }),
         intermediate_channel_index,
         table_scan_child_index,
-    ))
+    );
+    executor.routes = routes;
+    Ok(executor)
 }
 
 // We assign a dummy type `Box<dyn Storage<Statistics = ()>>` so that we can
@@ -257,6 +262,7 @@ where
             table_scan_params,
             intermediate_channel_index,
             table_scan_child_index,
+            routes: Default::default(),
             table_scan_exec_summary: [ExecSummary::default()],
         }
     }
@@ -445,6 +451,7 @@ where
                             )?
                             .collect_summary(0),
                         );
+                        self.routes.scan(self.table_scan_child_index, tipb::ExecType::TypeTableScan);
                         state.table_scan.as_mut().unwrap()
                     }
                     None => {
