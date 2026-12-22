@@ -471,8 +471,8 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     // ordered aggregation, must see the same request snapshot. The zone is
     // the one the scan's EvalContext decodes TIMESTAMP values in
     // (`request_zone`). TiForth binds no stage of a fragment whose zone it
-    // cannot hold exactly: each stays native, its route reason the shared
-    // binding's refusal (K15) and its decline the zone.
+    // cannot represent exactly. A stage kept native by this refusal
+    // records K29, including a LIMIT that would forward the same page.
     let mut refused = None;
     let statement = if operator_memory.is_some() {
         use crate::tiforth_resolved::{needs_time_zone, request_zone, settings_in_zone};
@@ -1189,7 +1189,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                 limit_passes = ordinary;
                 #[cfg(feature = "testexport")]
                 let observer = crate::tiforth_projection_test::lookup(ed.get_executor_id());
-                if ordinary && operator_memory.is_some() {
+                if ordinary && statement.is_some() {
                     let exec = crate::tiforth_limit::LimitExec::new(
                         executor,
                         d.get_limit(),
@@ -1220,7 +1220,9 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                                 .collect_summary(summary_slot_index),
                             )
                         } else {
-                            engine = Engine::native("switch_off");
+                            engine = Engine::Native(
+                                refusal(ed.get_executor_id()).unwrap_or_else(|| "switch_off".into()),
+                            );
                             Box::new(
                                 BatchLimitExecutor::new(
                                     executor,

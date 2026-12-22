@@ -828,8 +828,7 @@ fn scan_quota_denial_reports_8001() {
 /// named zone and an offset-only zone route the TIMESTAMP reader through
 /// TiForth. A zone TiForth cannot hold exactly (an offset EvalConfig
 /// narrows, a name only TiKV's zone database still has) is never replaced:
-/// every stage stays native under the shared binding's refusal (K15), its
-/// decline the zone, with the same responses.
+/// every stage stays native with K29 and returns the same response.
 #[test]
 fn timestamp_routes_bind_only_in_a_zone_tiforth_holds() {
     let fields = fields();
@@ -865,6 +864,30 @@ fn timestamp_routes_bind_only_in_a_zone_tiforth_holds() {
             assert_eq!(routes[1]["reason"], "K29", "{id}");
             let decline = trace.catalog_decline.as_deref().unwrap_or_default();
             assert!(decline.contains("time zone"), "{id}: {decline}");
+        }
+
+        drop(trace);
+
+        // LIMIT forwards the same page and must honor its fragment's binding.
+        let mut stop = Executor::default();
+        stop.set_tp(ExecType::TypeLimit);
+        stop.set_executor_id(format!("{id}/limit"));
+        stop.mut_limit().set_limit(33);
+        request.mut_executors().push(stop);
+        let capture = RouteCapture::new("zone-limit:1".into(), id.clone());
+        let quota = Some(Arc::new(MemoryQuota::new(64 << 20)));
+        let native = pages(&request, &entries, table_range(), None, None, None);
+        let tiforth = pages(&request, &entries, table_range(), None, quota, Some(capture.clone()));
+        assert_eq!(tiforth, native, "{id}");
+        let routes = capture.take();
+        assert_eq!(routes[2]["operator"], "TypeLimit", "{id}");
+        for route in &routes[1..=2] {
+            if bound {
+                assert_eq!(route["engine"], "tiforth", "{id}");
+            } else {
+                assert_eq!(route["engine"], "native", "{id}");
+                assert_eq!(route["reason"], "K29", "{id}");
+            }
         }
     }
 }
