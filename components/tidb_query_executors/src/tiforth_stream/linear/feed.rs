@@ -201,7 +201,7 @@ impl Feed {
             .unwrap()
             .take()
             .expect("blocking input in flight");
-        warnings.merge(&mut loaded.inputs.context.take_warnings());
+        loaded.inputs.take_warnings(warnings);
         self.imports = Some(loaded.inputs);
         let mut failure = loaded.failure;
         let mut rows = 0;

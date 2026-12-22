@@ -192,6 +192,15 @@ impl EvalConfig {
         EvalWarnings::new(self.max_warning_cnt)
     }
 
+    /// Keep the configured limit without reserving space for diagnostics
+    /// until there is a warning to store.
+    pub fn empty_warnings(&self) -> EvalWarnings {
+        EvalWarnings {
+            max_warning_cnt: self.max_warning_cnt,
+            ..EvalWarnings::default()
+        }
+    }
+
     pub fn default_for_test() -> EvalConfig {
         let mut config = EvalConfig::new();
         config.set_flag(Flag::IGNORE_TRUNCATE);

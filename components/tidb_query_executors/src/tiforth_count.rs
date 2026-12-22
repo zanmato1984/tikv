@@ -296,7 +296,7 @@ impl Input {
             page.activate(
                 key,
                 &rows,
-                &mut tidb_query_datatype::expr::EvalContext::default(),
+                &mut crate::tiforth_projection::resolved::input_context(Default::default()),
             )?;
         }
         let array: Option<ArrayRef> = if rows.is_empty() {

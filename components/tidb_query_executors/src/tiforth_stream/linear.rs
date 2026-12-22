@@ -32,7 +32,7 @@ use tidb_query_common::{
 };
 use tidb_query_datatype::{
     codec::{batch::LazyBatchColumnVec, data_type::LogicalRows},
-    expr::{EvalConfig, EvalContext, EvalWarnings},
+    expr::{EvalConfig, EvalWarnings},
 };
 use tiforth_functions::statement::StatementSettings;
 use tiforth_memory::{HostMemory, HostVec, ScalarLayout, SiteId};
@@ -52,7 +52,7 @@ use crate::{
     tiforth_direct::{DirectChain, DirectColumns, DirectPage},
     tiforth_projection::{
         Plan, diagnostic, output_columns,
-        resolved::{Binding, BoundInputs, SourceColumns, TypedInputs},
+        resolved::{Binding, BoundInputs, SourceColumns, TypedInputs, input_context},
     },
     tiforth_wire::WriteBack,
 };
@@ -511,7 +511,7 @@ impl Builder {
             imports: SourceColumns {
                 slots: Vec::new(),
                 native: Vec::new(),
-                context: EvalContext::new(config),
+                context: input_context(config),
             },
             layouts: Vec::new(),
             source: Arc::default(),
@@ -968,9 +968,7 @@ impl<Src: BatchExecutor> Stream<Src> {
         let delivery = self.fragment.feed(batch, last);
         let mut loaded = self.source.lock().unwrap().take().unwrap();
         child.physical_columns = loaded.columns;
-        child
-            .warnings
-            .merge(&mut loaded.inputs.context.take_warnings());
+        loaded.inputs.take_warnings(&mut child.warnings);
         self.imports = Some(loaded.inputs);
         let physical = loaded.physical;
         let direct = loaded.direct;

@@ -743,6 +743,63 @@ fn leaf(
     }
 }
 
+/// Each bound input can outlive many pages. A clean input needs no
+/// warning buffer, even when the statement allows many warnings.
+pub(crate) fn input_context(cfg: Arc<EvalConfig>) -> EvalContext {
+    EvalContext {
+        warnings: cfg.empty_warnings(),
+        cfg,
+    }
+}
+
+fn drain_warnings(from: &mut EvalWarnings, to: &mut EvalWarnings) {
+    if from.warning_cnt == 0 {
+        return;
+    }
+    to.merge(from);
+    // merge leaves the source count intact, and can leave details too
+    // when the destination is full. Never report this page twice.
+    from.warning_cnt = 0;
+    from.warnings.clear();
+}
+
+#[test]
+fn input_warnings_allocate_on_demand_and_drain_once_per_page() {
+    for limit in [0, 1, 3, 8] {
+        let mut cfg = EvalConfig::default();
+        cfg.set_max_warning_cnt(limit);
+        let cfg = Arc::new(cfg);
+        let mut input = input_context(cfg.clone());
+        let mut result = cfg.empty_warnings();
+        let mut native = EvalContext::new(cfg.clone());
+        let mut expected = cfg.new_eval_warnings();
+        for _ in 0..3 {
+            drain_warnings(&mut input.warnings, &mut result);
+            assert_eq!(input.warnings.warnings.capacity(), 0);
+            assert_eq!(result.warnings.capacity(), 0);
+        }
+        for page in [["1x", "x"], ["bad", "again"]] {
+            for value in page {
+                for ctx in [&mut input, &mut native] {
+                    ctx.warnings
+                        .append_warning(CodecError::truncated_wrong_val("INTEGER", value));
+                }
+            }
+            expected.merge(&mut native.take_warnings());
+            drain_warnings(&mut input.warnings, &mut result);
+            assert_eq!(input.warnings.warning_cnt, 0);
+            assert!(input.warnings.warnings.is_empty());
+            drain_warnings(&mut input.warnings, &mut result);
+            assert_eq!(result.warning_cnt, expected.warning_cnt);
+            assert_eq!(result.warnings, expected.warnings);
+            if limit == 0 {
+                assert_eq!(input.warnings.warnings.capacity(), 0);
+                assert_eq!(result.warnings.capacity(), 0);
+            }
+        }
+    }
+}
+
 struct Conditions {
     warnings: EvalWarnings,
     error: Option<CodecError>,
@@ -840,13 +897,7 @@ impl TypedInputs {
         self.conditions.lock().unwrap().error.take().map(Into::into)
     }
     pub(crate) fn take_warnings(&self, warnings: &mut EvalWarnings) {
-        let mut conditions = self.conditions.lock().unwrap();
-        warnings.merge(&mut conditions.warnings);
-        // EvalWarnings::merge appends values but leaves the source counter
-        // intact (including when the destination has no detail slots left).
-        // Hand off this page's diagnostics exactly once.
-        conditions.warnings.warning_cnt = 0;
-        conditions.warnings.warnings.clear();
+        drain_warnings(&mut self.conditions.lock().unwrap().warnings, warnings);
     }
 
     /// What each input slot needs from the scan: its column decoded into
@@ -863,6 +914,10 @@ pub(crate) struct SourceColumns {
 }
 
 impl SourceColumns {
+    pub(crate) fn take_warnings(&mut self, warnings: &mut EvalWarnings) {
+        drain_warnings(&mut self.context.warnings, warnings);
+    }
+
     pub(crate) fn direct_needs(&self, schema: &Schema) -> Vec<crate::tiforth_direct::Need> {
         self.slots
             .iter()
@@ -1175,7 +1230,7 @@ pub(crate) fn requires_native_typed_value(
     native: &[FieldType],
     config: &Arc<EvalConfig>,
 ) -> bool {
-    let mut context = EvalContext::new(Arc::clone(config));
+    let mut context = input_context(Arc::clone(config));
     needs_native_values(expressions, native, &mut context) || context.warnings.warning_cnt != 0
 }
 
@@ -1324,7 +1379,7 @@ impl BoundInputs {
             .map_err(diagnostic)?;
         let mut lowering = Lowering {
             native,
-            context: EvalContext::new(Arc::clone(&config)),
+            context: input_context(Arc::clone(&config)),
         };
         let bound = exprs
             .iter()
@@ -1361,7 +1416,7 @@ impl BoundInputs {
             .map(|index| schema.arrow_field(index).map_err(diagnostic))
             .collect::<Result<Vec<_>>>()?;
         let conditions = Arc::new(Mutex::new(Conditions {
-            warnings: config.new_eval_warnings(),
+            warnings: config.empty_warnings(),
             error: None,
         }));
         let typed = TypedInputs {

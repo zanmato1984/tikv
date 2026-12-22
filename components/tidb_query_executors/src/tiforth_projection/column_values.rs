@@ -387,7 +387,7 @@ fn native_decimal(value: DecimalIntermediate) -> Result<Decimal> {
 pub(super) fn write_civil(values: &StructArray, kind: SqlKind) -> Result<LazyBatchColumn> {
     let dates = civil_column(values, kind)?;
     let mut output = ChunkedVecSized::with_capacity(values.len());
-    let mut decoder = EvalContext::default();
+    let mut decoder = super::resolved::input_context(Default::default());
     for row in 0..values.len() {
         let date = civil_cell(&dates, row)?;
         output.push(

@@ -408,7 +408,7 @@ impl InputProjection {
                     direct.as_deref_mut(),
                 )
             };
-            warnings.merge(&mut self.typed.columns.context.take_warnings());
+            self.typed.columns.take_warnings(warnings);
             let arrays = arrays?;
             let schema = crate::tiforth_bigint::observed_schema(&self.raw, &arrays);
             let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(rows.len()));
@@ -1570,7 +1570,7 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
         if let Some(arrow) = &mut self.arrow {
             arrow.clear();
         }
-        let mut warnings = self.plan.config.new_eval_warnings();
+        let mut warnings = self.plan.config.empty_warnings();
         for report in &mut self.reports {
             report.begin();
         }

@@ -321,7 +321,7 @@ impl BinaryInput {
     ) -> Self {
         Self {
             field,
-            ctx: EvalContext::new(config),
+            ctx: super::resolved::input_context(config),
         }
     }
 
