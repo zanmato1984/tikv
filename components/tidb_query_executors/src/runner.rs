@@ -472,7 +472,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     // the one the scan's EvalContext decodes TIMESTAMP values in
     // (`request_zone`). TiForth binds no stage of a fragment whose zone it
     // cannot represent exactly. A stage kept native by this refusal
-    // records K29, including a LIMIT that would forward the same page.
+    // records K35, including a LIMIT that would forward the same page.
     let mut refused = None;
     let statement = if operator_memory.is_some() {
         use crate::tiforth_resolved::{needs_time_zone, request_zone, settings_in_zone};
@@ -490,13 +490,13 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     } else {
         None
     };
-    // The route reason of a stage the refused zone kept native: K29, the
+    // The route reason of a stage the refused zone kept native: K35, the
     // request's time zone has no TiForth representation (distinct from K15,
     // a catalog decline of one expression).
     let refusal = |id: &str| {
         refused.as_ref().map(|decline| {
             crate::tiforth_resolved::record_decline(id, decline);
-            std::borrow::Cow::Borrowed("K29")
+            std::borrow::Cow::Borrowed("K35")
         })
     };
     let aggregate_quota = operator_memory;

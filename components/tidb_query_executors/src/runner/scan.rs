@@ -828,7 +828,7 @@ fn scan_quota_denial_reports_8001() {
 /// named zone and an offset-only zone route the TIMESTAMP reader through
 /// TiForth. A zone TiForth cannot hold exactly (an offset EvalConfig
 /// narrows, a name only TiKV's zone database still has) is never replaced:
-/// every stage stays native with K29 and returns the same response.
+/// every stage stays native with K35 and returns the same response.
 #[test]
 fn timestamp_routes_bind_only_in_a_zone_tiforth_holds() {
     let fields = fields();
@@ -861,7 +861,7 @@ fn timestamp_routes_bind_only_in_a_zone_tiforth_holds() {
             assert_eq!(trace.catalog_decline, None, "{id}");
         } else {
             assert_eq!(routes[1]["engine"], "native", "{id}");
-            assert_eq!(routes[1]["reason"], "K29", "{id}");
+            assert_eq!(routes[1]["reason"], "K35", "{id}");
             let decline = trace.catalog_decline.as_deref().unwrap_or_default();
             assert!(decline.contains("time zone"), "{id}: {decline}");
         }
@@ -886,7 +886,7 @@ fn timestamp_routes_bind_only_in_a_zone_tiforth_holds() {
                 assert_eq!(route["engine"], "tiforth", "{id}");
             } else {
                 assert_eq!(route["engine"], "native", "{id}");
-                assert_eq!(route["reason"], "K29", "{id}");
+                assert_eq!(route["reason"], "K35", "{id}");
             }
         }
     }
