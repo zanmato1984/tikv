@@ -635,7 +635,10 @@ impl Builder {
         }
         // Bind the entire descriptor before committing any of its pipes.
         // A refusal must leave the preceding fragment untouched.
-        let mut plans = Vec::new();
+        if conditions.is_empty() {
+            return Ok(Binding::Native("K28".into()));
+        }
+        let mut predicates = Vec::with_capacity(conditions.len());
         for condition in conditions {
             let inputs = match BoundInputs::bind(
                 std::slice::from_ref(condition),
@@ -648,22 +651,30 @@ impl Builder {
                 Binding::Native(reason) => return Ok(Binding::Native(reason)),
                 Binding::Bound(inputs) => inputs,
             };
+            predicates.push(inputs);
+        }
+        // Unistore selects one evaluation mode for the whole condition
+        // list. A later row-only call also governs earlier CAST warnings.
+        let mode = tiforth_host_binding::storage_filter_mode(
+            predicates.iter().flat_map(|inputs| &inputs.bound),
+        );
+        crate::tiforth_resolved::attempt(id);
+        for (i, mut inputs) in predicates.into_iter().enumerate() {
+            let root = inputs
+                .bound
+                .pop()
+                .expect("one bound condition")
+                .with_evaluation_mode(mode);
             let fields = BoundInputs::fields(&inputs.logical);
             let logical = inputs.logical_schema(&fields)?;
-            let plan = SelectionPlan::compile_local(&inputs.bound, logical).map_err(diagnostic)?;
+            let plan = SelectionPlan::compile_local(&[root], logical).map_err(diagnostic)?;
             let config = ExpressionConfig::default()
                 .context(inputs.statement())
                 .diagnostics(inputs.reporter());
             let pipe = SelectionPipe::from_bound(plan, self.memory.clone(), self.tasks.get())
                 .with_config(config)
                 .map_err(diagnostic)?;
-            plans.push((inputs, pipe, work(condition)));
-        }
-        if plans.is_empty() {
-            return Ok(Binding::Native("K28".into()));
-        }
-        crate::tiforth_resolved::attempt(id);
-        for (i, (inputs, pipe, work)) in plans.into_iter().enumerate() {
+            let work = work(&conditions[i]);
             let view = self.view(inputs.arrow, inputs.typed.slots().to_vec());
             let kind = Kind::Selection {
                 work,

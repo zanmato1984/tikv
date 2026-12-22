@@ -22,6 +22,8 @@ mod grouped;
 mod paging;
 #[path = "projection_controls.rs"]
 mod projection_controls;
+#[path = "selection_modes.rs"]
+mod selection_modes;
 
 pub(super) fn trace_detail(t: &Trace) -> Value {
     json!({"selection_fragments": t.selection_fragments, "ordered_inputs": t.ordered_inputs})

@@ -85,7 +85,7 @@ fn submit_page(
     submit_tasks(request, store, range, page, keys, enabled, 4)
 }
 
-fn submit_tasks(
+pub(super) fn submit_tasks(
     request: &DagRequest,
     store: &FixtureStorage,
     range: &KeyRange,
