@@ -79,7 +79,27 @@ fn compare(
             }
         }
     }
+    let closes = capture.take_records();
+    assert_eq!(closes.len(), pages.len());
+    for close in &closes {
+        assert_eq!(close["record"], "close");
+        assert_eq!(close["plan_id"], format!("{id}/{}", width - 1));
+        for (edge, pages) in [("imports", "import_pages"), ("exports", "export_pages")] {
+            assert_eq!(close[edge], u64::from(close[pages].as_u64().unwrap() > 0));
+        }
+    }
     let receipts = capture.take_boundary();
+    for (direction, field) in [("in", "import_pages"), ("out", "export_pages")] {
+        let converted = closes
+            .iter()
+            .map(|close| close[field].as_u64().unwrap())
+            .sum::<u64>();
+        assert_eq!(
+            converted,
+            receipts.iter().filter(|r| r.direction == direction).count() as u64,
+            "{id} {direction}"
+        );
+    }
     assert!(receipts.iter().all(|r| matches!(r.direction, "in" | "out")));
     for (direction, count) in [("in", ROWS as u64), ("out", expected)] {
         assert_eq!(
@@ -433,7 +453,12 @@ fn next_batch_delivers_the_rows_before_a_predicate_error() {
                 )
                 .unwrap();
         }
+        assert!(capture.take_records().is_empty());
         drop(tree);
+        let closed = capture.take_records();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0]["import_pages"], 1);
+        assert_eq!(closed[0]["export_pages"], u64::from(fault > 0));
         assert_eq!(quota.in_use(), 0);
         assert_eq!(watch.trace.lock().unwrap().child_demands, [128]);
         assert_eq!(batch.warnings.warning_cnt, 0);
@@ -475,6 +500,11 @@ fn limit_can_settle_only_an_error_after_the_rows_it_needs() {
             routes[1..].iter().all(|r| r["engine"] == "tiforth"),
             "{routes:?}"
         );
+        let closed = capture.take_records();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0]["plan_id"], format!("{id}/3"));
+        assert_eq!(closed[0]["import_pages"], 3);
+        assert_eq!(closed[0]["export_pages"], if count == 83 { 3 } else { 2 });
         assert_eq!(watch.trace.lock().unwrap().child_demands, [32, 64, 128]);
         assert_eq!(pages.len(), 1);
         if count == 83 {
@@ -492,6 +522,40 @@ fn limit_can_settle_only_an_error_after_the_rows_it_needs() {
                     .is_some_and(|s| s.starts_with("1690: "))
             );
         }
+    }
+}
+
+#[test]
+fn an_empty_scan_still_closes_the_open_pipeline() {
+    let id = "empty-close";
+    let (request, entries) = overflow(id, 0, 0, None);
+    let capture = RouteCapture::new(id.into(), "empty".into());
+    let result = run_pages(
+        &request,
+        &entries,
+        index_range(),
+        Budget::default(),
+        TiforthOptions {
+            quota: Some(Arc::new(MemoryQuota::new(64 << 20)).into()),
+            capture: Some(capture.clone()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(result.len(), 1);
+    assert!(result[0].error.is_none());
+    let records = capture.take_records();
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[3]["record"], "close");
+    assert_eq!(records[3]["plan_id"], "empty/2");
+    for field in [
+        "imports",
+        "exports",
+        "import_pages",
+        "export_pages",
+        "import_ns",
+        "export_ns",
+    ] {
+        assert_eq!(records[3][field], 0);
     }
 }
 

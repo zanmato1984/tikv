@@ -156,6 +156,8 @@ impl WriteBack {
 /// output order. The batch that carries them has one logical row per
 /// selected row and no TiKV columns.
 pub struct ArrowOutput {
+    #[cfg(any(test, feature = "testexport"))]
+    pub(crate) boundary: crate::runner::routes::boundary::Boundary,
     pub(crate) writer: WriteBack,
     /// The page column of each result slot. None is the identity.
     pub(crate) permutation: Option<Arc<[usize]>>,
@@ -166,6 +168,8 @@ impl ArrowOutput {
     pub(crate) fn new(writer: WriteBack) -> Self {
         Self {
             writer,
+            #[cfg(any(test, feature = "testexport"))]
+            boundary: Default::default(),
             permutation: None,
             pages: SmallVec::new(),
         }
@@ -216,6 +220,8 @@ impl ArrowOutput {
             return None;
         }
         Some(Self {
+            #[cfg(any(test, feature = "testexport"))]
+            boundary: self.boundary.clone(),
             writer: self.writer,
             permutation: self.permutation.clone(),
             pages: std::mem::take(&mut self.pages),

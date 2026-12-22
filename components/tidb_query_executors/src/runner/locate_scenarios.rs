@@ -272,7 +272,7 @@ fn run_ranges(
            "witness":{"kernel_conditions":kernel_conditions, "bind_attempts":bind_attempts,"core_rejection":rejection,"native":root.native,
                "opens":root.opens,"pages":root.pages,"finishes":root.finishes}});
     if let Some(capture) = capture {
-        result["executor_routes"] = json!(capture.take());
+        result["executor_routes"] = json!(capture.take_records());
     }
     result
 }

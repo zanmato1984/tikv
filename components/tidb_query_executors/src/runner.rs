@@ -63,6 +63,7 @@ struct IntermediateOutputChannel {
 pub const MAX_TIFORTH_TASKS: usize = crate::tiforth_stream::MAX_TASKS;
 
 pub(crate) mod routes;
+#[cfg(any(test, feature = "testexport"))]
 pub use routes::{BoundaryReceipt, RouteCapture};
 use routes::{Engine, Routes};
 
@@ -76,6 +77,7 @@ use crate::{
 pub struct TiforthOptions {
     /// The shared operator quota when enabled. None selects native execution.
     pub quota: Option<OperatorQuota>,
+    #[cfg(any(test, feature = "testexport"))]
     /// Request-local replay sink. Does not affect the routing decision.
     pub capture: Option<RouteCapture>,
     /// `server.end-point-tiforth-task-count`. A paged request, an ordered
@@ -104,6 +106,7 @@ impl Default for TiforthOptions {
     fn default() -> Self {
         Self {
             quota: None,
+            #[cfg(any(test, feature = "testexport"))]
             capture: None,
             task_count: NonZeroUsize::MIN,
         }
@@ -202,6 +205,7 @@ pub struct BatchExecutorsRunner<SS> {
     /// on the first of them.
     response_encoder: Option<ResponseEncoder>,
 
+    #[cfg(any(test, feature = "testexport"))]
     /// Receives the `out` boundary receipts.
     capture: Option<RouteCapture>,
 }
@@ -397,6 +401,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
         config,
         is_scanned_range_aware,
         memory.as_ref(),
+        #[cfg(any(test, feature = "testexport"))]
         tiforth.capture,
         tiforth.task_count,
         None,
@@ -416,7 +421,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
     config: Arc<EvalConfig>,
     is_scanned_range_aware: bool,
     operator_memory: Option<&OperatorMemory>,
-    capture: Option<RouteCapture>,
+    #[cfg(any(test, feature = "testexport"))] capture: Option<RouteCapture>,
     task_count: NonZeroUsize,
     deadline: Option<Deadline>,
     dag_zone: Option<(&str, i64)>,
@@ -431,9 +436,11 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
             .get_or_init(|| crate::tiforth_count::Budget::new(deadline))
             .clone()
     };
+    #[cfg(any(test, feature = "testexport"))]
     let scan_capture = capture.clone();
     let routes = Routes::new(
         operator_memory.is_some(),
+        #[cfg(any(test, feature = "testexport"))]
         capture.map(|capture| (capture, executor_descriptors.as_slice())),
     );
     // Resolve once before enabling direct decoding. Each stage, including
@@ -567,7 +574,11 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                         descriptor.get_desc(),
                         is_scanned_range_aware,
                         primary_prefix_column_ids,
-                        handle.sink(quota.host(), scan_capture.clone()),
+                        handle.sink(
+                            quota.host(),
+                            #[cfg(any(test, feature = "testexport"))]
+                            scan_capture.clone(),
+                        ),
                     )?
                     .collect_summary(summary_slot_index),
                 )
@@ -620,7 +631,11 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                         descriptor.get_unique(),
                         is_scanned_range_aware,
                         fill_extra_common_handles,
-                        handle.sink(quota.host(), scan_capture.clone()),
+                        handle.sink(
+                            quota.host(),
+                            #[cfg(any(test, feature = "testexport"))]
+                            scan_capture.clone(),
+                        ),
                     )?
                     .collect_summary(summary_slot_index),
                 )
@@ -952,7 +967,11 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                             Some(handle) => exec.read_direct(handle),
                             None => exec,
                         };
-                        Box::new(exec.collect_summary(summary_slot_index))
+                        {
+                            #[cfg(any(test, feature = "testexport"))]
+                            let exec = exec.with_boundary(routes.boundary(summary_slot_index));
+                            Box::new(exec.collect_summary(summary_slot_index))
+                        }
                     }
                     Binding::Native(reason) => {
                         engine = Engine::Native(reason);
@@ -1020,7 +1039,11 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                         Some(handle) => exec.read_direct(handle),
                         None => exec,
                     };
-                    Box::new(exec.collect_summary(summary_slot_index))
+                    {
+                        #[cfg(any(test, feature = "testexport"))]
+                        let exec = exec.with_boundary(routes.boundary(summary_slot_index));
+                        Box::new(exec.collect_summary(summary_slot_index))
+                    }
                 } else {
                     let grouped = match aggregate_quota.zip(statement.as_ref()) {
                         Some((quota, settings)) => {
@@ -1059,7 +1082,11 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                                 Some(handle) => exec.read_direct(handle),
                                 None => exec,
                             };
-                            Box::new(exec.collect_summary(summary_slot_index))
+                            {
+                                #[cfg(any(test, feature = "testexport"))]
+                                let exec = exec.with_boundary(routes.boundary(summary_slot_index));
+                                Box::new(exec.collect_summary(summary_slot_index))
+                            }
                         }
                         Binding::Native(reason) => {
                             engine = Engine::Native(reason);
@@ -1247,7 +1274,11 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                             Some(handle) => exec.read_direct(handle),
                             None => exec,
                         };
-                        Box::new(exec.collect_summary(summary_slot_index))
+                        {
+                            #[cfg(any(test, feature = "testexport"))]
+                            let exec = exec.with_boundary(routes.boundary(summary_slot_index));
+                            Box::new(exec.collect_summary(summary_slot_index))
+                        }
                     }
                     Binding::Native(reason) => {
                         engine = Engine::Native(reason);
@@ -1456,6 +1487,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         let config = Arc::new(config);
         let intermediate_output_descriptors = req.take_intermediate_output_channels();
         let operator_memory = tiforth.quota.map(OperatorMemory::from);
+        #[cfg(any(test, feature = "testexport"))]
         let capture = tiforth.capture.clone();
         let tree = build_executor_tree::<_, F>(
             req.take_executors().into(),
@@ -1477,6 +1509,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 || max_keys_read.is_some()
                 || paging_size_bytes.is_some(),
             operator_memory.as_ref(),
+            #[cfg(any(test, feature = "testexport"))]
             tiforth.capture,
             tiforth.task_count,
             Some(deadline),
@@ -1572,6 +1605,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             intermediate_channels,
             reserved_intermediate_results: None,
             response_encoder: None,
+            #[cfg(any(test, feature = "testexport"))]
             capture,
         })
     }
@@ -1952,7 +1986,11 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 rows
             ));
         }
-        let timer = tikv_util::time::Instant::now();
+        #[cfg(any(test, feature = "testexport"))]
+        let timer = self
+            .capture
+            .as_ref()
+            .map(|_| tikv_util::time::Instant::now());
         let schema = self.out_most_executor.schema();
         if self.response_encoder.is_none() {
             let encoder = ResponseEncoder::bind(schema, output, &self.output_offsets)?;
@@ -1960,13 +1998,17 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         }
         let encoder = self.response_encoder.as_ref().unwrap();
         let data = chunk.mut_rows_data();
+        #[cfg(any(test, feature = "testexport"))]
         let start = data.len();
+        #[cfg(any(test, feature = "testexport"))]
+        let _export = output.boundary.export(output.pages.len());
         if is_streaming || self.encode_type == EncodeType::TypeDefault {
             encoder.encode_default(output, schema, ctx, data)?;
         } else {
             encoder.encode_chunk(output, schema, ctx, data)?;
         }
-        if let Some(capture) = &self.capture {
+        #[cfg(any(test, feature = "testexport"))]
+        if let (Some(capture), Some(timer)) = (&self.capture, timer) {
             capture.record_boundary(BoundaryReceipt {
                 direction: "out",
                 ns: timer.saturating_elapsed().as_nanos() as u64,

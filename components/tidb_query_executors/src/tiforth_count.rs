@@ -155,6 +155,8 @@ impl CountPlan {
             declared_output,
             input,
             pull,
+            #[cfg(any(test, feature = "testexport"))]
+            boundary: Default::default(),
             direct: Default::default(),
             arrow: None,
             #[cfg(feature = "testexport")]
@@ -407,6 +409,8 @@ pub(crate) struct CountExec<Src> {
     input: Arc<Input>,
     pull: tiforth_pipeline::pull::BatchPull<HashAggError>,
     /// The key column the scan decodes for this COUNT.
+    #[cfg(any(test, feature = "testexport"))]
+    boundary: crate::runner::routes::boundary::Boundary,
     direct: crate::tiforth_direct::DirectColumns,
     /// The pages of this batch when the COUNT is the DAG root; the runner
     /// encodes each slot from its page column (`take_arrow_output`).
@@ -420,6 +424,15 @@ impl<Src> CountExec<Src> {
     pub(crate) fn direct_needs(&self) -> Vec<crate::tiforth_direct::Need> {
         let word = Field::new("key", DataType::Int64, true);
         vec![(self.key, Some(Arc::new(word)))]
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub(crate) fn with_boundary(
+        mut self,
+        boundary: crate::runner::routes::boundary::Boundary,
+    ) -> Self {
+        self.boundary = boundary;
+        self
     }
 
     pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectColumns) -> Self {
@@ -482,7 +495,14 @@ impl<Src: BatchExecutor> CountExec<Src> {
             let mut input = self.src.next_batch(BATCH_MAX_SIZE).await;
             *warnings = std::mem::take(&mut input.warnings);
             let page = self.direct.take(input.physical_columns.rows_len())?;
-            let last = self.input.supply(input, self.key, page)?;
+            let last = {
+                #[cfg(any(test, feature = "testexport"))]
+                let mut meter = self.boundary.input();
+                #[cfg(any(test, feature = "testexport"))]
+                let _interval =
+                    meter.interval(input.is_drained.is_ok() && !input.logical_rows.is_empty());
+                self.input.supply(input, self.key, page)?
+            };
             waiter.resume();
             if !last {
                 // Let the runner check the request deadline between scan
@@ -513,7 +533,11 @@ impl<Src: BatchExecutor> CountExec<Src> {
                         arrow.push(page);
                         LazyBatchColumnVec::empty()
                     }
-                    None => count_columns(&page)?,
+                    None => {
+                        #[cfg(any(test, feature = "testexport"))]
+                        let _export = self.boundary.export(1);
+                        count_columns(&page)?
+                    }
                 };
                 Ok((columns, BatchExecIsDrain::Remain))
             }
@@ -612,7 +636,12 @@ impl<Src: BatchExecutor> BatchExecutor for CountExec<Src> {
         true
     }
     fn take_arrow_output(&mut self) -> Option<ArrowOutput> {
-        self.arrow.as_mut().and_then(ArrowOutput::take)
+        let output = self.arrow.as_mut()?;
+        #[cfg(any(test, feature = "testexport"))]
+        {
+            output.boundary = self.boundary.clone();
+        }
+        output.take()
     }
 }
 

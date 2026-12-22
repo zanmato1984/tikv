@@ -90,6 +90,8 @@ impl Receipt {
 }
 
 struct SourceBatch {
+    #[cfg(any(test, feature = "testexport"))]
+    input_page: crate::runner::routes::boundary::InputPage,
     inputs: SourceColumns,
     fields: Arc<Schema>,
     memory: HostMemory,
@@ -149,6 +151,8 @@ impl SourceBatch {
         for &i in view.reads.as_deref().unwrap_or(slots) {
             if self.ready[i].is_none() {
                 let slot = self.inputs.slots[i];
+                #[cfg(any(test, feature = "testexport"))]
+                let _interval = self.input_page.interval(!active.is_empty());
                 self.inputs.activate(slot, active, self.direct.as_mut())?;
                 if self
                     .direct
@@ -766,6 +770,8 @@ impl Builder {
             routes.stream(node.summary.get_output_index(), node.tp, root);
         }
         Ok(Stream {
+            #[cfg(any(test, feature = "testexport"))]
+            boundary: routes.boundary(root),
             src,
             input,
             fragment,
@@ -786,6 +792,8 @@ impl Builder {
 }
 
 pub(crate) struct Stream<Src> {
+    #[cfg(any(test, feature = "testexport"))]
+    boundary: crate::runner::routes::boundary::Boundary,
     src: Src,
     input: Arc<Schema>,
     fields: Vec<FieldType>,
@@ -860,6 +868,8 @@ impl<Src: BatchExecutor> Stream<Src> {
             if let Some(arrow) = &mut self.arrow {
                 arrow.push_selected(batch);
             } else {
+                #[cfg(any(test, feature = "testexport"))]
+                let _export = self.boundary.export(1);
                 // Only a native consumer needs a dense TiKV column here.
                 let page = tiforth_operator::batch_rows::materialize(&batch, &self.memory)
                     .map_err(diagnostic)?;
@@ -903,6 +913,8 @@ impl<Src: BatchExecutor> Stream<Src> {
             std::borrow::Cow::Owned(sorted) => sorted,
         };
         *self.source.lock().unwrap() = Some(SourceBatch {
+            #[cfg(any(test, feature = "testexport"))]
+            input_page: self.boundary.input(),
             inputs: self.imports.take().expect("one source page in flight"),
             fields: self.input.clone(),
             memory: self.memory.clone(),
@@ -1122,6 +1134,10 @@ impl<Src: BatchExecutor> BatchExecutor for Stream<Src> {
     }
 
     fn take_arrow_output(&mut self) -> Option<ArrowOutput> {
+        #[cfg(any(test, feature = "testexport"))]
+        if let Some(output) = &mut self.arrow {
+            output.boundary = self.boundary.clone();
+        }
         self.arrow.take()
     }
 }

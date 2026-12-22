@@ -67,9 +67,10 @@ use tiforth_types::{
 };
 use tipb::FieldType;
 
+#[cfg(any(test, feature = "testexport"))]
+use crate::runner::{BoundaryReceipt, RouteCapture};
 use crate::{
     interface::BatchExecuteResult,
-    runner::{BoundaryReceipt, RouteCapture},
     tiforth_direct::{DirectColumns, DirectPage, Part},
     tiforth_field::TIKV_CARRIERS,
 };
@@ -622,6 +623,7 @@ pub(crate) struct ScanSink {
     spare: StagingPool,
     handle: DirectColumns,
     memory: HostMemory,
+    #[cfg(any(test, feature = "testexport"))]
     capture: Option<RouteCapture>,
     /// The claimed slots, read from the handle at the first page.
     slots: Option<Vec<Option<Slot>>>,
@@ -632,11 +634,12 @@ impl ScanSink {
     pub(crate) fn new(
         handle: DirectColumns,
         memory: HostMemory,
-        capture: Option<RouteCapture>,
+        #[cfg(any(test, feature = "testexport"))] capture: Option<RouteCapture>,
     ) -> Self {
         Self {
             handle,
             memory,
+            #[cfg(any(test, feature = "testexport"))]
             capture,
             slots: None,
             spare: Arc::default(),
@@ -778,7 +781,10 @@ impl ArrowSink for ScanSink {
             slots: pending,
             part_limit: self.part_limit,
             memory: self.memory.clone(),
+            #[cfg(any(test, feature = "testexport"))]
             capture: self.capture.clone(),
+            rows,
+            #[cfg(any(test, feature = "testexport"))]
             receipt: BoundaryReceipt {
                 direction: "in",
                 rows: rows as u64,
@@ -810,7 +816,10 @@ pub(crate) struct Demand {
     slots: Vec<Option<Slot>>,
     part_limit: usize,
     memory: HostMemory,
+    #[cfg(any(test, feature = "testexport"))]
     capture: Option<RouteCapture>,
+    rows: usize,
+    #[cfg(any(test, feature = "testexport"))]
     receipt: BoundaryReceipt,
     #[cfg(test)]
     pub(crate) decoded: Vec<(usize, usize)>,
@@ -821,6 +830,7 @@ impl Drop for Demand {
         if let Some(pool) = &self.spare {
             *pool.lock().unwrap() = Some(std::mem::take(&mut self.slots));
         }
+        #[cfg(any(test, feature = "testexport"))]
         if self.receipt.rows != 0 {
             if let Some(capture) = &self.capture {
                 capture.record_boundary(self.receipt);
@@ -856,7 +866,7 @@ impl Demand {
             return Ok(None);
         };
         let slot = slot.as_mut().unwrap();
-        let rows = self.receipt.rows as usize;
+        let rows = self.rows;
         if slot.staged.len() < rows {
             return Err(other_err!("TiForth scan: incomplete column {}", index));
         }
@@ -869,22 +879,33 @@ impl Demand {
             }
             slot.staged.tags[row] |= LIVE;
         }
+        #[cfg(any(test, feature = "testexport"))]
         let mut bytes = 0;
         for row in 0..rows {
             if slot.staged.tags[row] & LIVE == 0 {
                 slot.staged.tags[row] = NULL;
             } else {
                 slot.staged.tags[row] &= !LIVE;
-                let (start, end) = slot.staged.span(row);
-                bytes += (end - start) as u64;
+                #[cfg(any(test, feature = "testexport"))]
+                {
+                    let (start, end) = slot.staged.span(row);
+                    bytes += (end - start) as u64;
+                }
                 #[cfg(test)]
                 self.decoded.push((index, row));
             }
         }
-        let timer = tikv_util::time::Instant::now();
+        #[cfg(any(test, feature = "testexport"))]
+        let timer = self
+            .capture
+            .as_ref()
+            .map(|_| tikv_util::time::Instant::now());
         let converted = convert(slot, rows, ctx, &self.memory, self.part_limit);
-        self.receipt.ns += timer.saturating_elapsed().as_nanos() as u64;
-        self.receipt.bytes += bytes;
+        #[cfg(any(test, feature = "testexport"))]
+        if let Some(timer) = timer {
+            self.receipt.ns += timer.saturating_elapsed().as_nanos() as u64;
+            self.receipt.bytes += bytes;
+        }
         match converted {
             Ok((column, None)) => Ok(Some(column)),
             Ok((_, Some((_, error)))) | Err(error) => {

@@ -92,6 +92,7 @@ pub struct Endpoint<E: Engine> {
     memory_quota: Arc<MemoryQuota>,
     tiforth_memory_quota: tidb_query_executors::runner::OperatorQuota,
     enable_tiforth: bool,
+    #[cfg(feature = "testexport")]
     route_capture: Option<tidb_query_executors::runner::RouteCapture>,
     tiforth_task_count: std::num::NonZeroUsize,
 
@@ -156,6 +157,7 @@ fn semaphore_group_for_req_tp(tp: i64) -> SemaphoreGroup {
 impl<E: Engine> tikv_util::AssertSend for Endpoint<E> {}
 
 impl<E: Engine> Endpoint<E> {
+    #[cfg(feature = "testexport")]
     /// Attach a statement-local recorder to this handle only. A replay can
     /// clone the endpoint per request while sharing the read pool and quota.
     pub fn with_route_capture(
@@ -249,6 +251,7 @@ impl<E: Engine> Endpoint<E> {
             memory_quota,
             tiforth_memory_quota: tiforth_memory_quota.into(),
             enable_tiforth: cfg.end_point_enable_tiforth,
+            #[cfg(feature = "testexport")]
             route_capture: None,
             // Config validation keeps the count within 1..=MAX_TIFORTH_TASKS.
             tiforth_task_count: std::num::NonZeroUsize::new(cfg.end_point_tiforth_task_count)
@@ -378,6 +381,7 @@ impl<E: Engine> Endpoint<E> {
                     quota: self
                         .enable_tiforth
                         .then(|| self.tiforth_memory_quota.clone()),
+                    #[cfg(feature = "testexport")]
                     capture: self.route_capture.clone(),
                     task_count: self.tiforth_task_count,
                 };
