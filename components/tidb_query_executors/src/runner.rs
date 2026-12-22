@@ -958,20 +958,14 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                                 .opens
                                 .push(if scalar { "scalar_agg" } else { "ordered_agg" }.into());
                         }
-                        let exec = plan.build(executor, id);
+                        stream = Some(crate::tiforth_stream::linear::Builder::after_blocker(
+                            summary_slot_index,
+                            stage_tp,
+                            plan,
+                            id,
+                        ));
                         direct_stage = true;
-                        let exec = match chain
-                            .as_mut()
-                            .and_then(|c| c.replace(exec.direct_needs(), false))
-                        {
-                            Some(handle) => exec.read_direct(handle),
-                            None => exec,
-                        };
-                        {
-                            #[cfg(any(test, feature = "testexport"))]
-                            let exec = exec.with_boundary(routes.boundary(summary_slot_index));
-                            Box::new(exec.collect_summary(summary_slot_index))
-                        }
+                        executor
                     }
                     Binding::Native(reason) => {
                         engine = Engine::Native(reason);
@@ -1071,20 +1065,14 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                             {
                                 watch.lock().unwrap().opens.push("hash_agg".into());
                             }
-                            let exec = plan.build(executor, ed.get_executor_id());
+                            stream = Some(crate::tiforth_stream::linear::Builder::after_blocker(
+                                summary_slot_index,
+                                stage_tp,
+                                plan,
+                                ed.get_executor_id(),
+                            ));
                             direct_stage = true;
-                            let exec = match chain
-                                .as_mut()
-                                .and_then(|c| c.replace(exec.direct_needs(), false))
-                            {
-                                Some(handle) => exec.read_direct(handle),
-                                None => exec,
-                            };
-                            {
-                                #[cfg(any(test, feature = "testexport"))]
-                                let exec = exec.with_boundary(routes.boundary(summary_slot_index));
-                                Box::new(exec.collect_summary(summary_slot_index))
-                            }
+                            executor
                         }
                         Binding::Native(reason) => {
                             engine = Engine::Native(reason);
@@ -1263,20 +1251,14 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                         {
                             watch.lock().unwrap().opens.push("top_n".into());
                         }
-                        let exec = plan.build(executor, ed.get_executor_id());
+                        stream = Some(crate::tiforth_stream::linear::Builder::after_blocker(
+                            summary_slot_index,
+                            stage_tp,
+                            plan,
+                            ed.get_executor_id(),
+                        ));
                         direct_stage = true;
-                        let exec = match chain
-                            .as_mut()
-                            .and_then(|c| c.replace(exec.direct_needs(), false))
-                        {
-                            Some(handle) => exec.read_direct(handle),
-                            None => exec,
-                        };
-                        {
-                            #[cfg(any(test, feature = "testexport"))]
-                            let exec = exec.with_boundary(routes.boundary(summary_slot_index));
-                            Box::new(exec.collect_summary(summary_slot_index))
-                        }
+                        executor
                     }
                     Binding::Native(reason) => {
                         engine = Engine::Native(reason);

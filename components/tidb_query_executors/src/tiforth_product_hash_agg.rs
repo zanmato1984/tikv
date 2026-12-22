@@ -363,20 +363,14 @@ async fn first_demand(input: &Input) -> Result<(), Error> {
     .await
 }
 
-pub(super) async fn prepare_breaker(
-    sink: SharedSinkOp<Types>,
-    input: Arc<Input>,
-) -> Result<Channels, Error> {
-    prepare_projected(sink, input, vec![]).await
-}
-
 pub(super) async fn prepare_projected(
     sink: SharedSinkOp<Types>,
     input: Arc<Input>,
     pipes: Vec<SharedPipeOp<Types>>,
+    result_pipes: Vec<SharedPipeOp<Types>>,
 ) -> Result<Channels, Error> {
     let budget = input.budget.clone();
-    prepare_with(sink, input, pipes, vec![], move |group| {
+    prepare_with(sink, input, pipes, result_pipes, move |group| {
         run(group, budget.clone())
     })
     .await
