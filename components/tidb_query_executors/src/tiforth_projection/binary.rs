@@ -140,10 +140,9 @@ impl Shape {
                 node: OperandNode::Column,
             },
         ];
-        let sig = format!("{:?}", call.get_sig());
         let call = crate::tiforth_resolved::bind_call(
             &WireCall {
-                sig: &sig,
+                sig: crate::tiforth_resolved::scalar_sig(call),
                 result: wire(call.get_field_type()),
                 arguments: &operands,
                 metadata: CallMetadata::Raw(call.get_val()),

@@ -200,7 +200,7 @@ mod tests {
         .unwrap();
         let bound = crate::tiforth_resolved::bind_call(
             &WireCall {
-                sig: "Locate2Args",
+                sig: tiforth_host_binding::ScalarSig::LOCATE2_ARGS,
                 result: crate::tiforth_field::wire(&result),
                 arguments: &operands,
                 metadata: CallMetadata::NONE,

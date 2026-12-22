@@ -45,7 +45,7 @@ use crate::{
     tiforth_bigint::{column_slot, input_column, integer_type},
     tiforth_field::wire,
     tiforth_projection::resolved::SELECTION_BATCH_ROWS,
-    tiforth_resolved::operand_node,
+    tiforth_resolved::node_kind,
     tiforth_stream::Fragment,
 };
 
@@ -325,7 +325,6 @@ impl<'a> IntegerPredicate<'a> {
             self.inputs[1].bind(1, logical)?,
         ];
         let condition = self.condition;
-        let sig = format!("{:?}", condition.get_sig());
         // Both operands are columns or integer literals: no nested call.
         let operands: Vec<_> = condition
             .get_children()
@@ -336,12 +335,12 @@ impl<'a> IntegerPredicate<'a> {
                 // A BIGINT column or integer literal.
                 layout: PhysicalLayout::Default,
                 declared: wire(child.get_field_type()),
-                node: operand_node(child, ""),
+                node: node_kind(child).operand(),
             })
             .collect();
         let function = crate::tiforth_resolved::bind_call(
             &WireCall {
-                sig: &sig,
+                sig: crate::tiforth_resolved::scalar_sig(condition),
                 result: wire(condition.get_field_type()),
                 arguments: &operands,
                 metadata: CallMetadata::Raw(condition.get_val()),

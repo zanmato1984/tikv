@@ -29,6 +29,7 @@ use crate::{
     tiforth_field::wire,
 };
 
+#[cfg(feature = "testexport")]
 const SIGNATURES: [&str; 2] = ["Locate2Args", "Locate3Args"];
 
 fn operands(call: &Expr, signature: ScalarFuncSig, count: usize) -> Option<&[Expr]> {
@@ -55,14 +56,13 @@ fn start_type(field: &FieldType) -> Option<SqlType> {
 
 /// Bind one LOCATE call of the pair as the plan states it.
 fn bind_locate(
-    sig: &str,
     call: &Expr,
     arguments: &[WireOperand<'_>],
     statement: &StatementSettings,
 ) -> Option<BoundCall> {
     crate::tiforth_resolved::bind_call(
         &WireCall {
-            sig,
+            sig: crate::tiforth_resolved::scalar_sig(call),
             result: wire(call.get_field_type()),
             arguments,
             metadata: CallMetadata::Raw(call.get_val()),
@@ -138,8 +138,8 @@ pub(crate) fn bind_dual_locate(
         node: OperandNode::Column,
     });
     let calls = [
-        bind_locate(SIGNATURES[0], two, &wire_arguments[..2], statement)?,
-        bind_locate(SIGNATURES[1], three, &wire_arguments, statement)?,
+        bind_locate(two, &wire_arguments[..2], statement)?,
+        bind_locate(three, &wire_arguments, statement)?,
     ];
     if calls.iter().any(|call| !call.supports_batch()) {
         return None;

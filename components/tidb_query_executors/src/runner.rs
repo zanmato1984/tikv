@@ -453,24 +453,25 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
         });
     // Resolve once before enabling direct decoding. Each stage, including
     // ordered aggregation, must see the same request snapshot.
-    let statement =
-        if operator_memory.is_some() {
-            use crate::tiforth_resolved::{needs_time_zone, request_settings, statement_settings};
-            let settings = if executor_descriptors.iter().any(needs_time_zone) {
-                match dag_zone {
-                    Some((name, offset)) => request_settings(&config, name, offset),
-                    None => statement_settings(&config),
-                }
-            } else {
-                // Still validate statement flags. No key or call reads the zone.
-                request_settings(&config, "", 0)
-            };
-            Some(settings.map_err(|reason| {
-                tidb_query_common::error::EvaluateError::Other(reason.to_string())
-            })?)
+    let (statement, refused) = if operator_memory.is_some() {
+        use crate::tiforth_resolved::{inspect_wire, request_settings, statement_settings};
+        let (temporal, refused) = inspect_wire(&executor_descriptors);
+        let settings = if temporal {
+            match dag_zone {
+                Some((name, offset)) => request_settings(&config, name, offset),
+                None => statement_settings(&config),
+            }
         } else {
-            None
+            // Still validate statement flags. No key or call reads the zone.
+            request_settings(&config, "", 0)
         };
+        let settings = settings
+            .map_err(|reason| tidb_query_common::error::EvaluateError::Other(reason.to_string()))?;
+        (Some(settings), refused)
+    } else {
+        (None, Vec::new())
+    };
+    let mut refused = refused.into_iter().peekable();
     let aggregate_quota = operator_memory;
     let linear_table = executor_descriptors.first().is_some_and(|scan| {
         scan.get_tp() == ExecType::TypeTableScan
@@ -643,6 +644,9 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     let mut children = vec![];
     for item in executor_descriptors.enumerate() {
         summary_slot_index += 1;
+        let unknown = refused
+            .next_if(|(slot, _)| *slot == summary_slot_index)
+            .map(|(_, id)| id);
         if summary_slot_index != next_parent_index {
             if children.is_empty() {
                 children.reserve(next_parent_index - summary_slot_index);
@@ -652,6 +656,10 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
         }
 
         let mut ed = item.1;
+        // Decline this executor before any specialized or general binder
+        // can mistake an unknown enum for a default. Let the native
+        // constructor report its own error, without recording a false open.
+        let statement = statement.as_ref().filter(|_| unknown.is_none());
         let prepared_aggregate = |ordered| {
             if summary_slot_index + 1 != executors_len || aggregate_input != Some(ordered) {
                 return None;
@@ -661,7 +669,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                 ed.get_aggregation(),
                 executor.schema(),
                 config.clone(),
-                statement.as_ref()?,
+                statement?,
                 ordered,
                 tasks,
             )?;
@@ -693,18 +701,17 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
 
                 // One or two ordered integer comparisons first, then the
                 // general typed predicates through the catalog.
-                let integer =
-                    expression_quota
-                        .zip(statement.as_ref())
-                        .and_then(|(quota, statement)| {
-                            crate::tiforth_selection::Plan::bind_request(
-                                ed.get_selection(),
-                                executor.schema(),
-                                quota.clone(),
-                                statement,
-                            )
-                        });
-                let typed = match (&integer, expression_quota.zip(statement.as_ref())) {
+                let integer = expression_quota
+                    .zip(statement)
+                    .and_then(|(quota, statement)| {
+                        crate::tiforth_selection::Plan::bind_request(
+                            ed.get_selection(),
+                            executor.schema(),
+                            quota.clone(),
+                            statement,
+                        )
+                    });
+                let typed = match (&integer, expression_quota.zip(statement)) {
                     (None, Some((quota, settings))) => {
                         let desc = ed.get_selection();
                         let binding = if desc.has_child() || !desc.get_rpn_conditions().is_empty() {
@@ -762,7 +769,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     Box::new(exec.collect_summary(summary_slot_index))
                 } else {
                     // A supported native Selection owns its fallback binding.
-                    if let (Some(_), Some(statement)) = (expression_quota, &statement) {
+                    if let (Some(_), Some(statement)) = (expression_quota, statement) {
                         if BatchSelectionExecutor::check_supported(ed.get_selection()).is_err() {
                             for expr in ed.get_selection().get_conditions() {
                                 crate::tiforth_bigint::check_integer_call(
@@ -792,7 +799,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                 EXECUTOR_COUNT_METRICS.batch_projection.inc();
                 let mut reason = "switch_off".into();
 
-                let plan = if let (Some(quota), Some(statement)) = (expression_quota, &statement) {
+                let plan = if let (Some(quota), Some(statement)) = (expression_quota, statement) {
                     if let Some(locate) = crate::tiforth_projection::BinaryLocate::inspect(
                         ed.get_projection(),
                         executor.schema(),
@@ -825,7 +832,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     .and_then(|stages| stages.get(&summary_slot_index))
                     .map(String::as_str)
                     .unwrap_or(observer_id);
-                let plan = match (plan, expression_quota.zip(statement.as_ref())) {
+                let plan = match (plan, expression_quota.zip(statement)) {
                     (None, Some((quota, settings))) => {
                         let desc = ed.get_projection();
                         let binding = if desc.has_child() || !desc.get_rpn_exprs().is_empty() {
@@ -877,7 +884,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     };
                     Box::new(exec.collect_summary(summary_slot_index))
                 } else {
-                    if let (Some(_), Some(statement)) = (expression_quota, &statement) {
+                    if let (Some(_), Some(statement)) = (expression_quota, statement) {
                         for expr in ed.get_projection().get_exprs() {
                             crate::tiforth_bigint::check_integer_call(
                                 expr,
@@ -946,7 +953,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                 // shapes (including paged COUNT) use the general HashAgg.
                 let count_shape =
                     crate::tiforth_count::CountPlan::one_word(aggregation, executor.schema());
-                let count = match unpaged_quota.zip(statement.as_ref()) {
+                let count = match unpaged_quota.zip(statement) {
                     Some((quota, settings)) if count_shape => {
                         crate::tiforth_count::CountPlan::bind_request(
                             aggregation,
@@ -978,7 +985,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     };
                     Box::new(exec.collect_summary(summary_slot_index))
                 } else {
-                    let grouped = match aggregate_quota.zip(statement.as_ref()) {
+                    let grouped = match aggregate_quota.zip(statement) {
                         Some((quota, settings)) => {
                             crate::tiforth_count::BlockingPlan::bind_aggregate(
                                 aggregation,
@@ -1180,7 +1187,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             ExecType::TypeTopN => {
                 EXECUTOR_COUNT_METRICS.batch_top_n.inc();
 
-                let plan = match aggregate_quota.zip(statement.as_ref()) {
+                let plan = match aggregate_quota.zip(statement) {
                     Some((quota, settings)) if ed.get_top_n().get_partition_by().is_empty() => {
                         crate::tiforth_count::BlockingPlan::bind_top_n(
                             ed.get_top_n(),
@@ -1320,6 +1327,10 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
             }
         };
 
+        let engine = match (unknown, engine) {
+            (Some(id), Engine::Native(_)) => Engine::Unknown(id),
+            (_, engine) => engine,
+        };
         routes.open(summary_slot_index, stage_tp, engine);
         if !direct_stage {
             if let Some(chain) = &mut chain {

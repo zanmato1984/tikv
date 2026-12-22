@@ -587,7 +587,7 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
     type Node = &'a Expr;
     type Error = Error;
 
-    fn kind(&self, expr: &'a Expr) -> NodeKind<'_> {
+    fn kind(&self, expr: &'a Expr) -> NodeKind {
         node_kind(expr)
     }
 

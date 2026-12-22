@@ -264,6 +264,72 @@ fn routes_use_summary_slots_and_count_only_successful_opens() {
     }
 }
 
+#[test]
+fn unknown_wire_numbers_keep_native_results_and_only_record_successful_opens() {
+    let fields = fields();
+    let project_one = |expr: Expr, enabled: bool| {
+        let capture = RouteCapture::new("unknown:1".into(), "dag".into());
+        let (store, range) = storage(&fields);
+        let request = dag(vec![scan(&fields), project(vec![expr])], vec![0]);
+        let wire = request.write_to_bytes().unwrap();
+        let request = protobuf::parse_from_bytes(&wire).unwrap();
+        let result = BatchExecutorsRunner::from_request::<_, ApiV1>(
+            request,
+            vec![range],
+            store,
+            StubAccessor::none(),
+            Deadline::from_now(Duration::from_secs(300)),
+            1024,
+            false,
+            None,
+            None,
+            None,
+            Arc::new(QuotaLimiter::default()),
+            TiforthOptions {
+                quota: enabled.then(|| Arc::new(MemoryQuota::new(64 << 20))),
+                capture: Some(capture.clone()),
+                ..TiforthOptions::default()
+            },
+        )
+        .and_then(|mut runner| block_on(runner.handle_request()).map(|(response, _)| response))
+        .map_err(|error| error.to_string());
+        (result, capture.take())
+    };
+
+    // Without a recognized tp, native TiKV handles this operand as NULL.
+    let mut unknown = Expr::default();
+    unknown.set_field_type(field(FieldTypeTp::LongLong, 20, 0));
+    unknown.mut_unknown_fields().add_varint(1, (-7_i64) as u64);
+    let expr = call(ScalarFuncSig::PlusInt, column(1, &fields), unknown);
+    let (native, off) = project_one(expr.clone(), false);
+    let (candidate, on) = project_one(expr, true);
+    let (native, candidate) = (native.unwrap(), candidate.unwrap());
+    assert!(!native.has_error() && !candidate.has_error());
+    assert!(!native.get_chunks().is_empty());
+    assert_eq!(candidate.get_chunks(), native.get_chunks());
+    assert_eq!(candidate.get_warning_count(), native.get_warning_count());
+    assert_eq!(candidate.get_warnings(), native.get_warnings());
+    assert_eq!(off.len(), 2);
+    assert_eq!(off[1]["reason"], "switch_off");
+    assert!(off[1].get("cause").is_none());
+    assert_eq!(on.len(), 2);
+    assert_eq!(on[1]["engine"], "native");
+    assert_eq!(on[1]["reason"], "K36");
+    assert_eq!(on[1]["cause"], "unknown_expr_type:-7");
+
+    // An unrecognized scalar decodes to Unspecified, which fails in the
+    // native constructor. There must be no Projection open to count.
+    let mut scalar = call(ScalarFuncSig::PlusInt, column(1, &fields), literal(1));
+    scalar.clear_sig();
+    scalar.mut_unknown_fields().add_varint(4, (-9_i64) as u64);
+    let (native, off) = project_one(scalar.clone(), false);
+    let (candidate, on) = project_one(scalar, true);
+    assert_eq!(candidate.unwrap_err(), native.unwrap_err());
+    for rows in [off, on] {
+        assert!(rows.iter().all(|row| row["operator"] != "TypeProjection"));
+    }
+}
+
 /// The decoded result rows and, through TiForth, the allocation observation.
 fn run(request: DagRequest, width: usize, tiforth: bool) -> (Vec<Vec<Datum>>, Option<Observation>) {
     run_with(request, width, tiforth, None)

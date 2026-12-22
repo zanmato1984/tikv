@@ -58,7 +58,7 @@ impl<'a> HostTree for Integers<'a> {
     /// Every refusal keeps the projection native.
     type Error = ();
 
-    fn kind(&self, expr: &'a Expr) -> NodeKind<'_> {
+    fn kind(&self, expr: &'a Expr) -> NodeKind {
         node_kind(expr)
     }
 

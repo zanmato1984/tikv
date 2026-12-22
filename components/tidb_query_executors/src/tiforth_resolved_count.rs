@@ -6,7 +6,9 @@ use tidb_query_datatype::{
     FieldTypeAccessor, FieldTypeFlag, FieldTypeTp, builder::FieldTypeBuilder,
 };
 use tiforth_functions::aggregate::{AggregateCall, CountArgument};
-use tiforth_host_binding::{AggregateArgument, AggregateBinding, WireAggregate, bind_aggregate};
+use tiforth_host_binding::{
+    AggregateArgument, AggregateBinding, ExprTypeId, WireAggregate, bind_aggregate,
+};
 use tiforth_operator::UnsupportedOperator;
 use tiforth_types::{SqlKind, SqlType};
 use tipb::{AggFunctionMode, Aggregation, Expr, ExprType, FieldType};
@@ -189,11 +191,10 @@ pub(super) fn bind(
         if expr.get_has_distinct() || !expr.get_order_by().is_empty() {
             return Err(reject("aggregate modifiers require another native carrier"));
         }
-        let name = format!("{:?}", expr.get_tp());
         let arguments: Vec<_> = expr.get_children().iter().map(aggregate_argument).collect();
         let binding = bind_aggregate(
             &WireAggregate {
-                name: &name,
+                tp: ExprTypeId::from_raw(expr.get_tp() as i32),
                 mode,
                 distinct: false,
                 arguments: &arguments,

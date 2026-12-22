@@ -7,7 +7,9 @@
 use codec::prelude::NumberEncoder;
 use tidb_query_datatype::{FieldTypeTp, builder::FieldTypeBuilder, expr::EvalConfig};
 use tiforth_functions::statement::StatementSettings;
-use tiforth_host_binding::{AggregateArgument, AggregateBinding, WireAggregate, bind_aggregate};
+use tiforth_host_binding::{
+    AggregateArgument, AggregateBinding, ExprTypeId, WireAggregate, bind_aggregate,
+};
 use tiforth_operator::{
     expression_program::ExpressionConfig,
     hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggProgress},
@@ -162,7 +164,7 @@ fn descriptor(
             result.ty.flen = tidb_query_datatype::MAX_DECIMAL_WIDTH as i32;
         }
         let wire = WireAggregate {
-            name: &format!("{:?}", def.get_tp()),
+            tp: ExprTypeId::from_raw(def.get_tp() as i32),
             mode: crate::tiforth_resolved::aggregate_mode(mode)
                 .ok_or_else(|| diagnostic("unsupported aggregate phase"))?,
             distinct: def.get_has_distinct(),

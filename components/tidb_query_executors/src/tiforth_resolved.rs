@@ -12,7 +12,7 @@ use tiforth_functions::{
     statement::StatementSettings,
 };
 use tiforth_host_binding::{
-    AggregateMode, ConstantKind, Decline, HostBinding, NodeKind, OperandNode, WireCall,
+    AggregateMode, ConstantKind, Decline, HostBinding, NodeKind, ScalarSig, WireCall,
     WireDagSettings, semantics::HostSemantics, settings_from_dag, settings_from_dag_in_zone,
 };
 use tiforth_operator::{UnsupportedOperator, expression_program::ProgramError};
@@ -33,7 +33,12 @@ pub(crate) enum LocalBindError {
 /// returns `InvalidJsonUnicode` for a lone surrogate escape; both reached the
 /// client as a TiForth kernel error instead of a JSON error. Decline until
 /// both are rendered.
-const UNRENDERABLE: &[&str] = &["JsonUnquoteSig"];
+fn unrenderable(sig: ScalarSig) -> Option<&'static str> {
+    match sig {
+        ScalarSig::JSON_UNQUOTE_SIG => Some("JsonUnquoteSig"),
+        _ => None,
+    }
+}
 
 /// TiKV's process-wide binding: the standard catalog, the Go row semantics
 /// and the declarations TiKV's data path carries.
@@ -54,7 +59,7 @@ pub(crate) fn bind_call(
     call: &WireCall<'_>,
     statement: &StatementSettings,
 ) -> Result<BoundCall, LocalBindError> {
-    if let Some(sig) = UNRENDERABLE.iter().find(|sig| **sig == call.sig) {
+    if let Some(sig) = unrenderable(call.sig) {
         return Err(LocalBindError::Unrenderable(sig));
     }
     let call = host_binding()
@@ -67,7 +72,7 @@ pub(crate) fn bind_call(
 }
 
 /// The first call under `expr`, operands first, whose failures TiKV cannot
-/// render ([`UNRENDERABLE`]): the shared tree walk binds the expression
+/// render ([`unrenderable`]): the shared tree walk binds the expression
 /// without [`bind_call`], so the walk's host checks it first.
 pub(crate) fn unrenderable_call(expr: &Expr) -> Option<&'static str> {
     if let Some(found) = expr.get_children().iter().find_map(unrenderable_call) {
@@ -76,31 +81,19 @@ pub(crate) fn unrenderable_call(expr: &Expr) -> Option<&'static str> {
     if expr.get_tp() != ExprType::ScalarFunc {
         return None;
     }
-    let sig = format!("{:?}", expr.get_sig());
-    UNRENDERABLE
-        .iter()
-        .copied()
-        .find(|unrenderable| *unrenderable == sig)
+    unrenderable(scalar_sig(expr))
 }
 
-/// What an operand is in the plan, as far as the shared binding reads it.
-/// `sig` is the operand's signature name when it is a call.
-pub(crate) fn operand_node<'a>(expr: &Expr, sig: &'a str) -> OperandNode<'a> {
-    match expr.get_tp() {
-        ExprType::ColumnRef => OperandNode::Column,
-        ExprType::ScalarFunc => OperandNode::Call(sig),
-        // Go serializes a KindBinaryLiteral constant as MysqlBit.
-        ExprType::MysqlBit => OperandNode::Constant(ConstantKind::BinaryLiteral),
-        _ => OperandNode::Constant(ConstantKind::Other),
-    }
+pub(crate) fn scalar_sig(expr: &Expr) -> ScalarSig {
+    ScalarSig::from_raw(expr.get_sig() as i32)
 }
 
 /// What a node is in the plan, as the shared tree walk
 /// ([`tiforth_host_binding::HostTree`]) reads it.
-pub(crate) fn node_kind(expr: &Expr) -> NodeKind<'static> {
+pub(crate) fn node_kind(expr: &Expr) -> NodeKind {
     match expr.get_tp() {
         ExprType::ColumnRef => NodeKind::Column,
-        ExprType::ScalarFunc => NodeKind::Call(format!("{:?}", expr.get_sig()).into()),
+        ExprType::ScalarFunc => NodeKind::Call(scalar_sig(expr)),
         // Go serializes a KindBinaryLiteral constant as MysqlBit.
         ExprType::MysqlBit => NodeKind::Constant(ConstantKind::BinaryLiteral),
         _ => NodeKind::Constant(ConstantKind::Other),
@@ -140,31 +133,82 @@ pub(crate) fn request_settings(
     }
 }
 
-/// A nested cast can need civil time even when its output is an integer.
-pub(crate) fn needs_time_zone(ed: &tipb::Executor) -> bool {
-    fn temporal(expr: &Expr) -> bool {
-        matches!(expr.get_field_type().get_tp(), 7 | 10 | 12 | 14 | 17 | 18)
-            || expr.get_sig() == tipb::ScalarFuncSig::CastTimeAsInt
-            || expr.get_children().iter().any(temporal)
-    }
-    use tipb::ExecType;
-    match ed.get_tp() {
-        ExecType::TypeSelection => ed.get_selection().get_conditions().iter().any(temporal),
-        ExecType::TypeProjection => ed.get_projection().get_exprs().iter().any(temporal),
-        ExecType::TypeTopN => ed
-            .get_top_n()
-            .get_order_by()
-            .iter()
-            .any(|by| temporal(by.get_expr())),
-        ExecType::TypeAggregation | ExecType::TypeStreamAgg => {
-            let agg = ed.get_aggregation();
-            agg.get_group_by()
-                .iter()
-                .chain(agg.get_agg_func())
-                .any(temporal)
+/// A number the pinned TiKV proto2 decoder rejected. This is a refusal
+/// reason only. Even a newer TiForth catalog must never dispatch on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnknownId {
+    Scalar(i32),
+    ExprType(i32),
+}
+
+impl std::fmt::Display for UnknownId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Scalar(raw) => write!(f, "unknown_scalar:{raw}"),
+            Self::ExprType(raw) => write!(f, "unknown_expr_type:{raw}"),
         }
-        _ => false,
     }
+}
+
+fn unknown_id(expr: &Expr) -> Option<UnknownId> {
+    // Native TiKV reads get_tp/get_sig. A known value (even explicit zero)
+    // wins in either wire order: proto2 stores unrecognized varints apart
+    // from the decoded enum, rather than overwriting it. An absent field
+    // without such a varint keeps its native default. A sig matters only
+    // on ScalarFunc. Field numbers refer to tipb Expr, not the enum values.
+    let raw = |field| {
+        let values = expr.get_unknown_fields().get(field)?;
+        values.varint.last().map(|&value| value as i32)
+    };
+    if !expr.has_tp() {
+        return raw(1).map(UnknownId::ExprType);
+    }
+    if expr.get_tp() == ExprType::ScalarFunc && !expr.has_sig() {
+        return raw(4).map(UnknownId::Scalar);
+    }
+    None
+}
+
+/// Use the request's existing time-zone walk for wire validation. Only a
+/// rejected executor needs an entry. The slot is its summary index, even
+/// if the request omits executor IDs or uses one for several operators.
+pub(crate) fn inspect_wire(executors: &[tipb::Executor]) -> (bool, Vec<(usize, UnknownId)>) {
+    use tipb::ExecType;
+    fn visit(expr: &Expr, temporal: &mut bool) -> Option<UnknownId> {
+        *temporal |= matches!(expr.get_field_type().get_tp(), 7 | 10 | 12 | 14 | 17 | 18)
+            || expr.get_sig() == tipb::ScalarFuncSig::CastTimeAsInt;
+        unknown_id(expr).or_else(|| {
+            expr.get_children()
+                .iter()
+                .find_map(|child| visit(child, temporal))
+        })
+    }
+    let mut temporal = false;
+    let mut refused = Vec::new();
+    for (slot, ed) in executors.iter().enumerate() {
+        let mut inspect = |expr: &Expr| visit(expr, &mut temporal);
+        let unknown = match ed.get_tp() {
+            ExecType::TypeSelection => ed.get_selection().get_conditions().iter().find_map(inspect),
+            ExecType::TypeProjection => ed.get_projection().get_exprs().iter().find_map(inspect),
+            ExecType::TypeTopN => ed
+                .get_top_n()
+                .get_order_by()
+                .iter()
+                .find_map(|by| inspect(by.get_expr())),
+            ExecType::TypeAggregation | ExecType::TypeStreamAgg => {
+                let agg = ed.get_aggregation();
+                agg.get_group_by()
+                    .iter()
+                    .chain(agg.get_agg_func())
+                    .find_map(inspect)
+            }
+            _ => None,
+        };
+        if let Some(id) = unknown {
+            refused.push((slot, id));
+        }
+    }
+    (temporal, refused)
 }
 
 /// tipb `AggFunctionMode` as the shared aggregate binding names it.
@@ -307,6 +351,70 @@ fn projection_quota_denial_keeps_its_diagnostic_without_relabeling_native_errors
         panic!("expected the native error");
     };
     assert!(cause.is::<Error>());
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use tipb::ScalarFuncSig;
+
+    use super::*;
+
+    fn parsed(bytes: &[u8]) -> Expr {
+        protobuf::parse_from_bytes(bytes).unwrap()
+    }
+
+    #[test]
+    fn known_proto2_enums_win_in_either_order_including_zero() {
+        let mut unknown = Expr::default();
+        unknown.mut_unknown_fields().add_varint(1, (-7_i64) as u64);
+        unknown.mut_unknown_fields().add_varint(4, (-9_i64) as u64);
+        let unknown = unknown.write_to_bytes().unwrap();
+        let mut known = Expr::default();
+        for (tp, sig) in [
+            (ExprType::Null, ScalarFuncSig::Unspecified),
+            (ExprType::ScalarFunc, ScalarFuncSig::Unspecified),
+            (ExprType::ScalarFunc, ScalarFuncSig::PlusInt),
+        ] {
+            known.set_tp(tp);
+            known.set_sig(sig);
+            let bytes = known.write_to_bytes().unwrap();
+            for wire in [[&unknown[..], &bytes[..]], [&bytes[..], &unknown[..]]] {
+                let expr = parsed(&wire.concat());
+                assert!(expr.has_tp() && expr.has_sig());
+                assert_eq!(expr.get_tp(), tp);
+                assert_eq!(scalar_sig(&expr).raw(), sig as i32);
+                assert_eq!(unknown_id(&expr), None);
+            }
+        }
+        assert_eq!(unknown_id(&parsed(&unknown)), Some(UnknownId::ExprType(-7)));
+        assert_eq!(unknown_id(&parsed(&[])), None);
+        assert!(protobuf::parse_from_bytes::<Expr>(&[0x20, 0x80]).is_err());
+    }
+
+    #[test]
+    fn unknown_signature_only_matters_on_calls_and_cannot_select_an_implementation() {
+        let mut expr = Expr::default();
+        expr.set_tp(ExprType::ScalarFunc);
+        assert_eq!(unknown_id(&expr), None);
+        expr.mut_unknown_fields().add_varint(4, (-9_i64) as u64);
+        let decoded = parsed(&expr.write_to_bytes().unwrap());
+        assert_eq!(unknown_id(&decoded), Some(UnknownId::Scalar(-9)));
+        assert_eq!(decoded.get_sig(), ScalarFuncSig::Unspecified);
+        assert_eq!(UnknownId::Scalar(-9).to_string(), "unknown_scalar:-9");
+        expr.set_tp(ExprType::Null);
+        assert_eq!(unknown_id(&parsed(&expr.write_to_bytes().unwrap())), None);
+
+        // Model a newer core which knows a number this decoder stored
+        // only in unknown_fields. It must remain a refusal.
+        let mut future = Expr::default();
+        future.set_tp(ExprType::ScalarFunc);
+        let known_to_core = ScalarSig::PLUS_INT.raw();
+        future
+            .mut_unknown_fields()
+            .add_varint(4, known_to_core as u64);
+        assert_eq!(unknown_id(&future), Some(UnknownId::Scalar(known_to_core)));
+        assert_eq!(scalar_sig(&future).raw(), 0);
+    }
 }
 
 #[cfg(test)]

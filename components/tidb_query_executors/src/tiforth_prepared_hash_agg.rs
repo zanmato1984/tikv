@@ -17,7 +17,9 @@ use tidb_query_expr::{RpnExpression, RpnExpressionBuilder};
 use tiforth_functions::aggregate::{
     AggregateCall, RealAggregate, RealAggregateInput, RealAggregateOutput,
 };
-use tiforth_host_binding::{AggregateArgument, AggregateBinding, WireAggregate, bind_aggregate};
+use tiforth_host_binding::{
+    AggregateArgument, AggregateBinding, ExprTypeId, WireAggregate, bind_aggregate,
+};
 use tiforth_memory::{BitmapLayout, ScalarLayout, SiteId};
 use tiforth_operator::hash_agg::{HashAggColumn, HashAggOutput};
 use tiforth_types::{
@@ -84,10 +86,9 @@ pub(super) fn bind_descriptor(
     groups: &[usize],
     div_precision_increment: u8,
 ) -> Option<AggregateCall> {
-    let name = format!("{:?}", definition.get_tp());
     let binding = bind_aggregate(
         &WireAggregate {
-            name: &name,
+            tp: ExprTypeId::from_raw(definition.get_tp() as i32),
             mode: crate::tiforth_resolved::aggregate_mode(definition.get_agg_func_mode())?,
             distinct: definition.get_has_distinct(),
             arguments: &[AggregateArgument::Column(argument)],

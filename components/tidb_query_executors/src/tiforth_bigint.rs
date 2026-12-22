@@ -166,7 +166,7 @@ pub(crate) fn check_integer_call(
 fn check_integer_operand(
     expr: &Expr,
     id: &str,
-    parent: Option<&str>,
+    parent: Option<tiforth_host_binding::ScalarSig>,
     statement: &tiforth_functions::statement::StatementSettings,
 ) -> Result<Option<tiforth_functions::scalar::ResultType>> {
     use tiforth_functions::scalar::ResultType;
@@ -176,7 +176,7 @@ fn check_integer_operand(
     use crate::{
         tiforth_field::wire,
         tiforth_resolved::{
-            attempt, bind_call, binding_error, decline_catalog_call, operand_node,
+            attempt, bind_call, binding_error, decline_catalog_call, node_kind, scalar_sig,
         },
     };
     let Some((sql_type, nullable)) = crate::tiforth_bigint::integer_type(expr.get_field_type())
@@ -186,35 +186,23 @@ fn check_integer_operand(
     if expr.get_tp() != ExprType::ScalarFunc {
         return Ok(Some(ResultType { sql_type, nullable }));
     }
-    let sig = format!("{:?}", expr.get_sig());
-    let mut args = Vec::with_capacity(expr.get_children().len());
+    let sig = scalar_sig(expr);
+    let mut operands = Vec::with_capacity(expr.get_children().len());
     for child in expr.get_children() {
-        let Some(operand) = check_integer_operand(child, id, Some(sig.as_str()), statement)? else {
+        let Some(bound) = check_integer_operand(child, id, Some(sig), statement)? else {
             return Ok(None);
         };
-        args.push(operand);
-    }
-    let child_sigs: Vec<_> = expr
-        .get_children()
-        .iter()
-        .map(|child| format!("{:?}", child.get_sig()))
-        .collect();
-    let operands: Vec<_> = expr
-        .get_children()
-        .iter()
-        .zip(args)
-        .zip(&child_sigs)
-        .map(|((child, bound), child_sig)| WireOperand {
+        operands.push(WireOperand {
             bound,
             // BIGINT operands: the default layout.
             layout: PhysicalLayout::Default,
             declared: wire(child.get_field_type()),
-            node: operand_node(child, child_sig),
-        })
-        .collect();
+            node: node_kind(child).operand(),
+        });
+    }
     attempt(id);
     let call = WireCall {
-        sig: &sig,
+        sig,
         result: wire(expr.get_field_type()),
         arguments: &operands,
         metadata: CallMetadata::Raw(expr.get_val()),
