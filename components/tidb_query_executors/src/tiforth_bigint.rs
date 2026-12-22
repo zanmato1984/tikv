@@ -63,7 +63,12 @@ pub(crate) fn column_slot(expr: &Expr, input: &[FieldType]) -> Option<usize> {
 /// NOT NULL fields that hold a stored NULL.
 pub(crate) fn observed_schema(declared: &Arc<Schema>, arrays: &[ArrayRef]) -> Arc<Schema> {
     let relax = |field: &Field, array: &ArrayRef| !field.is_nullable() && array.null_count() != 0;
-    if !declared.fields().iter().zip(arrays).any(|(f, a)| relax(f.as_ref(), a)) {
+    if !declared
+        .fields()
+        .iter()
+        .zip(arrays)
+        .any(|(f, a)| relax(f.as_ref(), a))
+    {
         return declared.clone();
     }
     let fields: Vec<_> = declared
@@ -78,7 +83,10 @@ pub(crate) fn observed_schema(declared: &Arc<Schema>, arrays: &[ArrayRef]) -> Ar
             }
         })
         .collect();
-    Arc::new(Schema::new_with_metadata(fields, declared.metadata().clone()))
+    Arc::new(Schema::new_with_metadata(
+        fields,
+        declared.metadata().clone(),
+    ))
 }
 
 /// Import an integer column at the declared storage of `field`. A raw
@@ -152,7 +160,10 @@ fn integer_column<T: IntegerWord>(
         }
     }
     let validity = validity.map(|v| arrow_buffer::NullBuffer::new(v.freeze()));
-    Ok(Arc::new(PrimitiveArray::<T>::new(values.freeze(), validity)))
+    Ok(Arc::new(PrimitiveArray::<T>::new(
+        values.freeze(),
+        validity,
+    )))
 }
 
 pub(crate) fn check_integer_call(

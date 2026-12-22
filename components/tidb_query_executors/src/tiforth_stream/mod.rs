@@ -25,7 +25,8 @@ use broken_pipeline::{
 use broken_pipeline_schedule::detail::SingleThreadResumer;
 use tiforth_pipeline::types::{Batch, Page, TiForthTypes};
 
-/// The most tasks a fragment compiles with (`server.end-point-tiforth-task-count`).
+/// The most tasks a fragment compiles with
+/// (`server.end-point-tiforth-task-count`).
 pub(crate) const MAX_TASKS: usize = 16;
 
 type Output = Result<OpOutput<Batch>, ArrowError>;
@@ -325,7 +326,9 @@ mod tests {
         let evaluated = tag.0.lock().unwrap().clone();
         assert_eq!(
             evaluated,
-            (0..10).map(|k| ((k % 4) as usize, k * 10)).collect::<Vec<_>>()
+            (0..10)
+                .map(|k| ((k % 4) as usize, k * 10))
+                .collect::<Vec<_>>()
         );
     }
 

@@ -41,9 +41,9 @@ mod stream_aggr_executor;
 mod table_scan_executor;
 mod tiforth_bigint;
 mod tiforth_count;
-mod tiforth_direct;
 #[cfg(feature = "testexport")]
 pub mod tiforth_count_test;
+mod tiforth_direct;
 // Every column declaration maps through this one module.
 mod tiforth_field;
 mod tiforth_limit;

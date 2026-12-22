@@ -158,7 +158,10 @@ impl<E: Engine> tikv_util::AssertSend for Endpoint<E> {}
 impl<E: Engine> Endpoint<E> {
     /// Attach a statement-local recorder to this handle only. A replay can
     /// clone the endpoint per request while sharing the read pool and quota.
-    pub fn with_route_capture(mut self, capture: tidb_query_executors::runner::RouteCapture) -> Self {
+    pub fn with_route_capture(
+        mut self,
+        capture: tidb_query_executors::runner::RouteCapture,
+    ) -> Self {
         self.route_capture = Some(capture);
         self
     }

@@ -119,7 +119,11 @@ impl ScanPages {
     }
 }
 
-fn page_fits(batch: &BatchExecuteResult, direct: Option<&DirectPage>, schema: &[FieldType]) -> bool {
+fn page_fits(
+    batch: &BatchExecuteResult,
+    direct: Option<&DirectPage>,
+    schema: &[FieldType],
+) -> bool {
     batch
         .physical_columns
         .as_slice()

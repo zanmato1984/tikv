@@ -107,10 +107,7 @@ impl Plan {
         _id: &str,
         tasks: NonZeroUsize,
     ) -> Result<ProjectionExec<Src>> {
-        debug_assert_eq!(
-            self.pipe.name(),
-            "projection"
-        );
+        debug_assert_eq!(self.pipe.name(), "projection");
         #[cfg(feature = "testexport")]
         let observer = crate::tiforth_projection_test::lookup(_id);
         #[cfg(feature = "testexport")]
@@ -168,9 +165,17 @@ impl<Src> ProjectionExec<Src> {
         } else if self.binary.is_some() {
             vec![(self.slots[0], None)]
         } else if self.dual_binary.is_some() {
-            vec![(self.slots[0], None), (self.slots[1], None), (self.slots[2], storage(2))]
+            vec![
+                (self.slots[0], None),
+                (self.slots[1], None),
+                (self.slots[2], storage(2)),
+            ]
         } else {
-            self.slots.iter().enumerate().map(|(i, &slot)| (slot, storage(i))).collect()
+            self.slots
+                .iter()
+                .enumerate()
+                .map(|(i, &slot)| (slot, storage(i)))
+                .collect()
         }
     }
 
@@ -180,10 +185,7 @@ impl<Src> ProjectionExec<Src> {
     }
 }
 
-fn integer_column(
-    len: usize,
-    values: impl Iterator<Item = Option<i64>>,
-) -> LazyBatchColumn {
+fn integer_column(len: usize, values: impl Iterator<Item = Option<i64>>) -> LazyBatchColumn {
     let mut output = ChunkedVecSized::with_capacity(len);
     for value in values {
         output.push(value);
@@ -272,12 +274,15 @@ pub(crate) fn output_columns(
                     VectorValue::Duration(native).into()
                 }
                 DataType::FixedSizeBinary(_) => {
-                    if !DecimalIntermediateLayout::from_arrow_field(field).map_err(diagnostic)?
+                    if !DecimalIntermediateLayout::from_arrow_field(field)
+                        .map_err(diagnostic)?
                         .is_some_and(|(layout, _)| layout == DecimalIntermediateLayout::Words)
                     {
                         return Err(diagnostic("unexpected working DECIMAL output"));
                     }
-                    let array = column.as_any().downcast_ref::<arrow_array::FixedSizeBinaryArray>()
+                    let array = column
+                        .as_any()
+                        .downcast_ref::<arrow_array::FixedSizeBinaryArray>()
                         .ok_or_else(|| diagnostic("unexpected working DECIMAL array"))?;
                     return column_values::write_decimal_intermediate(array);
                 }
@@ -298,7 +303,10 @@ pub(crate) fn output_columns(
                 }
                 DataType::Binary => {
                     let array = column.as_any().downcast_ref::<BinaryArray>().unwrap();
-                    if JsonEncoding::from_arrow_field(field).map_err(diagnostic)?.is_some() {
+                    if JsonEncoding::from_arrow_field(field)
+                        .map_err(diagnostic)?
+                        .is_some()
+                    {
                         return column_values::write_json(array);
                     }
                     let mut bytes =
@@ -382,7 +390,8 @@ impl<Src: BatchExecutor> ProjectionExec<Src> {
                     schema,
                     arrays,
                     &arrow_array::RecordBatchOptions::new().with_row_count(Some(rows.len())),
-                ).map_err(diagnostic)?,
+                )
+                .map_err(diagnostic)?,
             ))
         };
         let pushed = self.fragment.push(input, last);

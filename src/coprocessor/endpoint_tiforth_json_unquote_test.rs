@@ -22,7 +22,9 @@ fn tiforth_json_unquote_declines_to_native() {
     };
     use tidb_query_executors::tiforth_projection_test::{native_selections, observe};
     use tikv_util::config::ReadableSize;
-    use tipb::{ColumnInfo, EncodeType, ExecType, ExprType, FieldType, ScalarFuncSig, SelectResponse};
+    use tipb::{
+        ColumnInfo, EncodeType, ExecType, ExprType, FieldType, ScalarFuncSig, SelectResponse,
+    };
 
     use crate::storage::txn::tests::{must_commit, must_prewrite_put};
 
@@ -59,7 +61,13 @@ fn tiforth_json_unquote_declines_to_native() {
         node
     }
 
-    let mut handle = column(1, FieldTypeTp::LongLong, 20, BINARY, FieldTypeFlag::NOT_NULL.bits());
+    let mut handle = column(
+        1,
+        FieldTypeTp::LongLong,
+        20,
+        BINARY,
+        FieldTypeFlag::NOT_NULL.bits(),
+    );
     handle.set_pk_handle(true);
     let columns = vec![handle, column(2, FieldTypeTp::VarChar, 600, UTF8MB4_BIN, 0)];
     let handle_field = native_selections::field_type_from_column_info(&columns[0]);
@@ -67,7 +75,12 @@ fn tiforth_json_unquote_declines_to_native() {
     let mut unquote = Expr::default();
     unquote.set_tp(ExprType::ScalarFunc);
     unquote.set_sig(ScalarFuncSig::JsonUnquoteSig);
-    unquote.set_field_type(field(FieldTypeTp::VarString, FieldTypeFlag::BINARY.bits(), 600, -1));
+    unquote.set_field_type(field(
+        FieldTypeTp::VarString,
+        FieldTypeFlag::BINARY.bits(),
+        600,
+        -1,
+    ));
     unquote.set_children(vec![slot(1, &text_field)].into());
 
     // (label, a)
@@ -82,7 +95,12 @@ fn tiforth_json_unquote_declines_to_native() {
     let mut engine = TestEngineBuilder::new().build().unwrap();
     for (index, (_, value)) in inputs.iter().enumerate() {
         let key = encode_row_key(TABLE, index as i64 + 1);
-        let record = encode_row(&mut EvalContext::default(), vec![Datum::Bytes(value.to_vec())], &[2]).unwrap();
+        let record = encode_row(
+            &mut EvalContext::default(),
+            vec![Datum::Bytes(value.to_vec())],
+            &[2],
+        )
+        .unwrap();
         must_prewrite_put(&mut engine, &key, &record, &key, 10);
         must_commit(&mut engine, &key, 10, 20);
     }
@@ -114,7 +132,9 @@ fn tiforth_json_unquote_declines_to_native() {
             dag.set_encode_type(EncodeType::TypeDefault);
             dag.set_collect_execution_summaries(true);
             let mut request = coppb::Request::default();
-            request.mut_context().set_isolation_level(IsolationLevel::Si);
+            request
+                .mut_context()
+                .set_isolation_level(IsolationLevel::Si);
             request.set_tp(REQ_TYPE_DAG);
             request.set_start_ts(100);
             request.set_data(dag.write_to_bytes().unwrap());
@@ -138,7 +158,8 @@ fn tiforth_json_unquote_declines_to_native() {
                     Arc::new(QuotaLimiter::default()),
                     None,
                 );
-                let outer = block_on(endpoint.parse_and_handle_unary_request(request.clone(), None));
+                let outer =
+                    block_on(endpoint.parse_and_handle_unary_request(request.clone(), None));
                 let response: SelectResponse =
                     protobuf::parse_from_bytes(outer.get_data()).unwrap_or_default();
                 let rows: Vec<u8> = response
@@ -157,7 +178,11 @@ fn tiforth_json_unquote_declines_to_native() {
                 let trace = observed.trace.lock().unwrap();
                 eprintln!(
                     "JSONU_TIKV input={label} flags={flags} tiforth_switch={enabled} route={} native={} opens={} bind_attempts={} decline={:?} rows={} warnings={warnings:?} error=({}, {:?}) other={:?} region_error={}",
-                    if trace.opens.is_empty() { "native" } else { "tiforth" },
+                    if trace.opens.is_empty() {
+                        "native"
+                    } else {
+                        "tiforth"
+                    },
                     trace.native,
                     trace.opens.len(),
                     trace.bind_attempts,
@@ -188,7 +213,10 @@ fn tiforth_json_unquote_declines_to_native() {
                 ));
             }
             if responses[0] != responses[1] {
-                failures.push(format!("{label} flags {flags}: off {:?} on {:?}", responses[0], responses[1]));
+                failures.push(format!(
+                    "{label} flags {flags}: off {:?} on {:?}",
+                    responses[0], responses[1]
+                ));
             }
             // Valid inputs return their row; invalid ones fail natively.
             let valid = matches!(*label, "valid" | "unquoted");

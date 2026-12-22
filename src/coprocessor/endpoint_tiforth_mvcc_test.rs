@@ -2,15 +2,17 @@
 #[test]
 #[ignore = "needs the original physical records and legal Go SQL controls"]
 fn tiforth_original_mvcc_records() {
+    use std::{env, fs};
+
+    use serde_json::{Value, json};
+    use tidb_query_datatype::codec::datum;
+    use tidb_query_executors::tiforth_projection_test::native_selections;
+    use tikv_kv::SnapContext;
+
     use crate::storage::{
         mvcc::SnapshotReader,
         txn::tests::{must_commit, must_prewrite_put},
     };
-    use serde_json::{Value, json};
-    use std::{env, fs};
-    use tidb_query_datatype::codec::datum;
-    use tidb_query_executors::tiforth_projection_test::native_selections;
-    use tikv_kv::SnapContext;
 
     let definitions: Value = serde_json::from_slice(
         &fs::read(env::var_os("TIFORTH_PHYSICAL_REQUESTS").unwrap()).unwrap(),

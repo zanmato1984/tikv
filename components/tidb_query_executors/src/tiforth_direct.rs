@@ -23,7 +23,9 @@ use arrow_array::{Array, ArrayRef, PrimitiveArray};
 use arrow_buffer::NullBuffer;
 use arrow_schema::DataType;
 use tidb_query_common::Result;
-use tiforth_memory::{AdmittedBitmap, AdmittedScalars, BitmapLayout, HostMemory, ScalarLayout, SiteId};
+use tiforth_memory::{
+    AdmittedBitmap, AdmittedScalars, BitmapLayout, HostMemory, ScalarLayout, SiteId,
+};
 use tiforth_types::{IntegerStorage, IntegerWord};
 
 use crate::table_scan_executor::IntegerSink;
@@ -139,8 +141,12 @@ pub(crate) fn read(
     data_type: &DataType,
     memory: &HostMemory,
 ) -> Result<ArrayRef> {
-    let storage = IntegerStorage::from_data_type(data_type)
-        .ok_or_else(|| other_err!("TiForth direct integer input: {:?} is not an integer", data_type))?;
+    let storage = IntegerStorage::from_data_type(data_type).ok_or_else(|| {
+        other_err!(
+            "TiForth direct integer input: {:?} is not an integer",
+            data_type
+        )
+    })?;
     let identity = rows.len() == array.len() && rows.iter().enumerate().all(|(i, &r)| i == r);
     if identity && array.data_type() == data_type {
         return Ok(array.clone());
@@ -170,7 +176,10 @@ fn gather<S: IntegerWord, T: IntegerWord>(
     let words = source.values();
     for (i, (&row, dest)) in rows.iter().zip(values.as_mut_slice()).enumerate() {
         if row >= source.len() {
-            return Err(other_err!("TiForth direct integer input: row {} outside page", row));
+            return Err(other_err!(
+                "TiForth direct integer input: row {} outside page",
+                row
+            ));
         }
         if source.is_valid(row) {
             *dest = T::store(S::word(words[row]));
@@ -185,7 +194,10 @@ fn gather<S: IntegerWord, T: IntegerWord>(
         }
     }
     let validity = validity.map(|v| NullBuffer::new(v.freeze()));
-    Ok(Arc::new(PrimitiveArray::<T>::new(values.freeze(), validity)))
+    Ok(Arc::new(PrimitiveArray::<T>::new(
+        values.freeze(),
+        validity,
+    )))
 }
 
 /// Marks rows `0..valid` valid in a fresh bitmap.
@@ -286,7 +298,9 @@ impl IntegerSink for DirectSink {
                 .targets
                 .get()
                 .and_then(|t| t.get(index).copied().flatten())
-                .ok_or_else(|| other_err!("TiForth direct integer input: column {} not claimed", index))?;
+                .ok_or_else(|| {
+                    other_err!("TiForth direct integer input: column {} not claimed", index)
+                })?;
             let capacity = self.capacity.get();
             let column: Box<dyn Column> = tiforth_types::with_integer_storage!(storage, T => {
                 let values = ScalarLayout::<<T as arrow_array::ArrowPrimitiveType>::Native>::try_new(capacity, 0)
@@ -360,7 +374,8 @@ impl DirectChain {
     ) -> Option<DirectIntegers> {
         match (needs, &self.state) {
             (Some(needs), ChainState::Passing) => {
-                self.needs.extend(needs.into_iter().map(|(s, t)| (s, t, false)));
+                self.needs
+                    .extend(needs.into_iter().map(|(s, t)| (s, t, false)));
                 Some(self.handle.clone())
             }
             (None, ChainState::Passing) => {
@@ -384,7 +399,8 @@ impl DirectChain {
             // A later stage reads the replacing stage's output.
             ChainState::Replaced | ChainState::Broken => return None,
         }
-        self.needs.extend(needs.into_iter().map(|(s, t)| (s, t, count)));
+        self.needs
+            .extend(needs.into_iter().map(|(s, t)| (s, t, count)));
         self.state = ChainState::Replaced;
         Some(self.handle.clone())
     }

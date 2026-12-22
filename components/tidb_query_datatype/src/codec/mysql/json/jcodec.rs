@@ -244,7 +244,8 @@ pub trait JsonDecoder: NumberDecoder {
     /// Read the same wire frame while borrowing its original payload.
     fn read_json_ref(&mut self) -> Result<JsonRef<'_>> {
         let frame_len = |size: u64, prefix: usize| -> Result<usize> {
-            usize::try_from(size).ok()
+            usize::try_from(size)
+                .ok()
                 .and_then(|size| size.checked_add(prefix))
                 .ok_or_else(|| box_err!("BinaryJSON payload too large"))
         };
@@ -254,7 +255,9 @@ pub trait JsonDecoder: NumberDecoder {
         let tp: JsonType = self.read_u8()?.try_into()?;
         let value = match tp {
             JsonType::Object | JsonType::Array => {
-                let size = self.bytes().get(ELEMENT_COUNT_LEN..ELEMENT_COUNT_LEN + size_of::<u32>())
+                let size = self
+                    .bytes()
+                    .get(ELEMENT_COUNT_LEN..ELEMENT_COUNT_LEN + size_of::<u32>())
                     .ok_or_else(|| -> Error { box_err!("Missing BinaryJSON container size") })?;
                 self.read_bytes(NumberCodec::decode_u32_le(size) as usize)?
             }
@@ -268,7 +271,11 @@ pub trait JsonDecoder: NumberDecoder {
             JsonType::Opaque => {
                 let value = self.bytes();
                 // the first byte of opaque stores the MySQL type code
-                let (opaque_bytes_len, len_len) = NumberCodec::try_decode_var_u64(value.get(1..).ok_or_else(|| -> Error { box_err!("Missing BinaryJSON opaque type") })?)?;
+                let (opaque_bytes_len, len_len) = NumberCodec::try_decode_var_u64(
+                    value
+                        .get(1..)
+                        .ok_or_else(|| -> Error { box_err!("Missing BinaryJSON opaque type") })?,
+                )?;
                 self.read_bytes(frame_len(opaque_bytes_len, len_len + 1)?)?
             }
             JsonType::Date | JsonType::Datetime | JsonType::Timestamp => {
