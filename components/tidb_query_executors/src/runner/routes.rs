@@ -76,7 +76,6 @@ pub(super) enum Engine {
     PageForward { limit: u64, paging_size: u64 },
     Tiforth,
     Native(Cow<'static, str>),
-    Unknown(crate::tiforth_resolved::UnknownId),
 }
 
 impl Engine {
@@ -107,7 +106,6 @@ impl Routes {
     fn record(&self, slot: usize, tp: ExecType, engine: Engine, owner: Option<usize>) {
         let switch = if self.enabled { "on" } else { "off" };
         let mut forward = None;
-        let mut cause = None;
         let (name, reason) = match engine {
             Engine::Host => ("host", None),
             Engine::PageForward { limit, paging_size } => {
@@ -119,11 +117,6 @@ impl Routes {
             Engine::Tiforth => {
                 debug_assert!(self.enabled);
                 ("tiforth", None)
-            }
-            Engine::Unknown(id) => {
-                debug_assert!(self.enabled);
-                cause = Some(id);
-                ("native", Some("K36".into()))
             }
             Engine::Native(reason) => (
                 "native",
@@ -158,9 +151,6 @@ impl Routes {
             if let Some(code) = reason {
                 row["reason"] = Value::String(code.into_owned());
             }
-            if let Some(id) = cause {
-                row["cause"] = Value::String(id.to_string());
-            }
             capture.0.opens.lock().unwrap().push(row);
         } else {
             // A normal storage request has no replay case ID. Keep its
@@ -173,10 +163,6 @@ impl Routes {
                 tikv_util::debug!("DAG executor opened"; "host" => "tikv",
                     "plan_id" => %format_args!("{slot}/page-forward"), "operator" => ?tp,
                     "switch" => switch, "engine" => name, "limit" => limit, "paging_size" => paging_size);
-            } else if let Some(id) = cause {
-                tikv_util::debug!("DAG executor opened"; "host" => "tikv",
-                    "plan_id" => slot, "operator" => ?tp, "switch" => switch,
-                    "engine" => name, "reason" => "K36", "cause" => %id);
             } else if let Some(code) = reason {
                 tikv_util::debug!("DAG executor opened"; "host" => "tikv",
                     "plan_id" => slot, "operator" => ?tp, "switch" => switch,

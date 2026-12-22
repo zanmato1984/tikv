@@ -274,7 +274,7 @@ fn routes_use_summary_slots_and_count_only_successful_opens() {
 }
 
 #[test]
-fn unknown_wire_numbers_keep_native_results_and_only_record_successful_opens() {
+fn proto2_defaults_bind_null_and_reject_unspecified_like_native() {
     let fields = fields();
     let project_one = |expr: Expr, enabled: bool| {
         let capture = RouteCapture::new("unknown:1".into(), "dag".into());
@@ -322,9 +322,9 @@ fn unknown_wire_numbers_keep_native_results_and_only_record_successful_opens() {
     assert_eq!(off[1]["reason"], "switch_off");
     assert!(off[1].get("cause").is_none());
     assert_eq!(on.len(), 2);
-    assert_eq!(on[1]["engine"], "native");
-    assert_eq!(on[1]["reason"], "K36");
-    assert_eq!(on[1]["cause"], "unknown_expr_type:-7");
+    assert_eq!(on[1]["engine"], "tiforth", "{on:?}");
+    assert!(on.iter().all(|row| row["engine"] != "native"));
+    assert!(on[1].get("cause").is_none());
 
     // An unrecognized scalar decodes to Unspecified, which fails in the
     // native constructor. There must be no Projection open to count.

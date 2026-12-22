@@ -439,19 +439,16 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
     // (`request_zone`). TiForth binds no stage of a fragment whose zone it
     // cannot represent exactly. A stage kept native by this refusal
     // records K35, including a LIMIT that would forward the same page.
-    let mut rejected = Vec::new();
     let mut refused = None;
     let statement = if operator_memory.is_some() {
         use tiforth_functions::cast::CivilTimeZone;
 
-        use crate::tiforth_resolved::{inspect_wire, request_zone, settings_in_zone};
+        use crate::tiforth_resolved::{needs_time_zone, request_zone, settings_in_zone};
         // Validate flags even if the zone will prevent binding. Only a plan
         // that cannot observe the time zone can use the default below.
         let mut settings = settings_in_zone(&config, CivilTimeZone::UTC)
             .map_err(|reason| tidb_query_common::error::EvaluateError::Other(reason.to_string()))?;
-        let (temporal, unknown) = inspect_wire(&executor_descriptors);
-        rejected = unknown;
-        if temporal {
+        if executor_descriptors.iter().any(needs_time_zone) {
             match request_zone(&config, dag_zone) {
                 Ok(zone) => {
                     settings.time_zone = zone;
@@ -477,7 +474,6 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
             std::borrow::Cow::Borrowed("K35")
         })
     };
-    let mut rejected = rejected.into_iter().peekable();
     let aggregate_quota = operator_memory;
     let linear_table = executor_descriptors.first().is_some_and(|scan| {
         scan.get_tp() == ExecType::TypeTableScan
@@ -663,9 +659,6 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
     let mut children = vec![];
     for item in executor_descriptors.enumerate() {
         summary_slot_index += 1;
-        let unknown = rejected
-            .next_if(|(slot, _)| *slot == summary_slot_index)
-            .map(|(_, id)| id);
         if summary_slot_index != next_parent_index {
             if children.is_empty() {
                 children.reserve(next_parent_index - summary_slot_index);
@@ -675,10 +668,6 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
         }
 
         let mut ed = item.1;
-        // Decline this executor before any specialized or general binder
-        // can mistake an unknown enum for a default. Let the native
-        // constructor report its own error, without recording a false open.
-        let statement = statement.as_ref().filter(|_| unknown.is_none());
         // Bind adjacent streaming operators against their logical child.
         // A native refusal or a blocking operator closes the current segment.
         let streaming = matches!(
@@ -711,7 +700,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                 let mut reason = refusal(observer_id).unwrap_or_else(|| "switch_off".into());
 
                 let mut bound = false;
-                if let Some((quota, settings)) = expression_quota.zip(statement) {
+                if let Some((quota, settings)) = expression_quota.zip(statement.as_ref()) {
                     let desc = ed.get_selection();
                     let schema = stream
                         .as_ref()
@@ -760,7 +749,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                         executor = Box::new(plan.finish(executor, chain.as_mut(), &routes)?);
                     }
                     // A supported native Selection owns its fallback binding.
-                    if let (Some(_), Some(statement)) = (expression_quota, statement) {
+                    if let (Some(_), Some(statement)) = (expression_quota, &statement) {
                         if BatchSelectionExecutor::check_supported(ed.get_selection()).is_err() {
                             for expr in ed.get_selection().get_conditions() {
                                 crate::tiforth_bigint::check_integer_call(
@@ -793,7 +782,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                 let schema = stream
                     .as_ref()
                     .map_or_else(|| executor.schema(), |plan| plan.schema());
-                let plan = if let (Some(quota), Some(statement)) = (expression_quota, statement) {
+                let plan = if let (Some(quota), Some(statement)) = (expression_quota, &statement) {
                     if let Some(locate) = crate::tiforth_projection::BinaryLocate::inspect(
                         ed.get_projection(),
                         schema,
@@ -828,7 +817,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                 if let Some(code) = refusal(observer_id) {
                     reason = code;
                 }
-                let plan = match (plan, expression_quota.zip(statement)) {
+                let plan = match (plan, expression_quota.zip(statement.as_ref())) {
                     (None, Some((quota, settings))) => {
                         let desc = ed.get_projection();
                         let binding = if desc.has_child() || !desc.get_rpn_exprs().is_empty() {
@@ -888,7 +877,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                     if let Some(plan) = stream.take() {
                         executor = Box::new(plan.finish(executor, chain.as_mut(), &routes)?);
                     }
-                    if let (Some(_), Some(statement)) = (expression_quota, statement) {
+                    if let (Some(_), Some(statement)) = (expression_quota, &statement) {
                         for expr in ed.get_projection().get_exprs() {
                             crate::tiforth_bigint::check_integer_call(
                                 expr,
@@ -926,7 +915,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                     AggregateKind::Ordered
                 };
                 let id = ed.get_executor_id();
-                let binding = match aggregate_quota.zip(statement) {
+                let binding = match aggregate_quota.zip(statement.as_ref()) {
                     None => Binding::Native(refusal(id).unwrap_or_else(|| "switch_off".into())),
                     Some((quota, settings)) => BlockingPlan::bind_aggregate(
                         kind,
@@ -998,7 +987,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                 // shapes (including paged COUNT) use the general HashAgg.
                 let count_shape =
                     crate::tiforth_count::CountPlan::one_word(aggregation, executor.schema());
-                let count = match unpaged_quota.zip(statement) {
+                let count = match unpaged_quota.zip(statement.as_ref()) {
                     Some((quota, settings)) if count_shape => {
                         crate::tiforth_count::CountPlan::bind_request(
                             aggregation,
@@ -1030,7 +1019,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                     };
                     Box::new(exec.collect_summary(summary_slot_index))
                 } else {
-                    let grouped = match aggregate_quota.zip(statement) {
+                    let grouped = match aggregate_quota.zip(statement.as_ref()) {
                         Some((quota, settings)) => {
                             crate::tiforth_count::BlockingPlan::bind_aggregate(
                                 crate::tiforth_count::AggregateKind::Hash,
@@ -1216,7 +1205,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
             ExecType::TypeTopN => {
                 EXECUTOR_COUNT_METRICS.batch_top_n.inc();
 
-                let plan = match aggregate_quota.zip(statement) {
+                let plan = match aggregate_quota.zip(statement.as_ref()) {
                     Some((quota, settings)) if ed.get_top_n().get_partition_by().is_empty() => {
                         crate::tiforth_count::BlockingPlan::bind_top_n(
                             ed.get_top_n(),
@@ -1369,10 +1358,6 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
             }
         };
 
-        let engine = match (unknown, engine) {
-            (Some(id), Engine::Native(_)) => Engine::Unknown(id),
-            (_, engine) => engine,
-        };
         // The streaming builder records its slots only after BP accepts
         // the whole pipeline, when the root slot is known.
         if stream.is_none() {

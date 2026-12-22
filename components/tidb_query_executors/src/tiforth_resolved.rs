@@ -159,88 +159,37 @@ pub(crate) fn statement_settings(config: &EvalConfig) -> Result<StatementSetting
     settings_in_zone(config, request_zone(config, None)?)
 }
 
-/// A number the pinned TiKV proto2 decoder rejected. This is a refusal
-/// reason only. Even a newer TiForth catalog must never dispatch on it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UnknownId {
-    Scalar(i32),
-    ExprType(i32),
-}
-
-impl std::fmt::Display for UnknownId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Scalar(raw) => write!(f, "unknown_scalar:{raw}"),
-            Self::ExprType(raw) => write!(f, "unknown_expr_type:{raw}"),
-        }
+/// Whether the fragment reads or writes TIMESTAMP values, or reads the
+/// zone otherwise: a scan column, or a call, key or result that is civil
+/// time. A nested cast can need civil time even when its output is an
+/// integer.
+pub(crate) fn needs_time_zone(ed: &tipb::Executor) -> bool {
+    fn temporal(expr: &Expr) -> bool {
+        matches!(expr.get_field_type().get_tp(), 7 | 10 | 12 | 14 | 17 | 18)
+            || expr.get_sig() == tipb::ScalarFuncSig::CastTimeAsInt
+            || expr.get_children().iter().any(temporal)
     }
-}
-
-fn unknown_id(expr: &Expr) -> Option<UnknownId> {
-    // Native TiKV reads get_tp/get_sig. A known value (even explicit zero)
-    // wins in either wire order: proto2 stores unrecognized varints apart
-    // from the decoded enum, rather than overwriting it. An absent field
-    // without such a varint keeps its native default. A sig matters only
-    // on ScalarFunc. Field numbers refer to tipb Expr, not the enum values.
-    let raw = |field| {
-        let values = expr.get_unknown_fields().get(field)?;
-        values.varint.last().map(|&value| value as i32)
-    };
-    if !expr.has_tp() {
-        return raw(1).map(UnknownId::ExprType);
-    }
-    if expr.get_tp() == ExprType::ScalarFunc && !expr.has_sig() {
-        return raw(4).map(UnknownId::Scalar);
-    }
-    None
-}
-
-/// Use the request's existing time-zone walk for wire validation. Only a
-/// rejected executor needs an entry. The slot is its summary index, even
-/// if the request omits executor IDs or uses one for several operators.
-pub(crate) fn inspect_wire(executors: &[tipb::Executor]) -> (bool, Vec<(usize, UnknownId)>) {
     use tipb::ExecType;
-    fn visit(expr: &Expr, temporal: &mut bool) -> Option<UnknownId> {
-        *temporal |= matches!(expr.get_field_type().get_tp(), 7 | 10 | 12 | 14 | 17 | 18)
-            || expr.get_sig() == tipb::ScalarFuncSig::CastTimeAsInt;
-        unknown_id(expr).or_else(|| {
-            expr.get_children()
-                .iter()
-                .find_map(|child| visit(child, temporal))
-        })
-    }
     let timestamp = |columns: &[tipb::ColumnInfo]| columns.iter().any(|c| c.get_tp() == 7);
-    let mut temporal = false;
-    let mut refused = Vec::new();
-    for (slot, ed) in executors.iter().enumerate() {
-        temporal |= match ed.get_tp() {
-            ExecType::TypeTableScan => timestamp(ed.get_tbl_scan().get_columns()),
-            ExecType::TypeIndexScan => timestamp(ed.get_idx_scan().get_columns()),
-            _ => false,
-        };
-        let mut inspect = |expr: &Expr| visit(expr, &mut temporal);
-        let unknown = match ed.get_tp() {
-            ExecType::TypeSelection => ed.get_selection().get_conditions().iter().find_map(inspect),
-            ExecType::TypeProjection => ed.get_projection().get_exprs().iter().find_map(inspect),
-            ExecType::TypeTopN => ed
-                .get_top_n()
-                .get_order_by()
+    match ed.get_tp() {
+        ExecType::TypeTableScan => timestamp(ed.get_tbl_scan().get_columns()),
+        ExecType::TypeIndexScan => timestamp(ed.get_idx_scan().get_columns()),
+        ExecType::TypeSelection => ed.get_selection().get_conditions().iter().any(temporal),
+        ExecType::TypeProjection => ed.get_projection().get_exprs().iter().any(temporal),
+        ExecType::TypeTopN => ed
+            .get_top_n()
+            .get_order_by()
+            .iter()
+            .any(|by| temporal(by.get_expr())),
+        ExecType::TypeAggregation | ExecType::TypeStreamAgg => {
+            let agg = ed.get_aggregation();
+            agg.get_group_by()
                 .iter()
-                .find_map(|by| inspect(by.get_expr())),
-            ExecType::TypeAggregation | ExecType::TypeStreamAgg => {
-                let agg = ed.get_aggregation();
-                agg.get_group_by()
-                    .iter()
-                    .chain(agg.get_agg_func())
-                    .find_map(inspect)
-            }
-            _ => None,
-        };
-        if let Some(id) = unknown {
-            refused.push((slot, id));
+                .chain(agg.get_agg_func())
+                .any(temporal)
         }
+        _ => false,
     }
-    (temporal, refused)
 }
 
 /// tipb `AggFunctionMode` as the shared aggregate binding names it.
@@ -415,36 +364,32 @@ mod wire_tests {
                 assert!(expr.has_tp() && expr.has_sig());
                 assert_eq!(expr.get_tp(), tp);
                 assert_eq!(scalar_sig(&expr).raw(), sig as i32);
-                assert_eq!(unknown_id(&expr), None);
             }
         }
-        assert_eq!(unknown_id(&parsed(&unknown)), Some(UnknownId::ExprType(-7)));
-        assert_eq!(unknown_id(&parsed(&[])), None);
+        for wire in [&unknown[..], &[][..]] {
+            let expr = parsed(wire);
+            assert_eq!(expr.get_tp(), ExprType::Null);
+            assert_eq!(expr.get_sig(), ScalarFuncSig::Unspecified);
+        }
         assert!(protobuf::parse_from_bytes::<Expr>(&[0x20, 0x80]).is_err());
     }
 
     #[test]
-    fn unknown_signature_only_matters_on_calls_and_cannot_select_an_implementation() {
+    fn scalar_binding_uses_the_decoded_getter() {
         let mut expr = Expr::default();
         expr.set_tp(ExprType::ScalarFunc);
-        assert_eq!(unknown_id(&expr), None);
         expr.mut_unknown_fields().add_varint(4, (-9_i64) as u64);
         let decoded = parsed(&expr.write_to_bytes().unwrap());
-        assert_eq!(unknown_id(&decoded), Some(UnknownId::Scalar(-9)));
         assert_eq!(decoded.get_sig(), ScalarFuncSig::Unspecified);
-        assert_eq!(UnknownId::Scalar(-9).to_string(), "unknown_scalar:-9");
-        expr.set_tp(ExprType::Null);
-        assert_eq!(unknown_id(&parsed(&expr.write_to_bytes().unwrap())), None);
+        assert_eq!(scalar_sig(&decoded).raw(), decoded.get_sig() as i32);
 
-        // Model a newer core which knows a number this decoder stored
-        // only in unknown_fields. It must remain a refusal.
+        // A number held only as an unknown field cannot select a function,
+        // even if a newer shared catalog recognizes it.
         let mut future = Expr::default();
         future.set_tp(ExprType::ScalarFunc);
-        let known_to_core = ScalarSig::PLUS_INT.raw();
         future
             .mut_unknown_fields()
-            .add_varint(4, known_to_core as u64);
-        assert_eq!(unknown_id(&future), Some(UnknownId::Scalar(known_to_core)));
+            .add_varint(4, ScalarSig::PLUS_INT.raw() as u64);
         assert_eq!(scalar_sig(&future).raw(), 0);
     }
 }

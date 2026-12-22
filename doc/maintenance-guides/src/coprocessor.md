@@ -40,14 +40,12 @@ On resume, check the new page size again. An unpaged request or a page
 at least as wide as the limit opens the actual sort under the original
 slot ID. Exercise both paths in `runner/grouped.rs`.
 
-The TiForth DAG binder takes scalar and aggregate numbers directly from
-tipb. In `tiforth_resolved.rs`, `inspect_wire` checks the proto2 presence
-bits before using unknown varints from Expr fields 1 (tp) and 4 (sig).
-Native decoding keeps an explicit known value, including zero, regardless
-of wire order. An unknown-only number is diagnostic data. Preserve the
-native result or construction error. Only a successfully opened native
-executor with the switch on reports K36 and the signed number in the cause.
-Keep the wire tests and `runner/direct.rs` open checks with this rule.
+The TiForth DAG binder uses the same tipb getters as the native executor.
+An explicit enum value, including zero, wins over unrecognized wire values
+in either order. If the decoder knows no value, `get_tp()` returns Null and
+`get_sig()` returns Unspecified. A NULL operand can still bind. A rejected
+constructor produces no executor open. Keep the wire and runner tests in
+`tiforth_resolved.rs` and `runner/direct.rs` with this rule.
 
 A resolved TiForth projection also checks each final field and physical
 layout against `TIKV_CARRIERS` before opening. A type allowed as an operand
