@@ -31,10 +31,13 @@ use tipb::{ColumnInfo, FieldType, IndexScan};
 use txn_types::TimeStamp;
 
 use super::util::scan_executor::*;
-use crate::interface::*;
+use crate::{
+    interface::*,
+    tiforth_scan::{ArrowSink, NoSink},
+};
 
-pub struct BatchIndexScanExecutor<S: Storage, F: KvFormat>(
-    ScanExecutor<S, IndexScanExecutorImpl, F>,
+pub struct BatchIndexScanExecutor<S: Storage, F: KvFormat, D: ArrowSink = NoSink>(
+    ScanExecutor<S, IndexScanExecutorImpl<D>, F>,
 );
 
 // We assign a dummy type `Box<dyn Storage<Statistics = ()>>` so that we can
@@ -48,6 +51,7 @@ impl BatchIndexScanExecutor<Box<dyn Storage<Statistics = ()>>, ApiV1> {
 }
 
 impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         storage: S,
         config: Arc<EvalConfig>,
@@ -58,6 +62,37 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
         unique: bool,
         is_scanned_range_aware: bool,
         is_fill_extra_common_handle_key: bool,
+    ) -> Result<Self> {
+        Self::new_with_sink(
+            storage,
+            config,
+            columns_info,
+            key_ranges,
+            primary_column_ids_len,
+            is_backward,
+            unique,
+            is_scanned_range_aware,
+            is_fill_extra_common_handle_key,
+            NoSink,
+        )
+    }
+}
+
+impl<S: Storage, F: KvFormat, D: ArrowSink> BatchIndexScanExecutor<S, F, D> {
+    /// An index scan whose claimed columns are staged and decoded by `sink`
+    /// (`tiforth_scan`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_sink(
+        storage: S,
+        config: Arc<EvalConfig>,
+        columns_info: Vec<ColumnInfo>,
+        key_ranges: Vec<KeyRange>,
+        primary_column_ids_len: usize,
+        is_backward: bool,
+        unique: bool,
+        is_scanned_range_aware: bool,
+        is_fill_extra_common_handle_key: bool,
+        sink: D,
     ) -> Result<Self> {
         // Note 1: `unique = true` doesn't completely mean that it is a unique index
         // scan. Instead it just means that we can use point-get for this index.
@@ -147,6 +182,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
             physical_table_id_column_cnt,
             index_version: -1,
             fill_extra_common_handle_key: is_fill_extra_common_handle_key,
+            sink,
         };
         let wrapper = ScanExecutor::new(ScanExecutorOptions {
             executor_name: ExecutorName::batch_index_scan,
@@ -164,7 +200,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
 }
 
 #[async_trait]
-impl<S: Storage, F: KvFormat> BatchExecutor for BatchIndexScanExecutor<S, F> {
+impl<S: Storage, F: KvFormat, D: ArrowSink> BatchExecutor for BatchIndexScanExecutor<S, F, D> {
     type StorageStats = S::Statistics;
 
     #[inline]
@@ -187,7 +223,10 @@ impl<S: Storage, F: KvFormat> BatchExecutor for BatchIndexScanExecutor<S, F> {
 
     #[inline]
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
-        self.0.next_batch(scan_rows).await
+        let mut result = self.0.next_batch(scan_rows).await;
+        let imp = self.0.imp_mut();
+        crate::tiforth_scan::publish_page(&mut imp.sink, &mut imp.context, &mut result);
+        result
     }
 
     #[inline]
@@ -228,7 +267,7 @@ enum DecodeHandleStrategy {
     DecodeCommonHandle,
 }
 
-struct IndexScanExecutorImpl {
+struct IndexScanExecutorImpl<D: ArrowSink = NoSink> {
     /// See `TableScanExecutorImpl`'s `context`.
     context: EvalContext,
 
@@ -258,9 +297,12 @@ struct IndexScanExecutorImpl {
     physical_table_id_column_cnt: usize,
 
     index_version: i64,
+
+    /// The columns a TiForth chain reads as Arrow (`tiforth_scan`).
+    sink: D,
 }
 
-impl ScanExecutorImpl for IndexScanExecutorImpl {
+impl<D: ArrowSink> ScanExecutorImpl for IndexScanExecutorImpl<D> {
     #[inline]
     fn schema(&self) -> &[FieldType] {
         &self.schema
@@ -276,7 +318,8 @@ impl ScanExecutorImpl for IndexScanExecutorImpl {
     ///
     /// Note: the structure of the constructed column is the same as table scan
     /// executor but due to different reasons.
-    fn build_column_vec(&self, scan_rows: usize) -> LazyBatchColumnVec {
+    fn build_column_vec(&mut self, scan_rows: usize) -> LazyBatchColumnVec {
+        self.sink.begin_page(scan_rows);
         let columns_len = self.schema.len();
         let mut columns = Vec::with_capacity(columns_len);
 
@@ -316,7 +359,17 @@ impl ScanExecutorImpl for IndexScanExecutorImpl {
         }
 
         assert_eq!(columns.len(), columns_len);
+        // A claimed column gets its (empty) entries in bulk (`finish_rows`).
+        for (index, column) in columns.iter_mut().enumerate() {
+            if self.sink.claims(index) {
+                *column = LazyBatchColumn::raw_with_capacity(0);
+            }
+        }
         LazyBatchColumnVec::from(columns)
+    }
+
+    fn finish_rows(&mut self, columns: &mut LazyBatchColumnVec, rows: usize) {
+        self.sink.fill_placeholders(columns, rows);
     }
 
     // Value layout: (see https://docs.google.com/document/d/1Co5iMiaxitv3okJmLYLJxZYCNChcjzswJMRr-_45Eqg/edit?usp=sharing)
@@ -380,7 +433,7 @@ impl ScanExecutorImpl for IndexScanExecutorImpl {
         check_index_key(key)?;
         let key_payload = &key[table::PREFIX_LEN + table::ID_LEN..];
         if self.index_version == -1 {
-            self.index_version = Self::get_index_version(value)?
+            self.index_version = IndexScanExecutorImpl::<NoSink>::get_index_version(value)?
         }
         if value.len() > MAX_OLD_ENCODED_VALUE_LEN {
             self.process_kv_general(key, key_payload, value, columns)
@@ -412,6 +465,45 @@ enum DecodePartitionIdOp<'a> {
 }
 
 impl IndexScanExecutorImpl {
+    // get_index_version is the same as getIndexVersion() in the TiDB repo.
+    fn get_index_version(value: &[u8]) -> Result<i64> {
+        if value.len() == 3 || value.len() == 4 {
+            // For the unique index with null value or non-unique index, the length can be 3
+            // or 4 if <= 9.
+            return Ok(1);
+        }
+        if value.len() <= MAX_OLD_ENCODED_VALUE_LEN {
+            return Ok(0);
+        }
+        let tail_len = value[0] as usize;
+        if tail_len >= value.len() {
+            return Err(other_err!("`tail_len`: {} is corrupted", tail_len));
+        }
+        if (tail_len == 0 || tail_len == 1) && value[1] == INDEX_VALUE_VERSION_FLAG {
+            return Ok(value[2] as i64);
+        }
+
+        Ok(0)
+    }
+}
+
+impl<D: ArrowSink> IndexScanExecutorImpl<D> {
+    /// An integer word of slot `index`: a handle, partition id or table id.
+    #[inline]
+    fn push_word(
+        &mut self,
+        columns: &mut LazyBatchColumnVec,
+        index: usize,
+        word: i64,
+    ) -> Result<()> {
+        if self.sink.claims(index) {
+            self.sink.push_int(index, word)
+        } else {
+            columns[index].mut_decoded().push_int(Some(word));
+            Ok(())
+        }
+    }
+
     #[inline]
     fn decode_int_handle_from_value(&self, mut value: &[u8]) -> Result<i64> {
         // NOTE: it is not `number::decode_i64`.
@@ -488,11 +580,19 @@ impl IndexScanExecutorImpl {
         let row = RowSlice::from_bytes(value)?;
         for (idx, col_id) in self.columns_id_without_handle.iter().enumerate() {
             if let Some((start, offset)) = row.search_in_non_null_ids(*col_id)? {
-                let mut buffer_to_write = columns[idx].mut_raw().begin_concat_extend();
-                buffer_to_write
-                    .write_v2_as_datum(&row.values()[start..offset], &self.schema[idx])?;
+                let payload = &row.values()[start..offset];
+                if self.sink.claims(idx) {
+                    self.sink.push_v2(idx, payload)?;
+                } else {
+                    let mut buffer_to_write = columns[idx].mut_raw().begin_concat_extend();
+                    buffer_to_write.write_v2_as_datum(payload, &self.schema[idx])?;
+                }
             } else if row.search_in_null_ids(*col_id) {
-                columns[idx].mut_raw().push(datum::DATUM_DATA_NULL);
+                if self.sink.claims(idx) {
+                    self.sink.push_null(idx)?;
+                } else {
+                    columns[idx].mut_raw().push(datum::DATUM_DATA_NULL);
+                }
             } else {
                 return Err(other_err!("Unexpected missing column {}", col_id));
             }
@@ -500,7 +600,10 @@ impl IndexScanExecutorImpl {
         Ok(())
     }
 
+    /// The key datums of `columns`, schema slots `first..`.
     fn extract_columns_from_datum_format(
+        sink: &mut D,
+        first: usize,
         datum: &mut &[u8],
         columns: &mut [LazyBatchColumn],
     ) -> Result<()> {
@@ -509,7 +612,11 @@ impl IndexScanExecutorImpl {
                 return Err(other_err!("{}th column is missing value", i));
             }
             let (value, remaining) = datum::split_datum(datum, false)?;
-            column.mut_raw().push(value);
+            if sink.claims(first + i) {
+                sink.push_datum(first + i, value)?;
+            } else {
+                column.mut_raw().push(value);
+            }
             *datum = remaining;
         }
         Ok(())
@@ -529,6 +636,8 @@ impl IndexScanExecutorImpl {
         columns: &mut LazyBatchColumnVec,
     ) -> Result<()> {
         Self::extract_columns_from_datum_format(
+            &mut self.sink,
+            0,
             &mut key_payload,
             &mut columns[..self.columns_id_without_handle.len()],
         )?;
@@ -553,9 +662,7 @@ impl IndexScanExecutorImpl {
             DecodeIntHandle if key_payload.is_empty() => {
                 // This is a unique index, and we should look up PK int handle in the value.
                 let handle_val = self.decode_int_handle_from_value(value)?;
-                columns[self.columns_id_without_handle.len()]
-                    .mut_decoded()
-                    .push_int(Some(handle_val));
+                self.push_word(columns, self.columns_id_without_handle.len(), handle_val)?;
                 if self.physical_table_id_column_cnt > 0 {
                     self.process_physical_table_id_column(key, columns)?;
                 }
@@ -568,15 +675,13 @@ impl IndexScanExecutorImpl {
                 let (handle_val, pid) =
                     self.decode_int_handle_and_partition_from_key(key_payload)?;
                 partition_id = pid;
-                columns[self.columns_id_without_handle.len()]
-                    .mut_decoded()
-                    .push_int(Some(handle_val));
+                self.push_word(columns, self.columns_id_without_handle.len(), handle_val)?;
                 // For global indexes, use the partition ID as physical table ID
                 // instead of the index table ID from the key prefix.
                 if self.physical_table_id_column_cnt > 0 {
                     if let Some(pid) = partition_id {
                         let col_index = columns.columns_len() - 1;
-                        columns[col_index].mut_decoded().push_int(Some(pid));
+                        self.push_word(columns, col_index, pid)?;
                     } else {
                         self.process_physical_table_id_column(key, columns)?;
                     }
@@ -591,9 +696,12 @@ impl IndexScanExecutorImpl {
                         .mut_extra_common_handle_keys()
                         .push(key_payload.to_vec());
                 }
+                let first = self.columns_id_without_handle.len();
                 Self::extract_columns_from_datum_format(
+                    &mut self.sink,
+                    first,
                     &mut key_payload,
-                    &mut columns[self.columns_id_without_handle.len()..end_index],
+                    &mut columns[first..end_index],
                 )?;
                 if self.physical_table_id_column_cnt > 0 {
                     self.process_physical_table_id_column(key, columns)?;
@@ -607,12 +715,12 @@ impl IndexScanExecutorImpl {
         if self.pid_column_cnt > 0 {
             let pid_col_idx = columns.columns_len() - self.physical_table_id_column_cnt - 1;
             if let Some(pid) = partition_id {
-                columns[pid_col_idx].mut_decoded().push_int(Some(pid));
+                self.push_word(columns, pid_col_idx, pid)?;
             } else {
                 // No partition ID found in key. Fall back to table ID from key prefix
                 // (local index on a partition has the partition's table ID in the key).
                 let table_id = table::decode_table_id(key)?;
-                columns[pid_col_idx].mut_decoded().push_int(Some(table_id));
+                self.push_word(columns, pid_col_idx, table_id)?;
             }
         }
 
@@ -636,13 +744,16 @@ impl IndexScanExecutorImpl {
     //   the correct original data.
     // - Write the original data into the column, we need to make sure pop() is
     //   called.
+    //
+    // A column a TiForth chain reads as Arrow restores the datum its sink
+    // staged last, the same way.
     fn restore_original_data<'a>(
-        &self,
+        sink: &mut D,
         restored_values: &[u8],
-        column_iter: impl Iterator<Item = (&'a FieldType, &'a i64, &'a mut LazyBatchColumn)>,
+        column_iter: impl Iterator<Item = (usize, &'a FieldType, &'a i64, &'a mut LazyBatchColumn)>,
     ) -> Result<()> {
         let row = RowSlice::from_bytes(restored_values)?;
-        for (field_type, column_id, column) in column_iter {
+        for (slot, field_type, column_id, column) in column_iter {
             if !field_type.need_restored_data() {
                 continue;
             }
@@ -651,19 +762,30 @@ impl IndexScanExecutorImpl {
                 .map(|col| col.is_bin_collation())
                 .unwrap_or(false);
 
-            assert!(!column.is_empty());
-            let mut last_value = column.raw().last().unwrap();
-            let decoded_value = last_value.read_datum()?;
-            if !last_value.is_empty() {
-                return Err(other_err!(
-                    "Unexpected extra bytes: {}",
-                    log_wrappers::Value(last_value)
-                ));
-            }
+            let claimed = sink.claims(slot);
+            let decoded_value = {
+                let mut last_value = if claimed {
+                    sink.last_datum(slot)
+                        .ok_or_else(|| other_err!("Unexpected missing column {}", column_id))?
+                } else {
+                    assert!(!column.is_empty());
+                    column.raw().last().unwrap()
+                };
+                let decoded_value = last_value.read_datum()?;
+                if !last_value.is_empty() {
+                    return Err(other_err!(
+                        "Unexpected extra bytes: {}",
+                        log_wrappers::Value(last_value)
+                    ));
+                }
+                decoded_value
+            };
             if decoded_value == Datum::Null {
                 continue;
             }
-            column.mut_raw().pop();
+            if !claimed {
+                column.mut_raw().pop();
+            }
 
             let original_data = if is_bin_collation {
                 // _bin collation, we need to combine data from key and value to form the
@@ -690,32 +812,15 @@ impl IndexScanExecutorImpl {
                 original_data.to_vec()
             };
 
-            let mut buffer_to_write = column.mut_raw().begin_concat_extend();
-            buffer_to_write.write_v2_as_datum(&original_data, field_type)?;
+            if claimed {
+                sink.restore_last(slot, &original_data)?;
+            } else {
+                let mut buffer_to_write = column.mut_raw().begin_concat_extend();
+                buffer_to_write.write_v2_as_datum(&original_data, field_type)?;
+            }
         }
 
         Ok(())
-    }
-
-    // get_index_version is the same as getIndexVersion() in the TiDB repo.
-    fn get_index_version(value: &[u8]) -> Result<i64> {
-        if value.len() == 3 || value.len() == 4 {
-            // For the unique index with null value or non-unique index, the length can be 3
-            // or 4 if <= 9.
-            return Ok(1);
-        }
-        if value.len() <= MAX_OLD_ENCODED_VALUE_LEN {
-            return Ok(0);
-        }
-        let tail_len = value[0] as usize;
-        if tail_len >= value.len() {
-            return Err(other_err!("`tail_len`: {} is corrupted", tail_len));
-        }
-        if (tail_len == 0 || tail_len == 1) && value[1] == INDEX_VALUE_VERSION_FLAG {
-            return Ok(value[2] as i64);
-        }
-
-        Ok(0)
     }
 
     // Process new layout index values in an extensible way,
@@ -769,7 +874,7 @@ impl IndexScanExecutorImpl {
                     // from key prefix (local index on a partition has the partition's
                     // table ID encoded in the key).
                     let table_id = table::decode_table_id(key)?;
-                    columns[pid_col_idx].mut_decoded().push_int(Some(table_id));
+                    self.push_word(columns, pid_col_idx, table_id)?;
                 }
                 DecodePartitionIdOp::Pid(_) => {
                     self.decode_pid_columns(columns, pid_col_idx, decode_pid)?;
@@ -894,6 +999,8 @@ impl IndexScanExecutorImpl {
         match restore_data {
             RestoreData::NotExists => {
                 Self::extract_columns_from_datum_format(
+                    &mut self.sink,
+                    0,
                     &mut key_payload,
                     &mut columns[..self.columns_id_without_handle.len()],
                 )?;
@@ -909,13 +1016,17 @@ impl IndexScanExecutorImpl {
                 // Extract the data from key, then use the restore data to get the original
                 // data.
                 Self::extract_columns_from_datum_format(
+                    &mut self.sink,
+                    0,
                     &mut key_payload,
                     &mut columns[..self.columns_id_without_handle.len()],
                 )?;
                 let limit = self.columns_id_without_handle.len();
-                self.restore_original_data(
+                Self::restore_original_data(
+                    &mut self.sink,
                     rst,
                     izip!(
+                        0..limit,
                         &self.schema[..limit],
                         &self.columns_id_without_handle,
                         &mut columns[..limit],
@@ -938,22 +1049,21 @@ impl IndexScanExecutorImpl {
             DecodeHandleOp::Nop => {}
             DecodeHandleOp::IntFromKey(handle) => {
                 let handle = self.decode_int_handle_from_key(handle)?;
-                columns[self.columns_id_without_handle.len()]
-                    .mut_decoded()
-                    .push_int(Some(handle));
+                self.push_word(columns, self.columns_id_without_handle.len(), handle)?;
             }
             DecodeHandleOp::IntFromValue(handle) => {
                 let handle = self.decode_int_handle_from_value(handle)?;
-                columns[self.columns_id_without_handle.len()]
-                    .mut_decoded()
-                    .push_int(Some(handle));
+                self.push_word(columns, self.columns_id_without_handle.len(), handle)?;
             }
             DecodeHandleOp::CommonHandle(mut handle) => {
                 let end_index =
                     columns.columns_len() - self.pid_column_cnt - self.physical_table_id_column_cnt;
+                let first = self.columns_id_without_handle.len();
                 Self::extract_columns_from_datum_format(
+                    &mut self.sink,
+                    first,
                     &mut handle,
-                    &mut columns[self.columns_id_without_handle.len()..end_index],
+                    &mut columns[first..end_index],
                 )?;
             }
         }
@@ -967,9 +1077,11 @@ impl IndexScanExecutorImpl {
             let skip = self.columns_id_without_handle.len();
             let end_index =
                 columns.columns_len() - self.pid_column_cnt - self.physical_table_id_column_cnt;
-            self.restore_original_data(
+            Self::restore_original_data(
+                &mut self.sink,
                 restore_data_bytes,
                 izip!(
+                    skip..end_index,
                     &self.schema[skip..end_index],
                     &self.columns_id_for_common_handle,
                     &mut columns[skip..end_index],
@@ -988,8 +1100,7 @@ impl IndexScanExecutorImpl {
     ) -> Result<()> {
         let table_id = table::decode_table_id(key)?;
         let col_index = columns.columns_len() - 1;
-        columns[col_index].mut_decoded().push_int(Some(table_id));
-        Ok(())
+        self.push_word(columns, col_index, table_id)
     }
 
     #[inline]
@@ -1003,7 +1114,7 @@ impl IndexScanExecutorImpl {
             DecodePartitionIdOp::Nop => {}
             DecodePartitionIdOp::Pid(pid) => {
                 let pid = NumberCodec::decode_i64(pid);
-                columns[idx].mut_decoded().push_int(Some(pid))
+                self.push_word(columns, idx, pid)?;
             }
         }
         Ok(())
@@ -2273,6 +2384,7 @@ mod tests {
             physical_table_id_column_cnt: 0,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
         let mut columns = idx_exe.build_column_vec(10);
         idx_exe
@@ -2326,6 +2438,7 @@ mod tests {
             physical_table_id_column_cnt: 0,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
         columns = idx_exe.build_column_vec(10);
         idx_exe
@@ -2379,6 +2492,7 @@ mod tests {
             physical_table_id_column_cnt: 0,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
         columns = idx_exe.build_column_vec(10);
         idx_exe
@@ -2440,6 +2554,7 @@ mod tests {
             physical_table_id_column_cnt: 0,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
         columns = idx_exe.build_column_vec(10);
         idx_exe
@@ -2523,6 +2638,7 @@ mod tests {
             physical_table_id_column_cnt: 0,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
         let mut columns = idx_exe.build_column_vec(10);
         idx_exe
@@ -2576,6 +2692,7 @@ mod tests {
             physical_table_id_column_cnt: 0,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
         columns = idx_exe.build_column_vec(10);
         idx_exe
@@ -2634,6 +2751,7 @@ mod tests {
             physical_table_id_column_cnt: 0,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
         columns = idx_exe.build_column_vec(10);
         idx_exe
@@ -2697,6 +2815,7 @@ mod tests {
             physical_table_id_column_cnt: 0,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
         columns = idx_exe.build_column_vec(10);
         idx_exe
@@ -2823,6 +2942,7 @@ mod tests {
             physical_table_id_column_cnt: 0,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
         let mut columns = idx_exe.build_column_vec(10);
         idx_exe
@@ -2943,6 +3063,7 @@ mod tests {
             physical_table_id_column_cnt: 0,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
         columns = idx_exe.build_column_vec(10);
         idx_exe
@@ -3062,6 +3183,7 @@ mod tests {
             physical_table_id_column_cnt: 0,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
         columns = idx_exe.build_column_vec(10);
         idx_exe
@@ -3181,6 +3303,7 @@ mod tests {
             physical_table_id_column_cnt: 0,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
         columns = idx_exe.build_column_vec(10);
         idx_exe
@@ -3300,6 +3423,7 @@ mod tests {
             physical_table_id_column_cnt: 0,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
         columns = idx_exe.build_column_vec(10);
         idx_exe
@@ -3432,6 +3556,7 @@ mod tests {
             physical_table_id_column_cnt: 0,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
         columns = idx_exe.build_column_vec(10);
         idx_exe
@@ -3587,6 +3712,7 @@ mod tests {
             physical_table_id_column_cnt: 1,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
         let mut columns = idx_exe.build_column_vec(10);
         idx_exe
@@ -3657,6 +3783,7 @@ mod tests {
             physical_table_id_column_cnt: 1,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
         let mut columns = idx_exe.build_column_vec(10);
         idx_exe
@@ -3714,6 +3841,7 @@ mod tests {
             physical_table_id_column_cnt: 0,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
         let mut columns = idx_exe.build_column_vec(1);
         idx_exe
@@ -3780,6 +3908,7 @@ mod tests {
             physical_table_id_column_cnt: 0,
             index_version: -1,
             fill_extra_common_handle_key: false,
+            sink: NoSink,
         };
 
         // Helper to build key with optional partition prefix
@@ -4267,5 +4396,264 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Replays `pairs` through `template`'s scan and through the same scan
+    /// whose sink claims every column as stored cells (`tiforth_scan`): each
+    /// claimed cell writes the datum the native column holds, a decoded
+    /// integer as native encodes it.
+    fn assert_claimed_cells_match(template: &IndexScanExecutorImpl, pairs: &[(&[u8], &[u8])]) {
+        use crate::{
+            tiforth_direct::{Claims, DirectColumns},
+            tiforth_scan::ScanTarget,
+        };
+
+        let strategy = || match template.decode_handle_strategy {
+            NoDecode => NoDecode,
+            DecodeIntHandle => DecodeIntHandle,
+            DecodeCommonHandle => DecodeCommonHandle,
+        };
+        let mut native = IndexScanExecutorImpl {
+            context: Default::default(),
+            schema: template.schema.clone(),
+            columns_id_without_handle: template.columns_id_without_handle.clone(),
+            columns_id_for_common_handle: template.columns_id_for_common_handle.clone(),
+            decode_handle_strategy: strategy(),
+            pid_column_cnt: template.pid_column_cnt,
+            physical_table_id_column_cnt: template.physical_table_id_column_cnt,
+            index_version: -1,
+            fill_extra_common_handle_key: false,
+            sink: NoSink,
+        };
+        let handle = DirectColumns::default();
+        handle.enable(Claims {
+            targets: template.schema.iter().map(ScanTarget::stored).collect(),
+            root: true,
+        });
+        let quota = Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX / 2));
+        let memory = crate::tiforth_memory::host_memory(quota.clone());
+        let mut claimed = IndexScanExecutorImpl {
+            context: Default::default(),
+            schema: template.schema.clone(),
+            columns_id_without_handle: template.columns_id_without_handle.clone(),
+            columns_id_for_common_handle: template.columns_id_for_common_handle.clone(),
+            decode_handle_strategy: strategy(),
+            pid_column_cnt: template.pid_column_cnt,
+            physical_table_id_column_cnt: template.physical_table_id_column_cnt,
+            index_version: -1,
+            fill_extra_common_handle_key: false,
+            sink: handle.sink(memory, None),
+        };
+        let mut native_columns = native.build_column_vec(pairs.len());
+        let mut claimed_columns = claimed.build_column_vec(pairs.len());
+        for (key, value) in pairs {
+            native
+                .process_kv_pair(key, value, &mut native_columns, None)
+                .unwrap();
+            claimed
+                .process_kv_pair(key, value, &mut claimed_columns, None)
+                .unwrap();
+        }
+        claimed.finish_rows(&mut claimed_columns, pairs.len());
+        claimed_columns.assert_columns_equal_length();
+        assert_eq!(claimed_columns.rows_len(), pairs.len());
+        let mut ctx = EvalContext::default();
+        assert!(claimed.sink.publish(pairs.len(), &mut ctx).is_none());
+        let page = handle.take(pairs.len()).unwrap().unwrap();
+        for (slot, field) in template.schema.iter().enumerate() {
+            let (stored, base) = page.stored(slot).expect("every column is claimed");
+            for row in 0..pairs.len() {
+                let mut expected = Vec::new();
+                native_columns[slot]
+                    .encode(row, field, &mut ctx, &mut expected)
+                    .unwrap();
+                let mut actual = Vec::new();
+                stored.write_datum(base + row, field, &mut actual).unwrap();
+                assert_eq!(actual, expected, "slot {slot} row {row}");
+            }
+        }
+        drop(page);
+        drop(claimed);
+        assert_eq!(quota.in_use(), 0);
+    }
+
+    #[test]
+    fn claimed_index_columns_stage_the_cells_native_holds() {
+        use tidb_query_datatype::builder::FieldTypeBuilder;
+
+        let string = |tp: FieldTypeTp, collation| -> FieldType {
+            FieldTypeBuilder::new().tp(tp).collation(collation).into()
+        };
+        let template = |schema: Vec<FieldType>,
+                        without: Vec<i64>,
+                        common: Vec<i64>,
+                        strategy: DecodeHandleStrategy,
+                        tid: usize| IndexScanExecutorImpl {
+            context: Default::default(),
+            schema,
+            columns_id_without_handle: without,
+            columns_id_for_common_handle: common,
+            decode_handle_strategy: strategy,
+            pid_column_cnt: 0,
+            physical_table_id_column_cnt: tid,
+            index_version: -1,
+            fill_extra_common_handle_key: false,
+            sink: NoSink,
+        };
+
+        // i_abc and i_uabc over (int, varchar _bin, varchar unicode_ci): key
+        // datums, restored values with `_bin` padding (V5), the int handle
+        // from the key and from the value.
+        assert_claimed_cells_match(
+            &template(
+                vec![
+                    FieldTypeTp::Long.into(),
+                    string(FieldTypeTp::VarChar, Collation::Utf8Mb4Bin),
+                    string(FieldTypeTp::VarChar, Collation::Utf8Mb4UnicodeCi),
+                    FieldTypeTp::LongLong.into(),
+                ],
+                vec![1, 2, 3],
+                vec![],
+                DecodeIntHandle,
+                0,
+            ),
+            &[
+                (
+                    &[
+                        0x74, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x3d, 0x5f, 0x69, 0x80, 0x0, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0x4, 0x3, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1, 0x1,
+                        0x61, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xf8, 0x1, 0xe, 0x33, 0x0, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0xf9, 0x3, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1,
+                    ],
+                    &[
+                        0x0, 0x80, 0x0, 0x3, 0x0, 0x0, 0x0, 0x1, 0x2, 0x3, 0x1, 0x0, 0x3, 0x0, 0x5,
+                        0x0, 0x1, 0x61, 0x20, 0x41, 0x20,
+                    ],
+                ),
+                (
+                    &[
+                        0x74, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x3d, 0x5f, 0x69, 0x80, 0x0, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0x8, 0x3, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1, 0x1,
+                        0x61, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xf8, 0x1, 0xe, 0x33, 0x0, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0xf9,
+                    ],
+                    &[
+                        0x8, 0x80, 0x0, 0x3, 0x0, 0x0, 0x0, 0x1, 0x2, 0x3, 0x1, 0x0, 0x3, 0x0, 0x5,
+                        0x0, 0x1, 0x61, 0x20, 0x41, 0x20, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1,
+                    ],
+                ),
+            ],
+        );
+
+        // i_c and i_uc over char unicode_ci: restored values (V5).
+        assert_claimed_cells_match(
+            &template(
+                vec![
+                    string(FieldTypeTp::String, Collation::Utf8Mb4UnicodeCi),
+                    FieldTypeTp::LongLong.into(),
+                ],
+                vec![3],
+                vec![],
+                DecodeIntHandle,
+                0,
+            ),
+            &[
+                (
+                    &[
+                        0x74, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x31, 0x5f, 0x69, 0x80, 0x0, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0x3, 0x1, 0xe, 0x33, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+                        0xf9, 0x3, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1,
+                    ],
+                    &[0x0, 0x80, 0x0, 0x1, 0x0, 0x0, 0x0, 0x3, 0x1, 0x0, 0x41],
+                ),
+                (
+                    &[
+                        0x74, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x35, 0x5f, 0x69, 0x80, 0x0, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0x7, 0x1, 0xe, 0x33, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+                        0xf9,
+                    ],
+                    &[
+                        0x8, 0x80, 0x0, 0x1, 0x0, 0x0, 0x0, 0x3, 0x1, 0x0, 0x41, 0x0, 0x0, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0x1,
+                    ],
+                ),
+            ],
+        );
+
+        // i_a and i_ua under a clustered (common handle) primary key: the
+        // handle's key datums and their restored values, from the key and
+        // from the value.
+        assert_claimed_cells_match(
+            &template(
+                vec![
+                    FieldTypeTp::Long.into(),
+                    FieldTypeTp::Long.into(),
+                    string(FieldTypeTp::String, Collation::Utf8Mb4Bin),
+                    string(FieldTypeTp::String, Collation::Utf8Mb4UnicodeCi),
+                    string(FieldTypeTp::VarChar, Collation::Utf8Mb4Bin),
+                    string(FieldTypeTp::VarChar, Collation::Utf8Mb4UnicodeCi),
+                ],
+                vec![1],
+                vec![1, 2, 3, 4, 5],
+                DecodeCommonHandle,
+                0,
+            ),
+            &[
+                (
+                    &[
+                        0x74, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x31, 0x5f, 0x69, 0x80, 0x0, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0x2, 0x3, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1, 0x3,
+                        0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1, 0x1, 0x61, 0x0, 0x0, 0x0, 0x0,
+                        0x0, 0x0, 0x0, 0xf8, 0x1, 0xe, 0x33, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xf9,
+                        0x1, 0x61, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xf8, 0x1, 0x0, 0x41, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0x0, 0xf9,
+                    ],
+                    &[
+                        0x0, 0x7d, 0x1, 0x80, 0x0, 0x3, 0x0, 0x0, 0x0, 0x3, 0x4, 0x5, 0x1, 0x0,
+                        0x2, 0x0, 0x4, 0x0, 0x41, 0x1, 0x41, 0x20,
+                    ],
+                ),
+                (
+                    &[
+                        0x74, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x31, 0x5f, 0x69, 0x80, 0x0, 0x0,
+                        0x0, 0x0, 0x0, 0x0, 0x8, 0x3, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1,
+                    ],
+                    &[
+                        0x0, 0x7d, 0x1, 0x7f, 0x0, 0x31, 0x3, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+                        0x1, 0x1, 0x61, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xf8, 0x1, 0xe, 0x33,
+                        0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xf9, 0x1, 0x61, 0x0, 0x0, 0x0, 0x0, 0x0,
+                        0x0, 0x0, 0xf8, 0x1, 0x0, 0x41, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0xf9, 0x80,
+                        0x0, 0x3, 0x0, 0x0, 0x0, 0x3, 0x4, 0x5, 0x1, 0x0, 0x2, 0x0, 0x4, 0x0, 0x41,
+                        0x1, 0x41, 0x20,
+                    ],
+                ),
+            ],
+        );
+
+        // A global unique index: the int handle from the value and the
+        // partition id as the physical table id.
+        assert_claimed_cells_match(
+            &template(
+                vec![
+                    FieldTypeTp::Long.into(),
+                    FieldTypeTp::Long.into(),
+                    FieldTypeTp::Long.into(),
+                ],
+                vec![1],
+                vec![],
+                DecodeIntHandle,
+                1,
+            ),
+            &[(
+                &[
+                    0x74, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x7b, 0x5f, 0x69, 0x80, 0x0, 0x0,
+                    0x0, 0x0, 0x0, 0x0, 0x1, 0x3, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1,
+                ],
+                &[
+                    0x8, 0x7e, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x5c, 0x0, 0x0, 0x0, 0x0, 0x0,
+                    0x0, 0x0, 0x1,
+                ],
+            )],
+        );
     }
 }
