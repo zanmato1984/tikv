@@ -433,7 +433,7 @@ impl<D: ArrowSink> ScanExecutorImpl for IndexScanExecutorImpl<D> {
         check_index_key(key)?;
         let key_payload = &key[table::PREFIX_LEN + table::ID_LEN..];
         if self.index_version == -1 {
-            self.index_version = IndexScanExecutorImpl::<NoSink>::get_index_version(value)?
+            self.index_version = Self::get_index_version(value)?
         }
         if value.len() > MAX_OLD_ENCODED_VALUE_LEN {
             self.process_kv_general(key, key_payload, value, columns)
@@ -464,46 +464,7 @@ enum DecodePartitionIdOp<'a> {
     Pid(&'a [u8]),
 }
 
-impl IndexScanExecutorImpl {
-    // get_index_version is the same as getIndexVersion() in the TiDB repo.
-    fn get_index_version(value: &[u8]) -> Result<i64> {
-        if value.len() == 3 || value.len() == 4 {
-            // For the unique index with null value or non-unique index, the length can be 3
-            // or 4 if <= 9.
-            return Ok(1);
-        }
-        if value.len() <= MAX_OLD_ENCODED_VALUE_LEN {
-            return Ok(0);
-        }
-        let tail_len = value[0] as usize;
-        if tail_len >= value.len() {
-            return Err(other_err!("`tail_len`: {} is corrupted", tail_len));
-        }
-        if (tail_len == 0 || tail_len == 1) && value[1] == INDEX_VALUE_VERSION_FLAG {
-            return Ok(value[2] as i64);
-        }
-
-        Ok(0)
-    }
-}
-
 impl<D: ArrowSink> IndexScanExecutorImpl<D> {
-    /// An integer word of slot `index`: a handle, partition id or table id.
-    #[inline]
-    fn push_word(
-        &mut self,
-        columns: &mut LazyBatchColumnVec,
-        index: usize,
-        word: i64,
-    ) -> Result<()> {
-        if self.sink.claims(index) {
-            self.sink.push_int(index, word)
-        } else {
-            columns[index].mut_decoded().push_int(Some(word));
-            Ok(())
-        }
-    }
-
     #[inline]
     fn decode_int_handle_from_value(&self, mut value: &[u8]) -> Result<i64> {
         // NOTE: it is not `number::decode_i64`.
@@ -662,7 +623,14 @@ impl<D: ArrowSink> IndexScanExecutorImpl<D> {
             DecodeIntHandle if key_payload.is_empty() => {
                 // This is a unique index, and we should look up PK int handle in the value.
                 let handle_val = self.decode_int_handle_from_value(value)?;
-                self.push_word(columns, self.columns_id_without_handle.len(), handle_val)?;
+                if self.sink.claims(self.columns_id_without_handle.len()) {
+                    self.sink
+                        .push_int(self.columns_id_without_handle.len(), handle_val)?;
+                } else {
+                    columns[self.columns_id_without_handle.len()]
+                        .mut_decoded()
+                        .push_int(Some(handle_val));
+                }
                 if self.physical_table_id_column_cnt > 0 {
                     self.process_physical_table_id_column(key, columns)?;
                 }
@@ -675,13 +643,24 @@ impl<D: ArrowSink> IndexScanExecutorImpl<D> {
                 let (handle_val, pid) =
                     self.decode_int_handle_and_partition_from_key(key_payload)?;
                 partition_id = pid;
-                self.push_word(columns, self.columns_id_without_handle.len(), handle_val)?;
+                if self.sink.claims(self.columns_id_without_handle.len()) {
+                    self.sink
+                        .push_int(self.columns_id_without_handle.len(), handle_val)?;
+                } else {
+                    columns[self.columns_id_without_handle.len()]
+                        .mut_decoded()
+                        .push_int(Some(handle_val));
+                }
                 // For global indexes, use the partition ID as physical table ID
                 // instead of the index table ID from the key prefix.
                 if self.physical_table_id_column_cnt > 0 {
                     if let Some(pid) = partition_id {
                         let col_index = columns.columns_len() - 1;
-                        self.push_word(columns, col_index, pid)?;
+                        if self.sink.claims(col_index) {
+                            self.sink.push_int(col_index, pid)?;
+                        } else {
+                            columns[col_index].mut_decoded().push_int(Some(pid));
+                        }
                     } else {
                         self.process_physical_table_id_column(key, columns)?;
                     }
@@ -715,12 +694,20 @@ impl<D: ArrowSink> IndexScanExecutorImpl<D> {
         if self.pid_column_cnt > 0 {
             let pid_col_idx = columns.columns_len() - self.physical_table_id_column_cnt - 1;
             if let Some(pid) = partition_id {
-                self.push_word(columns, pid_col_idx, pid)?;
+                if self.sink.claims(pid_col_idx) {
+                    self.sink.push_int(pid_col_idx, pid)?;
+                } else {
+                    columns[pid_col_idx].mut_decoded().push_int(Some(pid));
+                }
             } else {
                 // No partition ID found in key. Fall back to table ID from key prefix
                 // (local index on a partition has the partition's table ID in the key).
                 let table_id = table::decode_table_id(key)?;
-                self.push_word(columns, pid_col_idx, table_id)?;
+                if self.sink.claims(pid_col_idx) {
+                    self.sink.push_int(pid_col_idx, table_id)?;
+                } else {
+                    columns[pid_col_idx].mut_decoded().push_int(Some(table_id));
+                }
             }
         }
 
@@ -823,6 +810,27 @@ impl<D: ArrowSink> IndexScanExecutorImpl<D> {
         Ok(())
     }
 
+    // get_index_version is the same as getIndexVersion() in the TiDB repo.
+    fn get_index_version(value: &[u8]) -> Result<i64> {
+        if value.len() == 3 || value.len() == 4 {
+            // For the unique index with null value or non-unique index, the length can be 3
+            // or 4 if <= 9.
+            return Ok(1);
+        }
+        if value.len() <= MAX_OLD_ENCODED_VALUE_LEN {
+            return Ok(0);
+        }
+        let tail_len = value[0] as usize;
+        if tail_len >= value.len() {
+            return Err(other_err!("`tail_len`: {} is corrupted", tail_len));
+        }
+        if (tail_len == 0 || tail_len == 1) && value[1] == INDEX_VALUE_VERSION_FLAG {
+            return Ok(value[2] as i64);
+        }
+
+        Ok(0)
+    }
+
     // Process new layout index values in an extensible way,
     // see https://docs.google.com/document/d/1Co5iMiaxitv3okJmLYLJxZYCNChcjzswJMRr-_45Eqg/edit?usp=sharing
     fn process_kv_general(
@@ -874,7 +882,11 @@ impl<D: ArrowSink> IndexScanExecutorImpl<D> {
                     // from key prefix (local index on a partition has the partition's
                     // table ID encoded in the key).
                     let table_id = table::decode_table_id(key)?;
-                    self.push_word(columns, pid_col_idx, table_id)?;
+                    if self.sink.claims(pid_col_idx) {
+                        self.sink.push_int(pid_col_idx, table_id)?;
+                    } else {
+                        columns[pid_col_idx].mut_decoded().push_int(Some(table_id));
+                    }
                 }
                 DecodePartitionIdOp::Pid(_) => {
                     self.decode_pid_columns(columns, pid_col_idx, decode_pid)?;
@@ -1049,11 +1061,25 @@ impl<D: ArrowSink> IndexScanExecutorImpl<D> {
             DecodeHandleOp::Nop => {}
             DecodeHandleOp::IntFromKey(handle) => {
                 let handle = self.decode_int_handle_from_key(handle)?;
-                self.push_word(columns, self.columns_id_without_handle.len(), handle)?;
+                if self.sink.claims(self.columns_id_without_handle.len()) {
+                    self.sink
+                        .push_int(self.columns_id_without_handle.len(), handle)?;
+                } else {
+                    columns[self.columns_id_without_handle.len()]
+                        .mut_decoded()
+                        .push_int(Some(handle));
+                }
             }
             DecodeHandleOp::IntFromValue(handle) => {
                 let handle = self.decode_int_handle_from_value(handle)?;
-                self.push_word(columns, self.columns_id_without_handle.len(), handle)?;
+                if self.sink.claims(self.columns_id_without_handle.len()) {
+                    self.sink
+                        .push_int(self.columns_id_without_handle.len(), handle)?;
+                } else {
+                    columns[self.columns_id_without_handle.len()]
+                        .mut_decoded()
+                        .push_int(Some(handle));
+                }
             }
             DecodeHandleOp::CommonHandle(mut handle) => {
                 let end_index =
@@ -1100,7 +1126,11 @@ impl<D: ArrowSink> IndexScanExecutorImpl<D> {
     ) -> Result<()> {
         let table_id = table::decode_table_id(key)?;
         let col_index = columns.columns_len() - 1;
-        self.push_word(columns, col_index, table_id)
+        if self.sink.claims(col_index) {
+            return self.sink.push_int(col_index, table_id);
+        }
+        columns[col_index].mut_decoded().push_int(Some(table_id));
+        Ok(())
     }
 
     #[inline]
@@ -1114,7 +1144,11 @@ impl<D: ArrowSink> IndexScanExecutorImpl<D> {
             DecodePartitionIdOp::Nop => {}
             DecodePartitionIdOp::Pid(pid) => {
                 let pid = NumberCodec::decode_i64(pid);
-                self.push_word(columns, idx, pid)?;
+                if self.sink.claims(idx) {
+                    self.sink.push_int(idx, pid)?;
+                } else {
+                    columns[idx].mut_decoded().push_int(Some(pid))
+                }
             }
         }
         Ok(())
@@ -3868,15 +3902,15 @@ mod tests {
     #[test]
     fn test_index_version() {
         assert_eq!(
-            IndexScanExecutorImpl::get_index_version(&[0x0, 0x7d, 0x1]).unwrap(),
+            IndexScanExecutorImpl::<NoSink>::get_index_version(&[0x0, 0x7d, 0x1]).unwrap(),
             1
         );
         assert_eq!(
-            IndexScanExecutorImpl::get_index_version(&[0x1, 0x7d, 0x1, 0x31]).unwrap(),
+            IndexScanExecutorImpl::<NoSink>::get_index_version(&[0x1, 0x7d, 0x1, 0x31]).unwrap(),
             1
         );
         assert_eq!(
-            IndexScanExecutorImpl::get_index_version(&[
+            IndexScanExecutorImpl::<NoSink>::get_index_version(&[
                 0x0, 0x7d, 0x1, 0x80, 0x0, 0x2, 0x0, 0x0, 0x0, 0x1, 0x2, 0x1, 0x0, 0x2, 0x0, 0x61,
                 0x31
             ])
@@ -3884,14 +3918,14 @@ mod tests {
             1
         );
         assert_eq!(
-            IndexScanExecutorImpl::get_index_version(&[
+            IndexScanExecutorImpl::<NoSink>::get_index_version(&[
                 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x4, 0x31
             ])
             .unwrap(),
             0
         );
         assert_eq!(
-            IndexScanExecutorImpl::get_index_version(&[0x30]).unwrap(),
+            IndexScanExecutorImpl::<NoSink>::get_index_version(&[0x30]).unwrap(),
             0
         );
     }

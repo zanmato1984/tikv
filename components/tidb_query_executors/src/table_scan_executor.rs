@@ -253,19 +253,6 @@ struct TableScanExecutorImpl<D: ArrowSink = NoSink> {
 }
 
 impl<D: ArrowSink> TableScanExecutorImpl<D> {
-    /// The empty column of slot `index`: decoded for an integer handle or
-    /// system column, raw otherwise. A claimed column gets its (empty)
-    /// entries in bulk (`finish_rows`).
-    fn empty_column(&self, index: usize, decoded: bool, scan_rows: usize) -> LazyBatchColumn {
-        if self.sink.claims(index) {
-            LazyBatchColumn::raw_with_capacity(0)
-        } else if decoded {
-            LazyBatchColumn::decoded_with_capacity_and_tp(scan_rows, EvalType::Int)
-        } else {
-            LazyBatchColumn::raw_with_capacity(scan_rows)
-        }
-    }
-
     fn process_v1(
         &mut self,
         key: &[u8],
@@ -404,14 +391,30 @@ impl<D: ArrowSink> ScanExecutorImpl for TableScanExecutorImpl<D> {
 
             // Fill last `handle_index - 1` columns.
             for i in last_index..*handle_index {
-                let system =
-                    Some(i) == physical_table_id_column_idx || Some(i) == commit_ts_column_idx;
-                columns.push(self.empty_column(i, system, scan_rows));
+                if self.sink.claims(i) {
+                    columns.push(LazyBatchColumn::raw_with_capacity(0));
+                    continue;
+                }
+                if Some(i) == physical_table_id_column_idx || Some(i) == commit_ts_column_idx {
+                    columns.push(LazyBatchColumn::decoded_with_capacity_and_tp(
+                        scan_rows,
+                        EvalType::Int,
+                    ));
+                } else {
+                    columns.push(LazyBatchColumn::raw_with_capacity(scan_rows));
+                }
             }
 
-            // For PK handles, we construct a decoded `VectorValue` because it is directly
-            // stored as i64, without a datum flag, at the end of key.
-            columns.push(self.empty_column(*handle_index, true, scan_rows));
+            if self.sink.claims(*handle_index) {
+                columns.push(LazyBatchColumn::raw_with_capacity(0));
+            } else {
+                // For PK handles, we construct a decoded `VectorValue` because it is directly
+                // stored as i64, without a datum flag, at the end of key.
+                columns.push(LazyBatchColumn::decoded_with_capacity_and_tp(
+                    scan_rows,
+                    EvalType::Int,
+                ));
+            }
 
             last_index = *handle_index + 1;
         }
@@ -421,8 +424,18 @@ impl<D: ArrowSink> ScanExecutorImpl for TableScanExecutorImpl<D> {
         // on 0..columns_len. For the example above, this loop will push:
         // [non-pk, non-pk]
         for i in last_index..columns_len {
-            let system = Some(i) == physical_table_id_column_idx || Some(i) == commit_ts_column_idx;
-            columns.push(self.empty_column(i, system, scan_rows));
+            if self.sink.claims(i) {
+                columns.push(LazyBatchColumn::raw_with_capacity(0));
+                continue;
+            }
+            if Some(i) == physical_table_id_column_idx || Some(i) == commit_ts_column_idx {
+                columns.push(LazyBatchColumn::decoded_with_capacity_and_tp(
+                    scan_rows,
+                    EvalType::Int,
+                ));
+            } else {
+                columns.push(LazyBatchColumn::raw_with_capacity(scan_rows));
+            }
         }
 
         assert_eq!(columns.len(), columns_len);
