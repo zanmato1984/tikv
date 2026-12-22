@@ -9,6 +9,7 @@
 //! UDF functions are also exported and can be used standalone.
 
 #![allow(incomplete_features)]
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 #![feature(proc_macro_hygiene)]
 #![feature(specialization)]
 #![feature(stmt_expr_attributes)]
@@ -38,6 +39,21 @@ mod simple_aggr_executor;
 mod slow_hash_aggr_executor;
 mod stream_aggr_executor;
 mod table_scan_executor;
+mod tiforth_bigint;
+mod tiforth_count;
+mod tiforth_direct;
+#[cfg(feature = "testexport")]
+pub mod tiforth_count_test;
+// Every column declaration maps through this one module.
+mod tiforth_field;
+mod tiforth_limit;
+mod tiforth_memory;
+mod tiforth_projection;
+#[cfg(feature = "testexport")]
+pub mod tiforth_projection_test;
+mod tiforth_resolved;
+mod tiforth_selection;
+mod tiforth_stream;
 mod top_n_executor;
 mod util;
 
