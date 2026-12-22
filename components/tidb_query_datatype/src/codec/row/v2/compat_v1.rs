@@ -24,7 +24,7 @@ pub fn decode_v2_u64(v: &[u8]) -> Result<u64> {
 }
 
 #[inline]
-fn decode_v2_i64(v: &[u8]) -> Result<i64> {
+pub fn decode_v2_i64(v: &[u8]) -> Result<i64> {
     // See `decodeUint` in TiDB.
     match v.len() {
         1 => Ok(i64::from(v[0] as i8)),
@@ -34,6 +34,31 @@ fn decode_v2_i64(v: &[u8]) -> Result<i64> {
         _ => Err(Error::InvalidDataType(
             "Failed to decode row v2 data as i64".to_owned(),
         )),
+    }
+}
+
+/// The 64-bit word of a row v2 integer payload, as `write_v2_as_datum`
+/// followed by `decode_int_datum` produces it: signed kinds and YEAR are
+/// sign-extended, unsigned kinds, ENUM, BIT and SET are zero-extended and
+/// reinterpreted. Returns `None` for a field type that is not stored as an
+/// integer word.
+#[inline]
+pub fn decode_v2_int_word(src: &[u8], ft: &dyn FieldTypeAccessor) -> Option<Result<i64>> {
+    match ft.tp() {
+        FieldTypeTp::LongLong
+        | FieldTypeTp::Tiny
+        | FieldTypeTp::Short
+        | FieldTypeTp::Int24
+        | FieldTypeTp::Long => Some(if ft.is_unsigned() {
+            decode_v2_u64(src).map(|v| v as i64)
+        } else {
+            decode_v2_i64(src)
+        }),
+        FieldTypeTp::Enum | FieldTypeTp::Bit | FieldTypeTp::Set => {
+            Some(decode_v2_u64(src).map(|v| v as i64))
+        }
+        FieldTypeTp::Year => Some(decode_v2_i64(src)),
+        _ => None,
     }
 }
 
@@ -157,6 +182,77 @@ mod tests {
         let mut buf_v1 = vec![];
         buf_v1.write_v2_as_datum(&buf_v2, col.ft()).unwrap();
         buf_v1
+    }
+
+    /// `decode_v2_int_word` returns the word `write_v2_as_datum` followed by
+    /// `decode_int_datum` produces, and the same error, for every integer
+    /// word kind and payload width.
+    #[test]
+    fn test_int_word_matches_datum() {
+        use tipb::FieldType;
+
+        use crate::{
+            FieldTypeFlag,
+            codec::{datum_codec::decode_int_datum, row::v2::decode_v2_int_word},
+        };
+        let kinds = [
+            FieldTypeTp::Tiny,
+            FieldTypeTp::Short,
+            FieldTypeTp::Int24,
+            FieldTypeTp::Long,
+            FieldTypeTp::LongLong,
+            FieldTypeTp::Year,
+            FieldTypeTp::Enum,
+            FieldTypeTp::Bit,
+            FieldTypeTp::Set,
+        ];
+        let payloads: Vec<Vec<u8>> = vec![
+            vec![0x00],
+            vec![0x7f],
+            vec![0x80],
+            vec![0xff],
+            vec![0x00, 0x80],
+            vec![0xff, 0x7f],
+            vec![0xff, 0xff],
+            vec![0x00, 0x00, 0x80],
+            vec![0x00, 0x00, 0x00, 0x80],
+            vec![0xff, 0xff, 0xff, 0xff],
+            vec![0, 0, 0, 0, 0, 0, 0, 0x80],
+            vec![0xff; 8],
+            // Native integer decoding rejects extra bytes, including for BIGINT.
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            vec![],
+            vec![1, 2, 3, 4, 5],
+        ];
+        for kind in kinds {
+            for unsigned in [false, true] {
+                let mut ft = FieldType::default();
+                ft.set_tp(kind as i32);
+                if unsigned {
+                    ft.set_flag(FieldTypeFlag::UNSIGNED.bits());
+                }
+                for payload in &payloads {
+                    let mut datum = vec![];
+                    let expected = datum
+                        .write_v2_as_datum(payload, &ft)
+                        .map(|_| decode_int_datum(&datum).unwrap().unwrap());
+                    let actual = decode_v2_int_word(payload, &ft).unwrap();
+                    let valid = matches!(payload.len(), 1 | 2 | 4 | 8);
+                    assert_eq!(expected.is_ok(), valid, "{kind:?} {unsigned} {payload:?}");
+                    match (expected, actual) {
+                        (Ok(e), Ok(a)) => assert_eq!(e, a, "{kind:?} {unsigned} {payload:?}"),
+                        (Err(e), Err(a)) => {
+                            assert_eq!(e.to_string(), a.to_string(), "{kind:?} {payload:?}")
+                        }
+                        (e, a) => panic!("{kind:?} {unsigned} {payload:?}: {e:?} vs {a:?}"),
+                    }
+                }
+            }
+        }
+        let mut ft = FieldType::default();
+        ft.set_tp(FieldTypeTp::VarChar as i32);
+        assert!(decode_v2_int_word(&[1], &ft).is_none());
     }
 
     #[test]
