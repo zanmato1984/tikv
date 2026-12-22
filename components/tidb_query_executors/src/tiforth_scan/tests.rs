@@ -205,10 +205,25 @@ fn integers_of_every_width_and_source() {
         (FieldTypeTp::Short, 5, unsigned, vec![0, 65535]),
         (FieldTypeTp::Int24, 9, none, vec![-8_388_608, 0, 8_388_607]),
         (FieldTypeTp::Int24, 8, unsigned, vec![0, 16_777_215]),
-        (FieldTypeTp::Long, 11, none, vec![i32::MIN as i64, -1, i32::MAX as i64]),
+        (
+            FieldTypeTp::Long,
+            11,
+            none,
+            vec![i32::MIN as i64, -1, i32::MAX as i64],
+        ),
         (FieldTypeTp::Long, 10, unsigned, vec![0, u32::MAX as i64]),
-        (FieldTypeTp::LongLong, 20, none, vec![i64::MIN, -1, 0, i64::MAX]),
-        (FieldTypeTp::LongLong, 20, unsigned, vec![0, 1, -1, i64::MIN]),
+        (
+            FieldTypeTp::LongLong,
+            20,
+            none,
+            vec![i64::MIN, -1, 0, i64::MAX],
+        ),
+        (
+            FieldTypeTp::LongLong,
+            20,
+            unsigned,
+            vec![0, 1, -1, i64::MIN],
+        ),
     ] {
         let native = field(tp, flen, 0, flags);
         let typed = |v: i64| {
@@ -235,7 +250,12 @@ fn integers_of_every_width_and_source() {
     let bigint = field(FieldTypeTp::LongLong, 20, 0, none);
     let mut long = 0x0102_0304_0506_0708_i64.to_le_bytes().to_vec();
     long.push(0xff);
-    same("long BIGINT payload", &bigint, vec![Cell::V2(long)], &config);
+    same(
+        "long BIGINT payload",
+        &bigint,
+        vec![Cell::V2(long)],
+        &config,
+    );
 }
 
 /// A COUNT key reads any integer declaration as its 64-bit word.
@@ -311,7 +331,12 @@ fn decimals_as_working_words() {
         ),
         (38, 0, vec!["12345678901234567890123456789012345678", "-1"]),
     ] {
-        let native = field(FieldTypeTp::NewDecimal, flen, decimal, FieldTypeFlag::empty());
+        let native = field(
+            FieldTypeTp::NewDecimal,
+            flen,
+            decimal,
+            FieldTypeFlag::empty(),
+        );
         let mut cells = vec![Cell::Null];
         for text in values {
             let d = Decimal::from_str(text).unwrap();
@@ -319,7 +344,12 @@ fn decimals_as_working_words() {
             cells.push(value(&mut ctx, Datum::Dec(d)));
             cells.push(key(&mut ctx, Datum::Dec(d)));
         }
-        same(&format!("DECIMAL({flen},{decimal})"), &native, cells, &config);
+        same(
+            &format!("DECIMAL({flen},{decimal})"),
+            &native,
+            cells,
+            &config,
+        );
     }
 }
 
@@ -449,7 +479,12 @@ fn vectors_from_payloads_and_datums() {
     use tidb_query_datatype::codec::mysql::VectorFloat32Encoder;
     let config = config();
     let mut ctx = EvalContext::new(config.clone());
-    let native = field(FieldTypeTp::TiDbVectorFloat32, -1, 0, FieldTypeFlag::empty());
+    let native = field(
+        FieldTypeTp::TiDbVectorFloat32,
+        -1,
+        0,
+        FieldTypeFlag::empty(),
+    );
     let mut cells = vec![Cell::Null];
     for lanes in [vec![], vec![1.0, -2.5], vec![0.25; 300]] {
         let vector = VectorFloat32::from_f32(lanes).unwrap();
@@ -493,11 +528,26 @@ fn decode_error_keeps_rows_before_it() {
 fn invalid_payload_width_fails_in_phase_a() {
     let config = config();
     for (native, payload) in [
-        (field(FieldTypeTp::Tiny, 4, 0, FieldTypeFlag::empty()), vec![1, 2, 3]),
-        (field(FieldTypeTp::Long, 10, 0, FieldTypeFlag::UNSIGNED), vec![1, 2, 3]),
-        (field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::empty()), vec![1; 7]),
-        (field(FieldTypeTp::DateTime, 19, 0, FieldTypeFlag::empty()), vec![1; 5]),
-        (field(FieldTypeTp::Duration, 10, 0, FieldTypeFlag::empty()), vec![1; 3]),
+        (
+            field(FieldTypeTp::Tiny, 4, 0, FieldTypeFlag::empty()),
+            vec![1, 2, 3],
+        ),
+        (
+            field(FieldTypeTp::Long, 10, 0, FieldTypeFlag::UNSIGNED),
+            vec![1, 2, 3],
+        ),
+        (
+            field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::empty()),
+            vec![1; 7],
+        ),
+        (
+            field(FieldTypeTp::DateTime, 19, 0, FieldTypeFlag::empty()),
+            vec![1; 5],
+        ),
+        (
+            field(FieldTypeTp::Duration, 10, 0, FieldTypeFlag::empty()),
+            vec![1; 3],
+        ),
     ] {
         let mut datum = Vec::new();
         let native_error = datum
@@ -523,10 +573,19 @@ fn out_of_range_integer_fails_where_the_import_truncates() {
     for (native, word) in [
         (field(FieldTypeTp::Tiny, 4, 0, FieldTypeFlag::empty()), 300),
         (field(FieldTypeTp::Tiny, 3, 0, FieldTypeFlag::UNSIGNED), -1),
-        (field(FieldTypeTp::Int24, 9, 0, FieldTypeFlag::empty()), 1 << 23),
-        (field(FieldTypeTp::Long, 10, 0, FieldTypeFlag::UNSIGNED), 1 << 32),
+        (
+            field(FieldTypeTp::Int24, 9, 0, FieldTypeFlag::empty()),
+            1 << 23,
+        ),
+        (
+            field(FieldTypeTp::Long, 10, 0, FieldTypeFlag::UNSIGNED),
+            1 << 32,
+        ),
     ] {
-        let cells = vec![value(&mut ctx, Datum::I64(1)), value(&mut ctx, Datum::I64(word))];
+        let cells = vec![
+            value(&mut ctx, Datum::I64(1)),
+            value(&mut ctx, Datum::I64(word)),
+        ];
         let (today, field) = imported(&native, &cells, &config);
         assert!(today.is_ok(), "{word}");
         let target = ScanTarget::decode(&native, field).unwrap();
@@ -779,8 +838,5 @@ fn publish_records_the_in_receipt() {
         assert_eq!(receipt.rows, 2);
         assert!(receipt.ns > 0);
     }
-    assert_eq!(
-        receipts.iter().map(|r| r.bytes).sum::<u64>(),
-        staged as u64
-    );
+    assert_eq!(receipts.iter().map(|r| r.bytes).sum::<u64>(), staged as u64);
 }

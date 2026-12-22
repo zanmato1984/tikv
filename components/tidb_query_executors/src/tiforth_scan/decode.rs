@@ -26,13 +26,11 @@ use tidb_query_datatype::{
         data_type::Real,
         datum,
         datum_codec::{
-            DatumPayloadDecoder, decode_bytes_datum, decode_date_time_datum,
-            decode_decimal_datum, decode_duration_datum, decode_int_datum, decode_json_datum,
-            decode_real_datum, decode_vector_float32_datum,
+            DatumPayloadDecoder, decode_bytes_datum, decode_date_time_datum, decode_decimal_datum,
+            decode_duration_datum, decode_int_datum, decode_json_datum, decode_real_datum,
+            decode_vector_float32_datum,
         },
-        mysql::{
-            Decimal, Duration, JsonDecoder, VectorFloat32Decoder, VectorFloat32Encoder,
-        },
+        mysql::{Decimal, Duration, JsonDecoder, VectorFloat32Decoder, VectorFloat32Encoder},
         row::v2::{decode_v2_i64, decode_v2_int_word, decode_v2_u64},
     },
     expr::EvalContext,
@@ -408,12 +406,8 @@ fn words(
         }
     }
     let nulls = validity.map(|map| NullBuffer::new(map.freeze()));
-    let array = FixedSizeBinaryArray::try_new(
-        WIDTH as i32,
-        values.freeze().into_inner(),
-        nulls,
-    )
-    .map_err(scan_diagnostic)?;
+    let array = FixedSizeBinaryArray::try_new(WIDTH as i32, values.freeze().into_inner(), nulls)
+        .map_err(scan_diagnostic)?;
     Ok((Pending::Fixed(Arc::new(array)), failed))
 }
 

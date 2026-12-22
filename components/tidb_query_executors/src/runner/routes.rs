@@ -28,10 +28,10 @@ struct Capture {
 /// One timed conversion at the TiForth boundary, timed with two clock
 /// reads:
 ///
-/// - `in`: a scan converting the stored cells it staged into TiForth's
-///   Arrow layout (`tiforth_scan`, phase B), once per scan page with rows.
-/// - `out`: the runner encoding a TiForth root's Arrow pages into the
-///   response, once per batch with rows.
+/// - `in`: a scan converting the stored cells it staged into TiForth's Arrow
+///   layout (`tiforth_scan`, phase B), once per scan page with rows.
+/// - `out`: the runner encoding a TiForth root's Arrow pages into the response,
+///   once per batch with rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoundaryReceipt {
     pub direction: &'static str,

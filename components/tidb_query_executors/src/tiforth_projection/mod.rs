@@ -517,11 +517,7 @@ impl<Src: BatchExecutor> ProjectionExec<Src> {
             if output.columns_len() == 0 {
                 output = part;
             } else if part.rows_len() > 0 {
-                for (into, from) in output
-                    .as_mut_slice()
-                    .iter_mut()
-                    .zip(part.as_mut_slice())
-                {
+                for (into, from) in output.as_mut_slice().iter_mut().zip(part.as_mut_slice()) {
                     into.mut_decoded().append(from.mut_decoded());
                 }
             }

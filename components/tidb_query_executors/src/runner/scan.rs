@@ -289,10 +289,7 @@ fn not_null(sig: ScalarFuncSig, slot: usize, fields: &[FieldType]) -> Expr {
         expr.mut_children().push(child);
         expr
     };
-    unary(
-        ScalarFuncSig::UnaryNotInt,
-        unary(sig, column(slot, fields)),
-    )
+    unary(ScalarFuncSig::UnaryNotInt, unary(sig, column(slot, fields)))
 }
 
 #[derive(Debug, PartialEq)]
@@ -431,7 +428,11 @@ fn assert_receipts(outcome: &Outcome, scanned: u64) {
         .filter(|r| r.direction == "in")
         .collect();
     assert!(!inbound.is_empty(), "{:?}", outcome.receipts);
-    assert!(inbound.iter().all(|r| r.ns > 0 && r.rows > 0 && r.bytes > 0));
+    assert!(
+        inbound
+            .iter()
+            .all(|r| r.ns > 0 && r.rows > 0 && r.bytes > 0)
+    );
     assert_eq!(
         inbound.iter().map(|r| r.rows).sum::<u64>(),
         scanned,
@@ -703,7 +704,9 @@ fn index_scans_hand_every_type_to_tiforth() {
             assert_scan_decoded(&outcome);
         }
     }
-    let expressions: Vec<_> = (0..fields.len()).map(|slot| column(slot, &fields)).collect();
+    let expressions: Vec<_> = (0..fields.len())
+        .map(|slot| column(slot, &fields))
+        .collect();
     for paging in [None, Some(33)] {
         let request = dag(
             vec![index_scan(&fields), project(expressions.clone())],
@@ -751,9 +754,11 @@ fn scan_errors_precede_decode_errors() {
     };
     // A bytes datum in the SMALLINT column: a decode error.
     let corrupt = |ctx: &mut EvalContext, handle: i64| {
-        let row = table::encode_row(ctx, vec![Datum::I64(1), Datum::Bytes(b"x".to_vec())], &[
-            2, 3,
-        ])
+        let row = table::encode_row(
+            ctx,
+            vec![Datum::I64(1), Datum::Bytes(b"x".to_vec())],
+            &[2, 3],
+        )
         .unwrap();
         (table::encode_row_key(TABLE, handle), row)
     };
@@ -843,7 +848,11 @@ fn timestamp_routes_bind_only_in_a_zone_tiforth_holds() {
         let id = format!("zone {name:?} {offset}");
         let mut filter = selection(vec![not_null(ScalarFuncSig::TimeIsNull, 12, &fields)]);
         filter.set_executor_id(id.clone());
-        let mut request = dag(vec![scan(&fields), filter], output.clone(), EncodeType::TypeChunk);
+        let mut request = dag(
+            vec![scan(&fields), filter],
+            output.clone(),
+            EncodeType::TypeChunk,
+        );
         request.set_time_zone_name(name.into());
         request.set_time_zone_offset(offset);
         let watch = crate::tiforth_projection_test::observe(&id);
@@ -851,7 +860,14 @@ fn timestamp_routes_bind_only_in_a_zone_tiforth_holds() {
         assert!(rows(&native) > 0, "{id}");
         let capture = RouteCapture::new("zone:1".into(), id.clone());
         let quota = Some(Arc::new(MemoryQuota::new(64 << 20)));
-        let tiforth = pages(&request, &entries, table_range(), None, quota, Some(capture.clone()));
+        let tiforth = pages(
+            &request,
+            &entries,
+            table_range(),
+            None,
+            quota,
+            Some(capture.clone()),
+        );
         assert_eq!(tiforth, native, "{id}");
         let routes = capture.take();
         assert_eq!(routes[1]["operator"], "TypeSelection", "{id}");
@@ -877,7 +893,14 @@ fn timestamp_routes_bind_only_in_a_zone_tiforth_holds() {
         let capture = RouteCapture::new("zone-limit:1".into(), id.clone());
         let quota = Some(Arc::new(MemoryQuota::new(64 << 20)));
         let native = pages(&request, &entries, table_range(), None, None, None);
-        let tiforth = pages(&request, &entries, table_range(), None, quota, Some(capture.clone()));
+        let tiforth = pages(
+            &request,
+            &entries,
+            table_range(),
+            None,
+            quota,
+            Some(capture.clone()),
+        );
         assert_eq!(tiforth, native, "{id}");
         let routes = capture.take();
         assert_eq!(routes[2]["operator"], "TypeLimit", "{id}");
@@ -912,7 +935,14 @@ fn integer_selection_does_not_bind_an_unused_zone() {
         let quota = Some(Arc::new(MemoryQuota::new(64 << 20)));
         let native = pages(&request, &entries, table_range(), None, None, None);
         assert!(rows(&native) > 0);
-        let tiforth = pages(&request, &entries, table_range(), None, quota, Some(capture.clone()));
+        let tiforth = pages(
+            &request,
+            &entries,
+            table_range(),
+            None,
+            quota,
+            Some(capture.clone()),
+        );
         assert_eq!(tiforth, native);
         let routes = capture.take();
         assert_eq!(routes[1]["operator"], "TypeSelection");

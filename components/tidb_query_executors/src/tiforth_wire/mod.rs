@@ -141,7 +141,9 @@ impl WriteBack {
             Self::Projection => crate::tiforth_projection::output_columns(page, schema),
             Self::Aggregate => crate::tiforth_count::aggregate_columns(page),
             Self::Count => crate::tiforth_count::count_columns(page),
-            Self::Scan => Err(other_err!("TiForth response: a scan page has no write-back")),
+            Self::Scan => Err(other_err!(
+                "TiForth response: a scan page has no write-back"
+            )),
         }
     }
 

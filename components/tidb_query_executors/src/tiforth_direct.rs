@@ -188,7 +188,10 @@ impl DirectPage {
 
     /// The Arrow pages, as (first row, rows).
     pub fn ranges(&self) -> Vec<(usize, usize)> {
-        self.parts.iter().map(|part| (part.start, part.len)).collect()
+        self.parts
+            .iter()
+            .map(|part| (part.start, part.len))
+            .collect()
     }
 
     fn part_of(&self, row: usize) -> Option<&Part> {
@@ -323,7 +326,13 @@ impl DirectPage {
         let mut fields: Vec<FieldRef> = Vec::with_capacity(decoded.len());
         for (column, &slot) in decoded.iter().enumerate() {
             permutation[slot] = column;
-            let field = &targets[slot].as_ref().unwrap().decode.as_ref().unwrap().field;
+            let field = &targets[slot]
+                .as_ref()
+                .unwrap()
+                .decode
+                .as_ref()
+                .unwrap()
+                .field;
             // The encoder reads no nullability: a stored NULL can sit under
             // a NOT NULL declaration.
             fields.push(Arc::new(Field::clone(field).with_nullable(true)));

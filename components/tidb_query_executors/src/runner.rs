@@ -480,9 +480,8 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
         use crate::tiforth_resolved::{needs_time_zone, request_zone, settings_in_zone};
         // Validate flags even if the zone will prevent binding. Only a plan
         // that cannot observe the time zone can use the default below.
-        let mut settings = settings_in_zone(&config, CivilTimeZone::UTC).map_err(|reason| {
-            tidb_query_common::error::EvaluateError::Other(reason.to_string())
-        })?;
+        let mut settings = settings_in_zone(&config, CivilTimeZone::UTC)
+            .map_err(|reason| tidb_query_common::error::EvaluateError::Other(reason.to_string()))?;
         if executor_descriptors.iter().any(needs_time_zone) {
             match request_zone(&config, dag_zone) {
                 Ok(zone) => {
@@ -1231,7 +1230,8 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                             )
                         } else {
                             engine = Engine::Native(
-                                refusal(ed.get_executor_id()).unwrap_or_else(|| "switch_off".into()),
+                                refusal(ed.get_executor_id())
+                                    .unwrap_or_else(|| "switch_off".into()),
                             );
                             Box::new(
                                 BatchLimitExecutor::new(

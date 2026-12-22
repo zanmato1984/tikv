@@ -9,20 +9,20 @@
 //!
 //! - Phase A runs in the scan loop ([`ArrowSink`]). It stages each claimed
 //!   cell's storage bytes as they are: a row v2 payload, a v1 value datum, a
-//!   common handle or index key datum, the column default, NULL, or an
-//!   integer word (the integer handle, a table or partition id, the commit
-//!   ts). This is storage read, as native's raw fill, and it raises the
-//!   errors native's fill raises: the width of a row v2 integer, date or
-//!   time payload, a missing NOT NULL value, a corrupt key.
-//! - Phase B runs when the scan publishes the page ([`ScanSink::publish`]).
-//!   It converts the staged page to Arrow column by column. This is the one
-//!   inbound boundary conversion: it is timed with two clock reads per page
-//!   and recorded as the `in` boundary receipt. Every value goes through the
-//!   decoder native's consumers use on the same datum (`decode_*_datum`, or
-//!   the payload reader the datum written from a v2 payload reaches), with
-//!   the scan's `EvalContext`, so values, errors and warnings (time zone,
-//!   SQL mode) are native's. The value is then laid out as the stage-side
-//!   import laid it out.
+//!   common handle or index key datum, the column default, NULL, or an integer
+//!   word (the integer handle, a table or partition id, the commit ts). This is
+//!   storage read, as native's raw fill, and it raises the errors native's fill
+//!   raises: the width of a row v2 integer, date or time payload, a missing NOT
+//!   NULL value, a corrupt key.
+//! - Phase B runs when the scan publishes the page ([`ScanSink::publish`]). It
+//!   converts the staged page to Arrow column by column. This is the one
+//!   inbound boundary conversion: it is timed with two clock reads per page and
+//!   recorded as the `in` boundary receipt. Every value goes through the
+//!   decoder native's consumers use on the same datum (`decode_*_datum`, or the
+//!   payload reader the datum written from a v2 payload reaches), with the
+//!   scan's `EvalContext`, so values, errors and warnings (time zone, SQL mode)
+//!   are native's. The value is then laid out as the stage-side import laid it
+//!   out.
 //!
 //! A slot the response encoder outputs but no TiForth stage reads is staged
 //! and not decoded: the encoder writes its stored cells as native writes a
@@ -35,17 +35,16 @@
 //!
 //! Differences from native's lazy decode, all needing corrupt data:
 //!
-//! - Decoding is eager: a corrupt cell fails the page even when a Selection
-//!   or LIMIT later drops its row.
+//! - Decoding is eager: a corrupt cell fails the page even when a Selection or
+//!   LIMIT later drops its row.
 //! - A stored integer outside its declared width (TINYINT through INT, and
-//!   MEDIUMINT's 24 bits in Int32 storage) fails the decode; native passes
-//!   the 64-bit word on. Nothing is truncated.
-//! - A civil value TiForth's calendar rejects (a year above 9999, an hour
-//!   above 23) fails the decode; native's DATE and DATETIME decode is
-//!   unchecked.
-//! - A Binary, JSON or vector column holds at most `i32::MAX` bytes (lanes)
-//!   per Arrow page: a larger scan page is split into several Arrow pages
-//!   over the same rows, and a single cell above it fails.
+//!   MEDIUMINT's 24 bits in Int32 storage) fails the decode; native passes the
+//!   64-bit word on. Nothing is truncated.
+//! - A civil value TiForth's calendar rejects (a year above 9999, an hour above
+//!   23) fails the decode; native's DATE and DATETIME decode is unchecked.
+//! - A Binary, JSON or vector column holds at most `i32::MAX` bytes (lanes) per
+//!   Arrow page: a larger scan page is split into several Arrow pages over the
+//!   same rows, and a single cell above it fails.
 
 mod decode;
 mod gather;
@@ -397,14 +396,12 @@ impl Kind {
                 DataType::Decimal256(precision, scale) => Kind::Decimal256 { precision, scale },
                 _ => return None,
             },
-            FieldTypeTp::Date | FieldTypeTp::DateTime | FieldTypeTp::Timestamp => {
-                match data_type {
-                    DataType::Struct(fields) => Kind::Civil {
-                        fields: fields.clone(),
-                    },
-                    _ => return None,
-                }
-            }
+            FieldTypeTp::Date | FieldTypeTp::DateTime | FieldTypeTp::Timestamp => match data_type {
+                DataType::Struct(fields) => Kind::Civil {
+                    fields: fields.clone(),
+                },
+                _ => return None,
+            },
             FieldTypeTp::Duration => match data_type {
                 DataType::Duration(TimeUnit::Nanosecond) => Kind::Duration,
                 _ => return None,
@@ -418,9 +415,9 @@ impl Kind {
                 Kind::Json
             }
             FieldTypeTp::TiDbVectorFloat32 => match data_type {
-                DataType::List(item) if item.data_type() == &DataType::Float32 => Kind::Vector {
-                    item: item.clone(),
-                },
+                DataType::List(item) if item.data_type() == &DataType::Float32 => {
+                    Kind::Vector { item: item.clone() }
+                }
                 _ => return None,
             },
             FieldTypeTp::VarChar
@@ -843,7 +840,14 @@ fn convert(
             );
             fail(&mut failure, &mut limit, slot.staged.len(), error);
         }
-        match decode::column(decoder, &slot.target.native, &slot.staged, limit, ctx, memory) {
+        match decode::column(
+            decoder,
+            &slot.target.native,
+            &slot.staged,
+            limit,
+            ctx,
+            memory,
+        ) {
             Ok((column, error)) => {
                 if let Some((row, error)) = error {
                     fail(&mut failure, &mut limit, row, error);

@@ -272,7 +272,9 @@ impl InputProjection {
         direct: Option<&crate::tiforth_direct::DirectPage>,
     ) -> Result<RecordBatch> {
         let result = (|| {
-            let arrays = self.typed.arrays(columns, rows, &self.raw, memory, direct)?;
+            let arrays = self
+                .typed
+                .arrays(columns, rows, &self.raw, memory, direct)?;
             let schema = crate::tiforth_bigint::observed_schema(&self.raw, &arrays);
             let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(rows.len()));
             let raw =

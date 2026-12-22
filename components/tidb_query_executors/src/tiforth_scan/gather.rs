@@ -11,9 +11,7 @@ use std::sync::Arc;
 use arrow_array::{
     Array, ArrayRef, ArrowPrimitiveType, BinaryArray, FixedSizeBinaryArray, Float32Array,
     ListArray, PrimitiveArray, StructArray, UInt8Array, UInt64Array,
-    types::{
-        Decimal128Type, Decimal256Type, DurationNanosecondType, Float32Type, Float64Type,
-    },
+    types::{Decimal128Type, Decimal256Type, DurationNanosecondType, Float32Type, Float64Type},
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, TimeUnit};
@@ -104,10 +102,7 @@ pub(crate) fn gather(
                 .iter()
                 .map(|array| {
                     let array = downcast::<StructArray>(*array)?;
-                    Ok((
-                        array.column(0).as_ref(),
-                        array.column(1).as_ref(),
-                    ))
+                    Ok((array.column(0).as_ref(), array.column(1).as_ref()))
                 })
                 .collect::<Result<Vec<_>>>()?;
             let packed: Vec<&dyn Array> = children.iter().map(|(packed, _)| *packed).collect();

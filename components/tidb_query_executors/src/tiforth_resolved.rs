@@ -115,8 +115,8 @@ pub(crate) fn node_kind(expr: &Expr) -> NodeKind<'static> {
 ///
 /// - a named zone by that name, from TiForth's zone database;
 /// - an offset-only DAG as the same fixed offset. When `dag` (the DAG's own
-///   name and offset) is given, the offset is the DAG's: EvalConfig narrows
-///   it to 32 bits, and TiForth does not read the narrowed one;
+///   name and offset) is given, the offset is the DAG's: EvalConfig narrows it
+///   to 32 bits, and TiForth does not read the narrowed one;
 /// - System as chrono's process zone (CivilTimeZone::Local), as TiKV's
 ///   `Tz::Local` reads it; the TZ variable is not re-read per request.
 ///
@@ -380,7 +380,10 @@ mod tiforth_time_zone {
     #[test]
     fn an_offset_only_zone_is_that_fixed_offset() {
         for offset in [0, 20_700, -3600, 86_399, -86_399] {
-            assert_eq!(bind("", offset), Ok(CivilTimeZone::fixed(offset as i32).unwrap()));
+            assert_eq!(
+                bind("", offset),
+                Ok(CivilTimeZone::fixed(offset as i32).unwrap())
+            );
         }
         // An offset no zone has fails the request natively.
         assert!(bind("", 86_400).is_err());
