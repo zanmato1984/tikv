@@ -9,7 +9,7 @@ use arrow_buffer::NullBuffer;
 use arrow_schema::SchemaRef;
 use broken_pipeline::{
     CompileError, Pipeline, PipelineChannel, PipelineTypes, SharedAwaiter, SharedPipeOp,
-    SharedResumer, SharedSinkOp, TaskContext, TaskGroup,
+    SharedResumer, SharedSinkOp, SharedSourceOp, TaskContext, TaskGroup,
 };
 use broken_pipeline_schedule::detail::{SingleThreadAwaiter, SingleThreadResumer};
 use tidb_query_common::Result as NativeResult;
@@ -312,22 +312,37 @@ pub(super) async fn prepare_count(
     // After supply every input task still runs, even on a one-page request.
     let mut first = Some(input.clone());
     let budget = input.budget.clone();
-    prepare_with(sink, input, vec![], output, move |group| {
-        let budget = budget.clone();
-        let reader = first.take();
-        async move {
-            if let Some(reader) = reader.filter(|reader| {
-                group.num_tasks() == reader.tasks()
-                    && group.num_tasks() <= crate::tiforth_stream::MAX_TASKS
-                    && group.task().hint().kind == broken_pipeline::TaskHintType::Cpu
-                    && group.continuation().is_none()
-            }) {
-                first_demand(&reader).await?;
+    let source = prepare_with(
+        sink,
+        input.tasks(),
+        input,
+        vec![],
+        budget.clone(),
+        |groups| {
+            if groups.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::Protocol("unexpected native source frontend"))
             }
-            run(group, budget).await
-        }
-    })
-    .await
+        },
+        move |group| {
+            let budget = budget.clone();
+            let reader = first.take();
+            async move {
+                if let Some(reader) = reader.filter(|reader| {
+                    group.num_tasks() == reader.tasks()
+                        && group.num_tasks() <= crate::tiforth_stream::MAX_TASKS
+                        && group.task().hint().kind == broken_pipeline::TaskHintType::Cpu
+                        && group.continuation().is_none()
+                }) {
+                    first_demand(&reader).await?;
+                }
+                run(group, budget).await
+            }
+        },
+    )
+    .await?;
+    Ok(vec![PipelineChannel::new(source, output)])
 }
 
 async fn first_demand(input: &Input) -> Result<(), Error> {
@@ -365,29 +380,35 @@ async fn first_demand(input: &Input) -> Result<(), Error> {
 
 pub(super) async fn prepare_projected(
     sink: SharedSinkOp<Types>,
-    input: Arc<Input>,
+    tasks: usize,
+    input: SharedSourceOp<Types>,
     pipes: Vec<SharedPipeOp<Types>>,
-    result_pipes: Vec<SharedPipeOp<Types>>,
-) -> Result<Channels, Error> {
-    let budget = input.budget.clone();
-    prepare_with(sink, input, pipes, result_pipes, move |group| {
-        run(group, budget.clone())
-    })
+    budget: Budget,
+) -> Result<SharedSourceOp<Types>, Error> {
+    prepare_with(
+        sink,
+        tasks,
+        input,
+        pipes,
+        budget.clone(),
+        |_| Ok(()),
+        move |group| run(group, budget.clone()),
+    )
     .await
 }
 
 async fn prepare_with<F>(
     sink: SharedSinkOp<Types>,
-    input: Arc<Input>,
+    tasks: usize,
+    input: SharedSourceOp<Types>,
     pipes: Vec<SharedPipeOp<Types>>,
-    result_pipes: Vec<SharedPipeOp<Types>>,
+    budget: Budget,
+    check: impl FnMut(&[TaskGroup<Types>]) -> Result<(), Error>,
     feed_group: impl FnMut(TaskGroup<Types>) -> F,
-) -> Result<Channels, Error>
+) -> Result<SharedSourceOp<Types>, Error>
 where
     F: std::future::Future<Output = Result<(), Error>>,
 {
-    let budget = input.budget.clone();
-    let tasks = input.tasks();
     let feed = Pipeline::new(
         "TiKV blocking input",
         vec![PipelineChannel::new(input, pipes)],
@@ -396,24 +417,13 @@ where
     // The input stage runs on the input's tasks; the result stage on one.
     let producer = SinkProducer::compile(&feed, tasks)?;
     drop(feed);
-    let fed = producer
-        .feed(
-            |groups| {
-                if groups.is_empty() {
-                    Ok(())
-                } else {
-                    Err(Error::Protocol("unexpected native source frontend"))
-                }
-            },
-            feed_group,
-        )
-        .await?;
-    let output = fed
+    // A previous sink can yield a source with preparation groups
+    // (e.g. TopN merge). Dispatch them on the same CPU runner.
+    producer
+        .feed(check, feed_group)
+        .await?
         .complete(move |group| run(group, budget.clone()))
         .await?
         .into_source()
-        .ok_or(Error::Protocol("bound operator has no result"))?;
-    // serial_cpu prepares the output source (including any TopN merge)
-    // and compiles only the terminal data stage for one task.
-    Ok(vec![PipelineChannel::new(output, result_pipes)])
+        .ok_or(Error::Protocol("bound operator has no result"))
 }

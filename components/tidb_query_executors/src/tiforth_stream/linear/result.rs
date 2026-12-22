@@ -65,10 +65,6 @@ pub(super) fn column(array: &ArrayRef, field: &FieldRef) -> ArrayRef {
 }
 
 impl Builder {
-    pub(crate) fn has_breaker(&self) -> bool {
-        self.result.is_some()
-    }
-
     pub(crate) fn after_count(
         slot: usize,
         count: CountPlan,
@@ -94,11 +90,42 @@ impl Builder {
     pub(crate) fn after_blocker(
         slot: usize,
         tp: ExecType,
-        plan: BlockingPlan,
+        mut plan: BlockingPlan,
         _id: &str,
-        prefix: Option<Builder>,
+        mut prefix: Option<Builder>,
     ) -> Self {
         let mut builder = plan.result_builder();
+        if let Some(mut child) = prefix.take_if(|b| b.result.is_some()) {
+            // Resolve aliases while the child still describes its result
+            // channel. No slot of this consumer reads the scan directly.
+            let rows = Arc::default();
+            let meter = child.stages.is_empty().then(|| Arc::clone(&rows));
+            plan.read_result(&mut child, meter);
+            let mut pending = child.result.take().unwrap();
+            let Producer::General {
+                plan: head,
+                tp: previous,
+                ..
+            } = &mut pending.producer
+            else {
+                unreachable!("specialized COUNT has no downstream sink");
+            };
+            head.follow(
+                *previous,
+                ResultStages {
+                    stages: child.stages,
+                    nodes: child.nodes,
+                    limits: child.limits,
+                    summary: ExecSummaryCollectorEnabled::new(pending.slot),
+                    rows,
+                },
+                plan,
+            );
+            pending.slot = slot;
+            *previous = tp;
+            builder.result = Some(pending);
+            return builder;
+        }
         builder.result = Some(Box::new(Pending {
             slot,
             prefix: prefix.map(Box::new),
@@ -140,11 +167,10 @@ impl Builder {
             })
         });
         let record = |tp, tail: Option<&ResultStages>| {
-            routes.stream(slot, tp, root);
             if let Some(result) = tail {
-                for node in &result.nodes {
-                    routes.stream(node.summary.get_output_index(), node.tp, root);
-                }
+                result.record(routes, tp, root);
+            } else {
+                routes.stream(slot, tp, root);
             }
         };
         match producer {
@@ -192,6 +218,7 @@ impl Builder {
                 };
                 #[cfg(any(test, feature = "testexport"))]
                 let exec = exec.with_boundary(routes.boundary(root));
+                exec.record_channels(routes, root);
                 record(tp, exec.result.as_deref());
                 if exec.result.is_some() {
                     Ok(Box::new(exec))
@@ -298,6 +325,13 @@ pub(super) fn adapt(
 }
 
 impl ResultStages {
+    pub(crate) fn record(&self, routes: &Routes, tp: ExecType, root: usize) {
+        routes.stream(self.summary.get_output_index(), tp, root);
+        for node in &self.nodes {
+            routes.stream(node.summary.get_output_index(), node.tp, root);
+        }
+    }
+
     pub(crate) fn pipes(
         &mut self,
         #[cfg(feature = "testexport")] count: Option<CountTrace>,

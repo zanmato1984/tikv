@@ -501,7 +501,16 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
     });
     let linear = intermediate_output_descriptors.is_empty() && linear_table;
     let unpaged = !is_scanned_range_aware && linear;
-    let unpaged_quota = aggregate_quota.filter(|_| unpaged);
+    // The dedicated one-key COUNT source only feeds streaming consumers.
+    // Use the general aggregate when another sink may need its result.
+    let unpaged_quota = aggregate_quota.filter(|_| {
+        unpaged
+            && executor_descriptors
+                .iter()
+                .filter(|e| e.get_tp() == ExecType::TypeAggregation)
+                .nth(1)
+                .is_none()
+    });
     let expression_quota = operator_memory;
     // A paged request resumes from the scanned range of the page it returns;
     // it runs every TiForth pipeline on one task.
@@ -702,7 +711,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                 && config
                     .paging_size
                     .is_some_and(|page| ed.get_top_n().get_limit() > page)));
-        if !streaming && (!feed || stream.as_ref().is_some_and(|builder| builder.has_breaker())) {
+        if !streaming && !feed {
             if let Some(plan) = stream.take() {
                 executor = plan.finish_dag(executor, chain.as_mut(), &routes)?;
             }
