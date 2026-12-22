@@ -401,21 +401,18 @@ fn reals_match_the_write_back() {
 fn a_valid_nan_fails_as_the_write_back_fails() {
     let mut ctx = EvalContext::default();
     let valid = Some(vec![true; ROWS]);
-    for (writer, prefix) in [
-        (WriteBack::Projection, "TiForth projection"),
-        (WriteBack::Aggregate, "TiForth grouped COUNT"),
-    ] {
-        for tp in [FieldTypeTp::Float, FieldTypeTp::Double] {
-            let native = declared(tp, -1, FieldTypeFlag::empty());
-            let field = Field::new("f", DataType::Float64, true);
-            let array =
-                primitive::<Float64Type>(&valid, 0.0, |row| if row == 40 { f64::NAN } else { 1.0 });
-            let output = arrow_output(writer, vec![(page(vec![field], vec![array]), None)]);
-            let schema = std::slice::from_ref(&native);
-            assert!(!assert_same(&output, schema, &[0], &mut ctx));
-            let error = wire(&output, schema, &[0], EncodeType::TypeChunk, &mut ctx);
-            assert!(error.unwrap_err().to_string().contains(prefix));
-        }
+    let writer = WriteBack::Projection;
+    let prefix = "TiForth projection";
+    for tp in [FieldTypeTp::Float, FieldTypeTp::Double] {
+        let native = declared(tp, -1, FieldTypeFlag::empty());
+        let field = Field::new("f", DataType::Float64, true);
+        let array =
+            primitive::<Float64Type>(&valid, 0.0, |row| if row == 40 { f64::NAN } else { 1.0 });
+        let output = arrow_output(writer, vec![(page(vec![field], vec![array]), None)]);
+        let schema = std::slice::from_ref(&native);
+        assert!(!assert_same(&output, schema, &[0], &mut ctx));
+        let error = wire(&output, schema, &[0], EncodeType::TypeChunk, &mut ctx);
+        assert!(error.unwrap_err().to_string().contains(prefix));
     }
 }
 
@@ -469,11 +466,10 @@ fn decimals_match_the_write_back() {
     shapes_of(WriteBack::Projection, &native, &field, |valid| {
         words_column(valid, &values)
     });
-    // The prepared aggregate's words carry no extension metadata.
-    let field = Field::new("d", DecimalIntermediateLayout::DATA_TYPE, true);
-    shapes_of(WriteBack::Aggregate, &native, &field, |valid| {
-        words_column(valid, &values)
-    });
+    // All aggregate slots now carry their layout. A naked fixed-size
+    // binary field must not be interpreted as working DECIMAL.
+    let bare = Field::new("d", DecimalIntermediateLayout::DATA_TYPE, true);
+    assert!(WireColumn::bind(WriteBack::Projection, &native, &bare, 0).is_err());
 
     let max = 10i128.pow(38) - 1;
     let field = Field::new("d", DataType::Decimal128(38, 9), true);
@@ -970,7 +966,7 @@ fn not_null_fields_keep_their_nulls_like_the_write_back() {
             binary(&valid, |row| vec![b'y'; row % 3]),
         ),
         (
-            WriteBack::Aggregate,
+            WriteBack::Projection,
             declared(FieldTypeTp::Double, -1, not_null),
             Field::new("f", DataType::Float64, true),
             primitive::<Float64Type>(&valid, f64::NAN, |row| row as f64),
@@ -1005,7 +1001,17 @@ fn aggregate_and_count_writers_match() {
             vec![
                 Field::new("count", DataType::Int64, true),
                 Field::new("sum", DataType::Float64, true),
-                Field::new("avg", DecimalIntermediateLayout::DATA_TYPE, true),
+                DecimalIntermediateLayout::Words
+                    .arrow_field(
+                        "avg",
+                        true,
+                        SqlType::new(SqlKind::Decimal {
+                            precision: 65,
+                            scale: 30,
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap(),
             ],
             vec![
                 primitive::<Int64Type>(&valid, -9, |row| row as i64 * 3),
@@ -1014,7 +1020,7 @@ fn aggregate_and_count_writers_match() {
             ],
         );
         let output = arrow_output(
-            WriteBack::Aggregate,
+            WriteBack::Projection,
             vec![(batch.clone(), None), (batch, Some(vec![3, 1]))],
         );
         assert!(assert_same(&output, &schema, &[0, 1, 2], &mut ctx));

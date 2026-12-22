@@ -52,14 +52,13 @@ use tidb_query_datatype::{
     codec::{
         batch::LazyBatchColumnVec,
         chunk::Column,
-        data_type::Real,
         mysql::{Decimal, Duration, Time, VectorFloat32Ref, json::JsonRef},
     },
     expr::EvalContext,
 };
 use tiforth_types::{
-    CivilColumn, DecimalIntermediate, DecimalIntermediateLayout, IntegerStorage, IntegerWord,
-    SqlKind, binary_json::JsonEncoding,
+    CivilColumn, DecimalIntermediateLayout, IntegerStorage, IntegerWord, SqlKind,
+    binary_json::JsonEncoding,
 };
 use tipb::FieldType;
 
@@ -119,10 +118,9 @@ impl ArrowPage {
 /// selects the Arrow types the root returns and their diagnostics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WriteBack {
-    /// `tiforth_projection::output_columns`: Projection, HashAgg and TopN.
+    /// `tiforth_projection::output_columns`: Projection, grouped or scalar
+    /// aggregates and TopN.
     Projection,
-    /// The prepared scalar or ordered aggregate (`aggregate_columns`).
-    Aggregate,
     /// The grouped COUNT's `[count, key]` columns (`count_columns`).
     Count,
     /// A scan page under TiForth Selections: the scan's columns, which no
@@ -139,7 +137,6 @@ impl WriteBack {
     ) -> Result<LazyBatchColumnVec> {
         match self {
             Self::Projection => crate::tiforth_projection::output_columns(page, schema),
-            Self::Aggregate => crate::tiforth_count::aggregate_columns(page),
             Self::Count => crate::tiforth_count::count_columns(page),
             Self::Scan => Err(other_err!(
                 "TiForth response: a scan page has no write-back"
@@ -147,25 +144,10 @@ impl WriteBack {
         }
     }
 
-    fn real(self, value: f64) -> Result<f64> {
-        let real = match self {
-            Self::Projection | Self::Scan => crate::tiforth_projection::real(value),
-            Self::Aggregate | Self::Count => crate::tiforth_count::aggregate_real(value),
-        };
-        real.map(Real::into_inner)
-    }
-
-    fn words(self, cell: &[u8]) -> Result<Decimal> {
-        match self {
-            Self::Projection | Self::Scan => crate::tiforth_projection::working_decimal_cell(cell),
-            Self::Aggregate | Self::Count => crate::tiforth_count::aggregate_decimal(cell),
-        }
-    }
-
     fn diagnostic(self, error: impl std::fmt::Display) -> Error {
         match self {
             Self::Projection | Self::Scan => crate::tiforth_projection::diagnostic(error),
-            Self::Aggregate | Self::Count => crate::tiforth_count::diagnostic(error),
+            Self::Count => crate::tiforth_count::diagnostic(error),
         }
     }
 }
@@ -380,7 +362,7 @@ impl ResponseEncoder {
                     .get(column.column)
                     .ok_or_else(|| other_err!("TiForth response: missing page column"))?;
                 if array.data_type() != &column.data_type {
-                    return Err(column
+                    return Err(output
                         .writer
                         .diagnostic("unexpected projection result type"));
                 }
@@ -402,7 +384,6 @@ struct WireColumn {
     /// type; None for a variable-width column.
     width: Option<usize>,
     tp: i32,
-    writer: WriteBack,
 }
 
 /// The Arrow storage of a result slot and the conversion its write-back
@@ -440,14 +421,6 @@ impl WireColumn {
     fn bind(writer: WriteBack, native: &FieldType, field: &Field, column: usize) -> Result<Self> {
         let kind = match writer {
             WriteBack::Projection | WriteBack::Scan => projection_kind(native, field)?,
-            WriteBack::Aggregate => match field.data_type() {
-                DataType::Int64 => CellKind::Int(IntegerStorage::Int64),
-                DataType::Float64 => CellKind::F64,
-                DataType::FixedSizeBinary(width) if *width == DecimalIntermediate::WIDTH as i32 => {
-                    CellKind::Words
-                }
-                _ => return Err(writer.diagnostic("unbound aggregate output type")),
-            },
             WriteBack::Count => match field.data_type() {
                 DataType::Int64 => CellKind::Int(IntegerStorage::Int64),
                 _ => return Err(writer.diagnostic("invalid output type")),
@@ -462,7 +435,6 @@ impl WireColumn {
             unsigned: accessor.is_unsigned(),
             width: (width > 0).then_some(width),
             tp: native.get_tp(),
-            writer,
         })
     }
 
@@ -666,7 +638,7 @@ impl<'a> View<'a> {
     /// The cell at physical row `row`, converted as the write-back converts
     /// it. None is SQL NULL, whatever the slot holds.
     fn value(&mut self, row: usize) -> Result<Option<Value<'a>>> {
-        let writer = self.column.writer;
+        use crate::tiforth_projection::{real, working_decimal_cell};
         if let Values::Civil(dates, kind) = self.values {
             let Some(date) = civil_cell(&dates, row)? else {
                 return Ok(None);
@@ -680,9 +652,9 @@ impl<'a> View<'a> {
         Ok(Some(match self.values {
             Values::Int(ints) => Value::Int(ints.word(row)),
             Values::Bool(array) => Value::Int(i64::from(array.value(row))),
-            Values::F32(array) => Value::Real(writer.real(f64::from(array.value(row)))?),
-            Values::F64(array) => Value::Real(writer.real(array.value(row))?),
-            Values::Words(array) => Value::Decimal(writer.words(array.value(row))?),
+            Values::F32(array) => Value::Real(real(f64::from(array.value(row)))?.into_inner()),
+            Values::F64(array) => Value::Real(real(array.value(row))?.into_inner()),
+            Values::Words(array) => Value::Decimal(working_decimal_cell(array.value(row))?),
             Values::Decimal128(array, precision, scale) => Value::Decimal(fitted_decimal(
                 i256::from(array.value(row)),
                 precision,

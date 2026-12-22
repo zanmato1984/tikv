@@ -49,7 +49,6 @@ use tipb::{Aggregation, Expr, ExprType, FieldType};
 use self::product::{Error as HashAggError, Types as HashAggTypes};
 use crate::{interface::*, runner::BATCH_MAX_SIZE, tiforth_wire::WriteBack};
 
-const PAGE_ROWS: usize = 32;
 /// Result page of the grouped COUNT route: up to one runner batch, whatever
 /// the runner asks for. Native aggregation returns all of its groups in one
 /// batch regardless of the requested rows; this route returns them in pages
@@ -58,20 +57,14 @@ const COUNT_OUTPUT_ROWS: usize = BATCH_MAX_SIZE;
 
 #[path = "tiforth_grouped.rs"]
 mod grouped;
-pub(crate) use grouped::BlockingPlan;
+pub(crate) use grouped::{AggregateKind, BlockingPlan};
 #[path = "tiforth_budget.rs"]
 mod budget;
-#[path = "tiforth_prepared_hash_agg.rs"]
-mod prepared;
 #[path = "tiforth_product_hash_agg.rs"]
 mod product;
 pub(crate) use budget::Budget;
 #[path = "tiforth_resolved_count.rs"]
 mod resolved;
-pub(crate) use prepared::{
-    aggregate_decimal, aggregate_real, output_columns as aggregate_columns,
-    simple::{PreparedSimpleAggPlan, ordered_index_prefix},
-};
 
 pub(crate) struct CountPlan {
     time_zone: tiforth_functions::cast::CivilTimeZone,

@@ -432,47 +432,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     };
     let scan_capture = capture.clone();
     let routes = Routes::new(operator_memory.is_some(), capture);
-    // Keep the original HashAgg flags. Native no-key/ordered aggregation
-    // has its own scan-domain proof, including forward index scans.
-    let aggregate_input = executor_descriptors
-        .split_last()
-        .and_then(|(last, children)| {
-            let (scan, middle) = children.split_first()?;
-            if is_scanned_range_aware
-                || !intermediate_output_descriptors.is_empty()
-                || !matches!(
-                    last.get_tp(),
-                    ExecType::TypeAggregation | ExecType::TypeStreamAgg
-                )
-                || !executor_descriptors
-                    .iter()
-                    .enumerate()
-                    .all(|(i, e)| e.get_parent_idx() == 0 || e.get_parent_idx() as usize == i + 1)
-            {
-                return None;
-            }
-            if last.get_aggregation().get_group_by().is_empty()
-                && matches!(
-                    scan.get_tp(),
-                    ExecType::TypeTableScan | ExecType::TypeIndexScan
-                )
-                && middle.iter().all(|e| {
-                    matches!(
-                        e.get_tp(),
-                        ExecType::TypeSelection | ExecType::TypeProjection
-                    )
-                })
-            {
-                return Some(false);
-            }
-            if last.get_tp() == ExecType::TypeStreamAgg
-                && middle.iter().all(|e| e.get_tp() == ExecType::TypeSelection)
-                && crate::tiforth_count::ordered_index_prefix::<F>(scan, &ranges)
-            {
-                return Some(true);
-            }
-            None
-        });
     // Resolve once before enabling direct decoding. Each stage, including
     // ordered aggregation, must see the same request snapshot. The zone is
     // the one the scan's EvalContext decodes TIMESTAMP values in
@@ -721,22 +680,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                 executor = Box::new(plan.finish(executor, chain.as_mut(), &routes)?);
             }
         }
-        let prepared_aggregate = |ordered| {
-            if summary_slot_index + 1 != executors_len || aggregate_input != Some(ordered) {
-                return None;
-            }
-            let quota = aggregate_quota?.clone();
-            let plan = crate::tiforth_count::PreparedSimpleAggPlan::bind(
-                ed.get_aggregation(),
-                executor.schema(),
-                config.clone(),
-                statement.as_ref()?,
-                ordered,
-                tasks,
-            )?;
-            Some((quota, plan))
-        };
-
         // Whether this stage was offered to the direct scan chain.
         let mut direct_stage = false;
         // A LIMIT that only shortens the logical rows.
@@ -959,51 +902,88 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                 }
             }
             ExecType::TypeAggregation | ExecType::TypeStreamAgg
-                if ed.get_aggregation().get_group_by().is_empty() =>
+                if ed.get_aggregation().get_group_by().is_empty()
+                    || ed.get_tp() == ExecType::TypeStreamAgg =>
             {
-                EXECUTOR_COUNT_METRICS.batch_simple_aggr.inc();
-
-                if let Some((quota, plan)) = prepared_aggregate(false) {
-                    engine = Engine::Tiforth;
-                    #[cfg(feature = "testexport")]
-                    if let Some(watch) =
-                        crate::tiforth_projection_test::lookup(ed.get_executor_id())
-                    {
-                        watch.lock().unwrap().opens.push("scalar_agg".into());
-                    }
-                    Box::new(
-                        plan.build(
-                            config.clone(),
-                            executor,
-                            quota,
-                            ed.get_executor_id(),
-                            request_budget(),
-                        )
-                        .collect_summary(summary_slot_index),
-                    )
+                use crate::tiforth_count::{AggregateKind, BlockingPlan};
+                let scalar = ed.get_aggregation().get_group_by().is_empty();
+                let kind = if scalar {
+                    EXECUTOR_COUNT_METRICS.batch_simple_aggr.inc();
+                    AggregateKind::Scalar
                 } else {
-                    #[cfg(feature = "testexport")]
-                    if let Some(watch) =
-                        crate::tiforth_projection_test::lookup(ed.get_executor_id())
-                    {
-                        watch.lock().unwrap().native += 1;
+                    EXECUTOR_COUNT_METRICS.batch_stream_aggr.inc();
+                    AggregateKind::Ordered
+                };
+                let id = ed.get_executor_id();
+                let binding = match aggregate_quota.zip(statement.as_ref()) {
+                    None => Binding::Native(refusal(id).unwrap_or_else(|| "switch_off".into())),
+                    // A scan resume key cannot carry a partly accumulated scalar
+                    // or the last open run. Keep native page closure in that case.
+                    Some(_) if paged || config.max_keys_read.is_some() => {
+                        Binding::Native("K02".into())
                     }
-                    engine = match aggregate_input.and_then(|_| refusal(ed.get_executor_id())) {
-                        Some(code) => Engine::Native(code),
-                        None => Engine::native(if aggregate_input.is_none() {
-                            "K02"
+                    Some((quota, settings)) => BlockingPlan::bind_aggregate(
+                        kind,
+                        ed.get_aggregation(),
+                        executor.schema(),
+                        config.clone(),
+                        settings,
+                        quota.clone(),
+                        tasks,
+                        id,
+                        request_budget(),
+                    )?,
+                };
+                match binding {
+                    Binding::Bound(plan) => {
+                        engine = Engine::Tiforth;
+                        #[cfg(feature = "testexport")]
+                        if let Some(watch) = crate::tiforth_projection_test::lookup(id) {
+                            watch
+                                .lock()
+                                .unwrap()
+                                .opens
+                                .push(if scalar { "scalar_agg" } else { "ordered_agg" }.into());
+                        }
+                        let exec = plan.build(executor, id);
+                        direct_stage = true;
+                        let exec = match chain
+                            .as_mut()
+                            .and_then(|c| c.replace(exec.direct_needs(), false))
+                        {
+                            Some(handle) => exec.read_direct(handle),
+                            None => exec,
+                        };
+                        Box::new(exec.collect_summary(summary_slot_index))
+                    }
+                    Binding::Native(reason) => {
+                        engine = Engine::Native(reason);
+                        #[cfg(feature = "testexport")]
+                        if let Some(watch) = crate::tiforth_projection_test::lookup(id) {
+                            watch.lock().unwrap().native += 1;
+                        }
+                        let aggregation = ed.mut_aggregation();
+                        if scalar {
+                            Box::new(
+                                BatchSimpleAggregationExecutor::new(
+                                    config.clone(),
+                                    executor,
+                                    aggregation.take_agg_func().into(),
+                                )?
+                                .collect_summary(summary_slot_index),
+                            )
                         } else {
-                            "K23"
-                        }),
-                    };
-                    Box::new(
-                        BatchSimpleAggregationExecutor::new(
-                            config.clone(),
-                            executor,
-                            ed.mut_aggregation().take_agg_func().into(),
-                        )?
-                        .collect_summary(summary_slot_index),
-                    )
+                            Box::new(
+                                BatchStreamAggregationExecutor::new(
+                                    config.clone(),
+                                    executor,
+                                    aggregation.take_group_by().into(),
+                                    aggregation.take_agg_func().into(),
+                                )?
+                                .collect_summary(summary_slot_index),
+                            )
+                        }
+                    }
                 }
             }
             ExecType::TypeAggregation => {
@@ -1047,6 +1027,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     let grouped = match aggregate_quota.zip(statement.as_ref()) {
                         Some((quota, settings)) => {
                             crate::tiforth_count::BlockingPlan::bind_aggregate(
+                                crate::tiforth_count::AggregateKind::Hash,
                                 aggregation,
                                 executor.schema(),
                                 config.clone(),
@@ -1123,53 +1104,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                             }
                         }
                     }
-                }
-            }
-            ExecType::TypeStreamAgg => {
-                EXECUTOR_COUNT_METRICS.batch_stream_aggr.inc();
-
-                if let Some((quota, plan)) = prepared_aggregate(true) {
-                    engine = Engine::Tiforth;
-                    #[cfg(feature = "testexport")]
-                    if let Some(watch) =
-                        crate::tiforth_projection_test::lookup(ed.get_executor_id())
-                    {
-                        watch.lock().unwrap().opens.push("ordered_agg".into());
-                    }
-                    Box::new(
-                        plan.build(
-                            config.clone(),
-                            executor,
-                            quota,
-                            ed.get_executor_id(),
-                            request_budget(),
-                        )
-                        .collect_summary(summary_slot_index),
-                    )
-                } else {
-                    #[cfg(feature = "testexport")]
-                    if let Some(watch) =
-                        crate::tiforth_projection_test::lookup(ed.get_executor_id())
-                    {
-                        watch.lock().unwrap().native += 1;
-                    }
-                    engine = match aggregate_input.and_then(|_| refusal(ed.get_executor_id())) {
-                        Some(code) => Engine::Native(code),
-                        None => Engine::native(if aggregate_input.is_none() {
-                            "K02"
-                        } else {
-                            "K23"
-                        }),
-                    };
-                    Box::new(
-                        BatchStreamAggregationExecutor::new(
-                            config.clone(),
-                            executor,
-                            ed.mut_aggregation().take_group_by().into(),
-                            ed.mut_aggregation().take_agg_func().into(),
-                        )?
-                        .collect_summary(summary_slot_index),
-                    )
                 }
             }
             ExecType::TypeLimit => {

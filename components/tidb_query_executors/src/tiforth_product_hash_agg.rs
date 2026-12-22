@@ -8,8 +8,8 @@ use arrow_array::{Array, Int64Array};
 use arrow_buffer::NullBuffer;
 use arrow_schema::SchemaRef;
 use broken_pipeline::{
-    CompileError, Pipeline, PipelineChannel, PipelineTypes, SharedAwaiter, SharedResumer,
-    SharedSinkOp, TaskContext, TaskGroup,
+    CompileError, Pipeline, PipelineChannel, PipelineTypes, SharedAwaiter, SharedPipeOp,
+    SharedResumer, SharedSinkOp, TaskContext, TaskGroup,
 };
 use broken_pipeline_schedule::detail::{SingleThreadAwaiter, SingleThreadResumer};
 use tidb_query_common::Result as NativeResult;
@@ -22,6 +22,7 @@ use tiforth_memory::{BitmapLayout, HostMemory, ScalarLayout, SiteId};
 use tiforth_operator::{
     Batch,
     aggregate::AggregateError,
+    expression_program::ProgramError,
     hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggShape},
     ordering::OrderingError,
 };
@@ -37,6 +38,7 @@ use super::{Budget, Input, diagnostic};
 #[derive(Debug)]
 pub(super) enum Error {
     Operator(AggregateError),
+    Expression(ProgramError),
     Ordering(OrderingError),
     Protocol(&'static str),
     /// An operator output broke the BP protocol
@@ -52,6 +54,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Deadline(error) => error.fmt(f),
             Self::Operator(error) => error.fmt(f),
+            Self::Expression(error) => error.fmt(f),
             Self::Ordering(error) => error.fmt(f),
             Self::Protocol(error) => f.write_str(error),
             Self::ProtocolViolation(message) => {
@@ -59,6 +62,12 @@ impl std::fmt::Display for Error {
             }
             Self::Compile(error) => write!(f, "BP rejected the pipeline: {error}"),
         }
+    }
+}
+
+impl From<ProgramError> for Error {
+    fn from(error: ProgramError) -> Self {
+        Self::Expression(error)
     }
 }
 
@@ -295,7 +304,7 @@ pub(super) async fn prepare_count(
     // After supply every input task still runs, even on a one-page request.
     let mut first = Some(input.clone());
     let budget = input.budget.clone();
-    prepare_with(sink, input, move |group| {
+    prepare_with(sink, input, vec![], move |group| {
         let budget = budget.clone();
         let reader = first.take();
         async move {
@@ -350,13 +359,22 @@ pub(super) async fn prepare_breaker(
     sink: SharedSinkOp<Types>,
     input: Arc<Input>,
 ) -> Result<Channels, Error> {
+    prepare_projected(sink, input, vec![]).await
+}
+
+pub(super) async fn prepare_projected(
+    sink: SharedSinkOp<Types>,
+    input: Arc<Input>,
+    pipes: Vec<SharedPipeOp<Types>>,
+) -> Result<Channels, Error> {
     let budget = input.budget.clone();
-    prepare_with(sink, input, move |group| run(group, budget.clone())).await
+    prepare_with(sink, input, pipes, move |group| run(group, budget.clone())).await
 }
 
 async fn prepare_with<F>(
     sink: SharedSinkOp<Types>,
     input: Arc<Input>,
+    pipes: Vec<SharedPipeOp<Types>>,
     feed_group: impl FnMut(TaskGroup<Types>) -> F,
 ) -> Result<Channels, Error>
 where
@@ -366,7 +384,7 @@ where
     let tasks = input.tasks();
     let feed = Pipeline::new(
         "TiKV blocking input",
-        vec![PipelineChannel::new(input, vec![])],
+        vec![PipelineChannel::new(input, pipes)],
         sink,
     );
     // The input stage runs on the input's tasks; the result stage on one.

@@ -172,7 +172,7 @@ impl WireColumn {
             (Values::F64(array), None) if width == 8 && LITTLE_ENDIAN => {
                 for (row, &value) in array.values().iter().enumerate() {
                     if value.is_nan() && array.is_valid(row) {
-                        self.writer.real(value)?;
+                        crate::tiforth_projection::real(value)?;
                     }
                 }
                 copy_fixed(out, array.values().inner().as_slice(), 8, nulls);
@@ -180,7 +180,7 @@ impl WireColumn {
             (Values::F32(array), None) if width == 4 && LITTLE_ENDIAN => {
                 for (row, &value) in array.values().iter().enumerate() {
                     if value.is_nan() && array.is_valid(row) {
-                        self.writer.real(f64::from(value))?;
+                        crate::tiforth_projection::real(f64::from(value))?;
                     }
                 }
                 copy_fixed(out, array.values().inner().as_slice(), 4, nulls);
