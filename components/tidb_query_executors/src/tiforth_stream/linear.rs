@@ -35,7 +35,7 @@ use tiforth_operator::{
     limit::Limit,
     selection::{SelectionPipe, SelectionPlan},
 };
-use tiforth_pipeline::types::Origin;
+use tiforth_pipeline::types::{Origin, Page};
 use tiforth_types::RecordBatchRows;
 use tipb::{ExecType, Expr, ExprType, FieldType, Selection};
 
