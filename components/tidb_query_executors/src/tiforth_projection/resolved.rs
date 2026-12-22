@@ -284,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn paged_selection_keeps_ordered_reads_and_warning_offset_limits() {
+    fn paged_predicate_binds_only_the_physical_operand() {
         let mut config = EvalConfig::default();
         config.paging_size = Some(128);
         let mut bigint = FieldType::from(FieldTypeTp::LongLong);
@@ -295,7 +295,7 @@ mod tests {
             vec![column(0, bigint.clone()), column(0, bigint.clone())],
         );
         let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
-        let mut input = super::BoundInputs::new(
+        let inputs = super::BoundInputs::new(
             &[plus],
             &[bigint],
             Arc::new(config),
@@ -305,16 +305,11 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let mut upstream_reports = true;
-        input.typed.follow_input(&mut upstream_reports);
-        assert_eq!(input.typed.child_demand(1024), 1);
-
-        let mut text = FieldType::from(FieldTypeTp::VarString);
-        let width = i32::MAX / 4 / 64;
-        text.set_flen(width);
-        assert!(super::warning_batch_input_fits(&text));
-        text.set_flen(width + 1);
-        assert!(!super::warning_batch_input_fits(&text));
+        // BP carries the traversal separately. The predicate still reports
+        // overflow, but it reads one column without a synthetic row ordinal.
+        assert!(inputs.bound[0].may_report());
+        assert_eq!(inputs.typed.slots(), &[0]);
+        assert_eq!(inputs.arrow.fields().len(), 1);
     }
 
     #[test]
@@ -750,46 +745,7 @@ fn leaf(
 
 struct Conditions {
     warnings: EvalWarnings,
-    batch_warnings: bool,
-    /// A paged pair: the input row of each retained warning detail. The
-    /// first `mapped` are already the child's physical rows.
-    rows: Option<Vec<usize>>,
-    mapped: usize,
-    /// The Selection still holds rows of its last scan batch.
-    holds_rows: bool,
     error: Option<CodecError>,
-}
-
-/// Each stage reports in row order (row evaluation, row-major outputs), so
-/// merging by row gives the order of reading one row at a time: a row's
-/// Selection warnings, then its Projection warnings. Both lists keep the
-/// first details by row, enough for the merged list's cap.
-fn report_by_row(selection: &mut Conditions, projection: &mut Conditions, into: &mut EvalWarnings) {
-    let rows = |conditions: &mut Conditions| {
-        conditions.mapped = 0;
-        let rows = conditions
-            .rows
-            .as_mut()
-            .map(std::mem::take)
-            .unwrap_or_default();
-        let details = std::mem::take(&mut conditions.warnings.warnings);
-        debug_assert!(rows.is_sorted() && rows.len() == details.len());
-        details.into_iter().zip(rows).peekable()
-    };
-    let (mut first, mut second) = (rows(selection), rows(projection));
-    let mut merged = Vec::with_capacity(first.len() + second.len());
-    while let Some((_, row)) = first.peek() {
-        while let Some((warning, _)) = second.next_if(|(_, later)| later < row) {
-            merged.push(warning);
-        }
-        merged.extend(first.next().map(|(warning, _)| warning));
-    }
-    merged.extend(second.map(|(warning, _)| warning));
-    selection.warnings.warnings = merged;
-    selection.warnings.warning_cnt += std::mem::take(&mut projection.warnings.warning_cnt);
-    into.merge(&mut selection.warnings);
-    selection.warnings.warning_cnt = 0;
-    selection.warnings.warnings.clear();
 }
 
 fn render(report: ReportedCondition<'_>) -> Option<CodecError> {
@@ -884,92 +840,16 @@ fn render(report: ReportedCondition<'_>) -> Option<CodecError> {
     ))
 }
 
-pub(crate) const SELECTION_BATCH_ROWS: usize = 64;
-/// A scan-rooted Selection that proves it can emit only warnings.
-pub(crate) struct WarningBatchSource(Arc<Mutex<Conditions>>);
-
 pub(crate) struct TypedInputs {
     /// The request's statement snapshot by the shared conversion.
     statement: Arc<StatementContext>,
-    may_report: bool,
-    warnings_only: bool,
-    ordered_with_child: bool,
     pub(crate) columns: SourceColumns,
     conditions: Arc<Mutex<Conditions>>,
-    /// A paged pair's Projection: the Selection whose warnings it reports.
-    selection: Option<Arc<Mutex<Conditions>>>,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
 }
 
 impl TypedInputs {
-    /// Preserve row order across two live condition producers. A pure stage
-    /// between them forwards its parent's bounded native request.
-    pub(crate) fn follow_input(&mut self, upstream_reports: &mut bool) {
-        self.ordered_with_child = self.may_report && *upstream_reports;
-        *upstream_reports |= self.may_report;
-    }
-
-    pub(crate) fn warning_batch_source(&self) -> Option<WarningBatchSource> {
-        self.warnings_only
-            .then(|| WarningBatchSource(self.conditions.clone()))
-    }
-
-    /// Read a block once both stages prove they only emit warnings. Each
-    /// stage keeps its own order, so Selection still precedes Projection on
-    /// the same row without collecting per-row markers.
-    ///
-    /// A paged pair (`by_row`) also reports each block's warnings in the
-    /// order of reading one row at a time, using the row of each warning,
-    /// and the Projection returns a scan batch whole (`selection_holds_rows`).
-    /// Returns whether the pair now reads blocks.
-    pub(crate) fn allow_warning_batches_with(
-        &mut self,
-        selection: WarningBatchSource,
-        by_row: bool,
-    ) -> bool {
-        if self.warnings_only {
-            for conditions in [&selection.0, &self.conditions] {
-                let mut conditions = conditions.lock().unwrap();
-                conditions.batch_warnings = true;
-                conditions.rows = by_row.then(Vec::new);
-            }
-            self.selection = by_row.then_some(selection.0);
-        }
-        self.warnings_only
-    }
-
-    pub(crate) fn batches_warnings(&self) -> bool {
-        self.conditions.lock().unwrap().batch_warnings
-    }
-
-    /// This stage belongs to a paged pair that reports warnings by row.
-    pub(crate) fn reports_by_row(&self) -> bool {
-        self.conditions.lock().unwrap().rows.is_some()
-    }
-
-    /// Selection: whether it holds rows of its last scan batch.
-    pub(crate) fn hold_rows(&self, holds: bool) {
-        self.conditions.lock().unwrap().holds_rows = holds;
-    }
-
-    /// Projection of a paged pair: its Selection holds rows that the
-    /// runner's scanned range already covers.
-    pub(crate) fn selection_holds_rows(&self) -> bool {
-        self.selection
-            .as_ref()
-            .is_some_and(|selection| selection.lock().unwrap().holds_rows)
-    }
-
-    pub(crate) fn child_demand(&self, requested: usize) -> usize {
-        // Reads that can fail still preserve their delivery boundary.
-        if self.ordered_with_child && !self.batches_warnings() {
-            requested.min(1)
-        } else {
-            requested
-        }
-    }
-
     pub(crate) fn take_error(&self) -> Option<Error> {
         self.conditions.lock().unwrap().error.take().map(Into::into)
     }
@@ -981,26 +861,6 @@ impl TypedInputs {
         // Hand off this page's diagnostics exactly once.
         conditions.warnings.warning_cnt = 0;
         conditions.warnings.warnings.clear();
-    }
-
-    /// Hand off the warnings of the page this stage just evaluated, whose
-    /// input rows are `rows` of the child. In a paged pair the Selection
-    /// keeps them, and the Projection reports both stages by row.
-    pub(crate) fn take_warnings_at(&self, rows: &[usize], warnings: &mut EvalWarnings) {
-        let mut guard = self.conditions.lock().unwrap();
-        let conditions = &mut *guard;
-        let Some(tags) = &mut conditions.rows else {
-            drop(guard);
-            return self.take_warnings(warnings);
-        };
-        // A stage reports a row as its position in the input page.
-        for tag in &mut tags[conditions.mapped..] {
-            *tag = rows.get(*tag).copied().unwrap_or(usize::MAX);
-        }
-        conditions.mapped = tags.len();
-        if let Some(selection) = &self.selection {
-            report_by_row(&mut selection.lock().unwrap(), conditions, warnings);
-        }
     }
 
     /// What each input slot needs from the scan: its column decoded into
@@ -1055,32 +915,7 @@ impl SourceColumns {
         Ok(result)
     }
 
-    /// Lazy decoding replaces every unrequested physical value with NULL.
-    /// Decode the union of the predicate pages before the first page reads
-    /// a lazy column. Integers read raw datums without changing the column.
-    /// A column the scan decoded (`direct`) has no native value to decode.
-    pub(crate) fn decode_selection_batch(
-        &mut self,
-        columns: &mut LazyBatchColumnVec,
-        rows: &[usize],
-        schema: &Schema,
-        direct: Option<&crate::tiforth_direct::DirectPage>,
-    ) -> Result<()> {
-        for (i, field) in self.native.iter().enumerate() {
-            if direct.is_some_and(|page| page.has(self.slots[i])) {
-                continue;
-            }
-            if IntegerStorage::from_data_type(schema.field(i).data_type()).is_none() {
-                columns[self.slots[i]].ensure_decoded(
-                    &mut self.context,
-                    field,
-                    LogicalRows::from_slice(rows),
-                )?;
-            }
-        }
-        Ok(())
-    }
-
+    #[cfg(test)]
     pub(crate) fn arrays(
         &mut self,
         columns: &mut LazyBatchColumnVec,
@@ -1117,7 +952,7 @@ impl SourceColumns {
         }
         if let Some(storage) = IntegerStorage::from_data_type(arrow.data_type()) {
             return Ok(tiforth_types::with_integer_storage!(storage, T => {
-                integer_input::<T>(column, rows, arrow.is_nullable(), memory)
+                integer_input::<T>(column, rows, memory)
             })?);
         }
         column.ensure_decoded(&mut self.context, field, LogicalRows::from_slice(rows))?;
@@ -1271,7 +1106,6 @@ const NARROWED_INPUT: SiteId = SiteId::host(0x4b0a);
 fn integer_input<T: IntegerWord>(
     column: &LazyBatchColumn,
     rows: &[usize],
-    nullable: bool,
     memory: &HostMemory,
 ) -> Result<ArrayRef> {
     // Words TiKV has already decoded to 64 bits are narrowed for a smaller
@@ -1283,10 +1117,9 @@ fn integer_input<T: IntegerWord>(
     let mut values = ScalarLayout::<T::Native>::try_new(rows.len(), 0)
         .and_then(|l| l.try_allocate(memory, site))
         .map_err(|e| diagnostic(format!("{e:?}")))?;
-    let mut validity = nullable
-        .then(|| BitmapLayout::try_new(rows.len(), 0).and_then(|l| l.try_allocate(memory, VALID)))
-        .transpose()
-        .map_err(|e| diagnostic(format!("{e:?}")))?;
+    // Both nullable and NOT NULL inputs may contain physical NULLs.
+    // Allocate their bitmap only when the first one appears.
+    let mut validity: Option<tiforth_memory::AdmittedBitmap> = None;
     for (index, (&row, dest)) in rows.iter().zip(values.as_mut_slice()).enumerate() {
         let value = match column {
             LazyBatchColumn::Raw(raw) => decode_int_datum(&raw[row])?,
@@ -1305,8 +1138,10 @@ fn integer_input<T: IntegerWord>(
             let mut map = BitmapLayout::try_new(rows.len(), 0)
                 .and_then(|l| l.try_allocate(memory, VALID))
                 .map_err(|e| diagnostic(format!("{e:?}")))?;
-            for earlier in 0..index {
-                map.as_mut_bytes()[earlier / 8] |= 1 << (earlier % 8);
+            let (prefix, tail) = map.as_mut_bytes().split_at_mut(index / 8);
+            prefix.fill(0xff);
+            if index % 8 != 0 {
+                tail[0] = (1u8 << (index % 8)) - 1;
             }
             validity = Some(map);
         }
@@ -1332,30 +1167,6 @@ fn referenced(
         referenced(child, native, columns)?;
     }
     Ok(())
-}
-
-fn warning_batch_input_fits(field: &FieldType) -> bool {
-    match field.as_accessor().tp() {
-        FieldTypeTp::LongLong => true,
-        FieldTypeTp::VarChar | FieldTypeTp::VarString | FieldTypeTp::String => {
-            // Every supported charset uses at most four bytes per declared
-            // character. Binary offsets cover the sum for this input page.
-            const MAX_CHAR_WIDTH: usize = i32::MAX as usize / 4 / SELECTION_BATCH_ROWS;
-            usize::try_from(field.get_flen())
-                .is_ok_and(|width| (1..=MAX_CHAR_WIDTH).contains(&width))
-        }
-        _ => false,
-    }
-}
-
-fn unary_warning_templates_supported(expr: &Expr) -> bool {
-    // The real-to-integer kernel can report a different 1690 template from
-    // the integer and charset conditions accepted by this adapter.
-    (expr.get_tp() != ExprType::ScalarFunc || expr.get_sig() != ScalarFuncSig::CastRealAsInt)
-        && expr
-            .get_children()
-            .iter()
-            .all(unary_warning_templates_supported)
 }
 
 pub(crate) struct BoundInputs {
@@ -1458,9 +1269,9 @@ impl BoundInputs {
         config: Arc<EvalConfig>,
         settings: &StatementSettings,
         id: &str,
-        anchor: bool,
+        predicate: bool,
     ) -> Result<Option<Self>> {
-        Self::bind(exprs, native, config, settings, id, anchor).map(Binding::into_option)
+        Self::bind(exprs, native, config, settings, id, predicate).map(Binding::into_option)
     }
 
     pub(crate) fn bind(
@@ -1470,20 +1281,6 @@ impl BoundInputs {
         settings: &StatementSettings,
         id: &str,
         predicate: bool,
-    ) -> Result<Binding<Self>> {
-        Self::bind_inputs(exprs, native, config, settings, id, predicate, predicate)
-    }
-
-    /// In a fragment, Selection retains the batch's own row traversal.
-    /// Only the standalone offset writer requires a synthetic last column.
-    pub(crate) fn bind_inputs(
-        exprs: &[Expr],
-        native: &[FieldType],
-        config: Arc<EvalConfig>,
-        settings: &StatementSettings,
-        id: &str,
-        predicate: bool,
-        anchor: bool,
     ) -> Result<Binding<Self>> {
         if let Some(decline) = uncarried(exprs, native) {
             record_decline(id, &decline);
@@ -1511,7 +1308,7 @@ impl BoundInputs {
                     .ok_or_else(|| diagnostic("unknown source slot"))
             })
             .collect::<Result<_>>()?;
-        let mut logical: Vec<_> = columns
+        let logical: Vec<_> = columns
             .iter()
             .zip(&fields)
             .enumerate()
@@ -1523,15 +1320,6 @@ impl BoundInputs {
                 )
             })
             .collect();
-        if anchor {
-            // Only the row positions of the source slice cross this boundary.
-            let ty = SqlType::new(SqlKind::Signed {
-                original_bits: 64,
-                display_width: None,
-            })
-            .map_err(diagnostic)?;
-            logical.push(("source_row".into(), ty, false));
-        }
         let lf = Self::fields(&logical);
         // A TiKV executor's FieldType describes the SQL result. It does not
         // guarantee the native working scale or any of its nine words.
@@ -1588,37 +1376,16 @@ impl BoundInputs {
             .collect::<Result<Vec<_>>>()?;
         let conditions = Arc::new(Mutex::new(Conditions {
             warnings: config.new_eval_warnings(),
-            batch_warnings: false,
-            rows: None,
-            mapped: 0,
-            holds_rows: false,
             error: None,
         }));
-        let may_report = bound.iter().any(BoundExpression::may_report);
-        let warnings_only = if may_report
-            && (!predicate || bound.len() == 1)
-            && fields.iter().all(warning_batch_input_fits)
-            && exprs.iter().all(unary_warning_templates_supported)
-        {
-            let flags = statement.settings().flags;
-            bound
-                .iter()
-                .all(|expr| expr.warning_bound_per_row(flags).is_some())
-        } else {
-            false
-        };
         let typed = TypedInputs {
             statement,
-            may_report,
-            warnings_only,
-            ordered_with_child: false,
             columns: SourceColumns {
                 slots,
                 native: fields,
                 context: lowering.context,
             },
             conditions,
-            selection: None,
             #[cfg(feature = "testexport")]
             observer: crate::tiforth_projection_test::lookup(id),
         };
@@ -1670,7 +1437,7 @@ impl BoundInputs {
         let conditions = self.typed.conditions.clone();
         #[cfg(feature = "testexport")]
         let observer = self.typed.observer.clone();
-        move |row, level, report| {
+        move |_, level, report| {
             let error = render(report).ok_or(KernelError::TypeMismatch)?;
             #[cfg(feature = "testexport")]
             if let Some(watch) = &observer {
@@ -1692,16 +1459,7 @@ impl BoundInputs {
             }
             let mut observed = conditions.lock().unwrap();
             match level {
-                ConditionLevel::Warning => {
-                    let observed = &mut *observed;
-                    let retained = observed.warnings.warnings.len();
-                    observed.warnings.append_warning(error);
-                    if let Some(rows) = &mut observed.rows {
-                        if observed.warnings.warnings.len() > retained {
-                            rows.push(row);
-                        }
-                    }
-                }
+                ConditionLevel::Warning => observed.warnings.append_warning(error),
                 ConditionLevel::Error => observed.error = Some(error),
             }
             Ok(())
@@ -1784,7 +1542,7 @@ impl Plan {
         }
         let memory = quota.into().host();
         attempt(id);
-        let pipe = ProjectionOperator::build_bound(&outputs, schema, memory.clone(), 0)
+        let pipe = ProjectionOperator::build_bound(&outputs, schema, memory, 0)
             .map_err(diagnostic)?
             .with_output_effect_order(OutputEffectOrder::RowMajor)
             .with_config(
@@ -1797,11 +1555,8 @@ impl Plan {
             input: inputs.arrow,
             slots: inputs.typed.slots().to_vec(),
             result,
-            binary: None,
-            dual_binary: None,
             typed: Some(inputs.typed),
             pipe: BoundPipe::Projection(pipe),
-            memory,
         }))
     }
 }

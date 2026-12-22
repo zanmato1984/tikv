@@ -36,8 +36,6 @@ pub struct Trace {
     pub(crate) resolved_calls: Vec<tipb::ScalarFuncSig>,
     pub selection_fragments: Vec<(usize, usize, Vec<String>)>,
     pub ordered_inputs: Vec<(usize, usize)>,
-    #[cfg(test)]
-    pub(crate) ordered_task_bindings: Vec<(usize, usize, usize, usize)>,
     pub pages: Vec<(usize, bool)>,
     pub finishes: usize,
     pub child_demands: Vec<usize>,
@@ -118,42 +116,5 @@ pub(crate) fn lookup(id: &str) -> Option<Observer> {
 impl Drop for Observation {
     fn drop(&mut self) {
         WATCHES.lock().unwrap().remove(&self.id);
-    }
-}
-
-use arrow_schema::ArrowError;
-use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext};
-use tiforth_operator::{Batch, TiForthTypes};
-
-struct ObservedSelection(SharedPipeOp<TiForthTypes>, Observer);
-impl PipeOperator<TiForthTypes> for ObservedSelection {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-    fn pipe(
-        &self,
-        ctx: &TaskContext<TiForthTypes>,
-        task: usize,
-        input: Option<Batch>,
-    ) -> Result<OpOutput<Batch>, ArrowError> {
-        {
-            let mut trace = self.1.lock().unwrap();
-            if let Some(page) = &input {
-                trace.pipe_inputs += 1;
-                trace.input_layouts.push((task, page.schema()));
-            } else {
-                trace.continuations += 1;
-            }
-        }
-        self.0.pipe(ctx, task, input)
-    }
-}
-pub(crate) fn trace_selection(
-    pipe: SharedPipeOp<TiForthTypes>,
-    observer: Option<Observer>,
-) -> SharedPipeOp<TiForthTypes> {
-    match observer {
-        Some(watch) => Arc::new(ObservedSelection(pipe, watch)),
-        None => pipe,
     }
 }

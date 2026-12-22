@@ -4,7 +4,13 @@
 //! Only the source reads TiKV columns. Between operators, a slot mapping
 //! changes the view of the Arrow arrays, preserving the batch's traversal,
 //! input origin and error. Selection passes the full page to its parent.
+#[cfg(test)]
+mod limits;
+#[cfg(test)]
+mod selection;
 mod split;
+#[cfg(test)]
+mod typed;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
@@ -23,7 +29,7 @@ use tidb_query_datatype::{
     expr::{EvalConfig, EvalContext, EvalWarnings},
 };
 use tiforth_functions::statement::StatementSettings;
-use tiforth_memory::{HostMemory, ScalarLayout, SiteId};
+use tiforth_memory::{HostMemory, HostVec, ScalarLayout, SiteId};
 use tiforth_operator::{
     expression_program::ExpressionConfig,
     limit::Limit,
@@ -62,6 +68,27 @@ fn page(
 /// immutable layout and ask for the columns they use, at first evaluation.
 type Source = Arc<Mutex<Option<SourceBatch>>>;
 
+// Selection returns positions into the source, not a projected page.
+// Preserve the view of each input whose physical validity was relaxed.
+// Until all filters and limits have run, these NULLs are ordinary values.
+struct Receipt {
+    base: usize,
+    declared: Arc<Schema>,
+    page: Page,
+}
+
+impl Receipt {
+    fn check(&self, survivors: &Batch) -> Result<()> {
+        let rows = (0..survivors.len()).filter_map(|i| {
+            let row = split::index(survivors.rows(), i);
+            row.checked_sub(self.base)
+                .filter(|&r| r < self.page.num_rows())
+        });
+        tiforth_types::check_declared_at(&self.declared, &self.page, rows)
+            .map_err(|e| diagnostic(format!("{e:?}")))
+    }
+}
+
 struct SourceBatch {
     inputs: SourceColumns,
     fields: Arc<Schema>,
@@ -70,10 +97,35 @@ struct SourceBatch {
     columns: LazyBatchColumnVec,
     direct: Option<DirectPage>,
     ready: Vec<Option<ArrayRef>>,
+    receipts: Option<HostVec<Receipt>>,
     failure: Option<tidb_query_common::error::Error>,
 }
 
 impl SourceBatch {
+    fn input_page(
+        &mut self,
+        view: &View,
+        arrays: Vec<ArrayRef>,
+        base: usize,
+        len: usize,
+    ) -> Result<Page> {
+        let input = page(&view.fields, arrays, len).map_err(diagnostic)?;
+        // observed_schema reuses the declaration unless a NOT NULL
+        // field actually contains NULL. No receipt storage on that path.
+        if !Arc::ptr_eq(&view.fields, input.schema_ref()) {
+            if let Some(receipts) = &mut self.receipts {
+                receipts
+                    .try_push(Receipt {
+                        base,
+                        declared: view.fields.clone(),
+                        page: input.clone(),
+                    })
+                    .map_err(diagnostic)?;
+            }
+        }
+        Ok(input)
+    }
+
     fn read(&mut self, view: &View, batch: &Batch, selection: bool) -> Result<Read> {
         let slots = &view.slots;
         let mut gathered =
@@ -131,7 +183,7 @@ impl SourceBatch {
             .iter()
             .map(|&i| self.ready[i].as_ref().unwrap().clone())
             .collect();
-        let input = page(&view.fields, arrays, self.physical.len()).map_err(diagnostic)?;
+        let input = self.input_page(view, arrays, 0, self.physical.len())?;
         Ok(Read::One(
             batch
                 .with_page(input)
@@ -550,14 +602,13 @@ impl Builder {
         // A refusal must leave the preceding fragment untouched.
         let mut plans = Vec::new();
         for condition in conditions {
-            let inputs = match BoundInputs::bind_inputs(
+            let inputs = match BoundInputs::bind(
                 std::slice::from_ref(condition),
                 &self.fields,
                 config.clone(),
                 settings,
                 id,
                 true,
-                false,
             )? {
                 Binding::Native(reason) => return Ok(Binding::Native(reason)),
                 Binding::Bound(inputs) => inputs,
@@ -859,6 +910,8 @@ impl<Src: BatchExecutor> Stream<Src> {
             columns: std::mem::replace(&mut child.physical_columns, LazyBatchColumnVec::empty()),
             direct,
             ready: vec![None; self.input.fields().len()],
+            receipts: (!self.projected)
+                .then(|| HostVec::new(self.memory.clone(), SiteId::host(0x4b04), 0)),
             failure: None,
         });
         #[cfg(feature = "testexport")]
@@ -902,6 +955,11 @@ impl<Src: BatchExecutor> Stream<Src> {
             return Err(error);
         }
         for page in delivery.pages {
+            if let Some(receipts) = &loaded.receipts {
+                for input in receipts.iter() {
+                    input.check(&page)?;
+                }
+            }
             self.emit(page, &physical, &mut columns, &mut rows)?;
         }
         if let Some(error) = delivery.error {
@@ -1065,5 +1123,27 @@ impl<Src: BatchExecutor> BatchExecutor for Stream<Src> {
 
     fn take_arrow_output(&mut self) -> Option<ArrowOutput> {
         self.arrow.take()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn selection_for_test(
+    desc: &Selection,
+    fields: &[FieldType],
+    quota: Arc<tikv_util::memory::MemoryQuota>,
+    config: Arc<EvalConfig>,
+    id: &str,
+    tasks: NonZeroUsize,
+) -> Result<Builder> {
+    let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+    let mut builder = Builder::new(
+        fields,
+        config.clone(),
+        crate::tiforth_memory::host_memory(quota),
+        tasks,
+    );
+    match builder.selection(0, id, desc, config, &settings)? {
+        Binding::Bound(()) => Ok(builder),
+        Binding::Native(reason) => Err(diagnostic(reason)),
     }
 }

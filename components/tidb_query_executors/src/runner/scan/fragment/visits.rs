@@ -368,3 +368,99 @@ fn first_use_spans_all_arrow_parts_before_exposing_any_survivors() {
         }
     }
 }
+
+// Re-enter an earlier Arrow part before revisiting a NULL in a later
+// part. A page-local offset is not the dense index handed back by BP.
+#[test]
+fn receipt_follows_survivors_across_scan_parts() {
+    use crate::{
+        tiforth_direct::{DirectChain, DirectColumns},
+        tiforth_scan::ArrowSink,
+    };
+    let mut text = field(FieldTypeTp::VarString, 16, 0, FieldTypeFlag::BINARY);
+    text.set_charset("binary".into());
+    let fields = vec![
+        text,
+        field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::NOT_NULL),
+    ];
+    let filter = selection(vec![
+        not_null(ScalarFuncSig::StringIsNull, 0, &fields),
+        call(
+            ScalarFuncSig::NullEqInt,
+            column(1, &fields),
+            column(1, &fields),
+        ),
+    ]);
+    for limit in [3, 4] {
+        let quota = Arc::new(MemoryQuota::new(1 << 20));
+        let memory = OperatorMemory::from(quota.clone());
+        {
+            let config = Arc::new(EvalConfig::default());
+            let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+            let mut columns = LazyBatchColumnVec::from(
+                (0..2)
+                    .map(|_| {
+                        tidb_query_datatype::codec::batch::LazyBatchColumn::raw_with_capacity(5)
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            for column in columns.as_mut_slice() {
+                column.mut_raw().push_empty_n(5);
+            }
+            let source = MockExecutor::new(
+                fields.clone(),
+                vec![BatchExecuteResult {
+                    physical_columns: columns,
+                    logical_rows: vec![4, 0, 4, 3, 3],
+                    warnings: EvalWarnings::default(),
+                    is_drained: Ok(BatchExecIsDrain::Drain),
+                }],
+            );
+            let mut builder = Builder::new(
+                &fields,
+                config.clone(),
+                memory.host(),
+                NonZeroUsize::new(2).unwrap(),
+            );
+            let bound = builder
+                .selection(
+                    1,
+                    "split",
+                    filter.get_selection(),
+                    config.clone(),
+                    &settings,
+                )
+                .unwrap();
+            assert!(matches!(bound, Binding::Bound(())));
+            builder.limit(2, "prefix", limit, false);
+            let handle = DirectColumns::default();
+            let mut chain = DirectChain::new(handle.clone());
+            let mut stream = builder
+                .finish(source, Some(&mut chain), &Routes::new(true, None))
+                .unwrap();
+            chain.replace(Vec::new(), false).unwrap();
+            chain.finish(&fields, None);
+            let mut sink = handle.sink(memory.host(), None).with_part_limit(4);
+            sink.begin_page(5);
+            for i in 0..5 {
+                sink.push_v2(0, b"ab").unwrap();
+                if i == 3 {
+                    sink.push_null(1).unwrap();
+                } else {
+                    sink.push_int(1, i).unwrap();
+                }
+            }
+            assert!(sink.publish(5, &mut EvalContext::new(config)).is_none());
+            let output = block_on(stream.next_batch(32));
+            if limit == 3 {
+                assert_eq!(output.is_drained.unwrap(), BatchExecIsDrain::Drain);
+                assert_eq!(output.logical_rows, [4, 0, 4]);
+                assert!(handle.take(5).unwrap().unwrap().split());
+            } else {
+                let err = output.is_drained.unwrap_err().to_string();
+                assert!(err.contains("NullabilityViolation"), "{err}");
+            }
+        }
+        assert_eq!(quota.in_use(), 0);
+    }
+}

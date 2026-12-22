@@ -27,7 +27,9 @@ use broken_pipeline::{
     SharedResumer, SinkOperator, SourceOperator, Task, TaskContext, TaskStatus, compile,
 };
 use broken_pipeline_schedule::detail::SingleThreadResumer;
-use tiforth_pipeline::types::{Batch, Page, TiForthTypes};
+#[cfg(test)]
+use tiforth_pipeline::types::Page;
+use tiforth_pipeline::types::{Batch, TiForthTypes};
 
 /// The most tasks a fragment compiles with
 /// (`server.end-point-tiforth-task-count`).
@@ -103,6 +105,7 @@ pub(crate) struct Fragment {
 }
 
 impl Fragment {
+    #[cfg(test)]
     pub fn new(pipe: SharedPipeOp<TiForthTypes>, tasks: NonZeroUsize) -> Result<Self, ArrowError> {
         Self::with_pipes(
             vec![pipe],
@@ -112,6 +115,7 @@ impl Fragment {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn with_pipes(
         pipes: Vec<SharedPipeOp<TiForthTypes>>,
         tasks: NonZeroUsize,
@@ -173,6 +177,7 @@ impl Fragment {
         })
     }
 
+    #[cfg(test)]
     /// The task the next non-empty or last page goes to. A caller keeps
     /// per-task host state for that page under this index.
     pub fn next_task(&self) -> usize {
@@ -186,6 +191,7 @@ impl Fragment {
             .feed(&self.context, &self.source, &self.sink, batch, last)
     }
 
+    #[cfg(test)]
     pub fn push(&mut self, page: Option<Page>, last: bool) -> Result<Delivery, ArrowError> {
         self.driver
             .push(&self.context, &self.source, &self.sink, page, last)
@@ -231,6 +237,7 @@ impl<T: PipelineTypes<Batch = Batch, Error = ArrowError> + 'static> Driver<T> {
         }
     }
 
+    #[cfg(test)]
     fn push(
         &mut self,
         ctx: &TaskContext<T>,

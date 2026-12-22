@@ -23,7 +23,7 @@ pub(super) struct Split {
     raise: Option<DeferredError>,
 }
 
-fn index(rows: &RecordBatchRows, at: usize) -> usize {
+pub(super) fn index(rows: &RecordBatchRows, at: usize) -> usize {
     match rows {
         RecordBatchRows::All => at,
         RecordBatchRows::Slice { offset, .. } => offset + at,
@@ -44,11 +44,11 @@ impl Split {
         input: &Batch,
         selection: bool,
     ) -> Result<Read> {
-        let direct = source.direct.as_ref().expect("split scan");
         let mut pages = HostVec::new(source.memory.clone(), SiteId::host(0x4b04), 0);
-        let ranges = direct.ranges();
         let mut visit = 0;
         while visit < input.len() {
+            let direct = source.direct.as_ref().expect("split scan");
+            let ranges = direct.ranges();
             let row = source.physical[index(input.rows(), visit)];
             let part = ranges.partition_point(|&(start, _)| start <= row) - 1;
             let (start, len) = ranges[part];
@@ -87,7 +87,7 @@ impl Split {
                     )
                 })
                 .collect::<Result<_>>()?;
-            let part = page(&view.fields, arrays, end - base).map_err(diagnostic)?;
+            let part = source.input_page(view, arrays, base, end - base)?;
             let mut batch = Batch::new(part, rows)
                 .and_then(|b| {
                     b.with_origin(if selection {

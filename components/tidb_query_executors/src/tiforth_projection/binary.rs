@@ -12,7 +12,7 @@ use tidb_query_datatype::{
         batch::LazyBatchColumn,
         data_type::{LogicalRows, VectorValue},
     },
-    expr::{EvalConfig, EvalContext},
+    expr::EvalContext,
 };
 use tiforth_expression::{BoundExpression, RuntimeInputKind};
 use tiforth_functions::{
@@ -262,7 +262,6 @@ impl BinaryLocate {
         self,
         mut desc: Projection,
         quota: impl Into<crate::tiforth_memory::OperatorMemory>,
-        config: Arc<EvalConfig>,
     ) -> Result<Plan> {
         let nullable = !self
             .field
@@ -286,19 +285,13 @@ impl BinaryLocate {
         let schema = LogicalSchema::new(&fields).map_err(diagnostic)?;
         let literal = call.mut_children()[0].take_val();
         let memory = quota.into().host();
-        let pipe = shape.bind(literal, schema, memory.clone())?;
+        let pipe = shape.bind(literal, schema, memory)?;
         Ok(Plan {
             input: shape.input.clone(),
             slots: vec![self.slot],
             result: vec![call.take_field_type()],
             pipe: super::BoundPipe::Projection(pipe),
-            memory,
             typed: None,
-            dual_binary: None,
-            binary: Some(Box::new(BinaryInput {
-                field: self.field,
-                ctx: EvalContext::new(config),
-            })),
         })
     }
 }
@@ -309,7 +302,10 @@ pub(super) struct BinaryInput {
 }
 
 impl BinaryInput {
-    pub(super) fn new(field: FieldType, config: Arc<EvalConfig>) -> Self {
+    pub(super) fn new(
+        field: FieldType,
+        config: Arc<tidb_query_datatype::expr::EvalConfig>,
+    ) -> Self {
         Self {
             field,
             ctx: EvalContext::new(config),

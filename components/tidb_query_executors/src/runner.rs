@@ -387,7 +387,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
 ) -> Result<Box<dyn BatchExecutor<StorageStats = S::Statistics>>> {
     let tiforth = tiforth.into();
     let memory = tiforth.quota.map(OperatorMemory::from);
-    let tree = build_executors_with_warning_batches::<S, F>(
+    let tree = build_executor_tree::<S, F>(
         executor_descriptors,
         intermediate_output_descriptors,
         storage,
@@ -406,7 +406,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
 }
 
 #[allow(clippy::explicit_counter_loop)]
-fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
+fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
     executor_descriptors: Vec<tipb::Executor>,
     intermediate_output_descriptors: &[tipb::IntermediateOutputChannel],
     storage: S,
@@ -787,12 +787,11 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                         schema,
                         statement,
                     ) {
-                        Some(locate.build(ed.take_projection(), quota.clone(), config.clone())?)
+                        Some(locate.build(ed.take_projection(), quota.clone())?)
                     } else if let Some(dual) = crate::tiforth_projection::bind_dual_locate(
                         ed.get_projection(),
                         schema,
                         quota.clone(),
-                        config.clone(),
                         statement,
                     ) {
                         Some(dual)
@@ -1459,7 +1458,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         let intermediate_output_descriptors = req.take_intermediate_output_channels();
         let operator_memory = tiforth.quota.map(OperatorMemory::from);
         let capture = tiforth.capture.clone();
-        let tree = build_executors_with_warning_batches::<_, F>(
+        let tree = build_executor_tree::<_, F>(
             req.take_executors().into(),
             &intermediate_output_descriptors,
             storage,

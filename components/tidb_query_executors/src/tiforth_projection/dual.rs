@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{ArrowError, DataType, Field, Schema};
 use broken_pipeline::{OpOutput, PipeOperator, TaskContext};
-use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp, expr::EvalConfig};
+use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tiforth_functions::{
     scalar::{BatchResult, BoundCall, CallArg, ResultType},
     statement::StatementSettings,
@@ -20,10 +20,7 @@ use tiforth_types::{
 };
 use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
 
-use super::{
-    BoundPipe, Plan,
-    binary::{BinaryInput, binary_field},
-};
+use super::{BoundPipe, Plan, binary::binary_field};
 use crate::{
     tiforth_bigint::{column_offset, signed_type},
     tiforth_field::wire,
@@ -78,7 +75,6 @@ pub(crate) fn bind_dual_locate(
     desc: &Projection,
     input: &[FieldType],
     quota: impl Into<crate::tiforth_memory::OperatorMemory>,
-    config: Arc<EvalConfig>,
     statement: &StatementSettings,
 ) -> Option<Plan> {
     if desc.has_child() || !desc.get_rpn_exprs().is_empty() {
@@ -181,7 +177,7 @@ pub(crate) fn bind_dual_locate(
         slots,
         layout: RecordBatchLayout::new(logical),
         output,
-        memory: memory.clone(),
+        memory,
         #[cfg(feature = "testexport")]
         observer: None,
     };
@@ -193,14 +189,8 @@ pub(crate) fn bind_dual_locate(
         ])),
         slots: slots.to_vec(),
         result: outputs.into_iter().cloned().collect(),
-        binary: None,
         typed: None,
-        dual_binary: Some(Box::new([
-            BinaryInput::new(native[0].clone(), config.clone()),
-            BinaryInput::new(native[1].clone(), config),
-        ])),
         pipe: BoundPipe::Dual(pipe),
-        memory,
     })
 }
 

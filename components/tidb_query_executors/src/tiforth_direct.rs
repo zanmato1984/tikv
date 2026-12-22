@@ -284,13 +284,6 @@ impl DirectPage {
         (row < part.start + part.len).then_some(part)
     }
 
-    /// Whether row `row` of a decoded slot is not NULL.
-    pub fn is_valid(&self, slot: usize, row: usize) -> bool {
-        self.part_of(row)
-            .and_then(|part| part.columns.get(slot)?.as_ref().map(|c| (part.start, c)))
-            .is_some_and(|(start, column)| column.is_valid(row - start))
-    }
-
     /// The flag of the datum native's raw column would hold at `row` of a
     /// decoded VARCHAR, VARBINARY or CHAR slot.
     pub fn class(&self, slot: usize, row: usize) -> Option<u8> {

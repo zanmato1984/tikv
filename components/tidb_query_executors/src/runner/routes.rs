@@ -85,7 +85,7 @@ impl Engine {
 }
 
 impl Routes {
-    pub(super) fn new(enabled: bool, capture: Option<RouteCapture>) -> Self {
+    pub(crate) fn new(enabled: bool, capture: Option<RouteCapture>) -> Self {
         Self { enabled, capture }
     }
 
