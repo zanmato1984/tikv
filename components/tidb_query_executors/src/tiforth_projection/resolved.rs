@@ -631,7 +631,7 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
             ExprType::MysqlDecimal => value
                 .read_decimal()
                 .ok()
-                .map(|decimal| ConstantValue::Decimal(decimal.to_string())),
+                .map(|decimal| ConstantValue::Decimal(Arc::new(decimal))),
             ExprType::Null => Some(ConstantValue::Null),
             _ => None,
         }
@@ -783,20 +783,6 @@ fn report_by_row(selection: &mut Conditions, projection: &mut Conditions, into: 
 }
 
 fn render(report: ReportedCondition<'_>) -> Option<CodecError> {
-    use tiforth_functions::cast::{DoubleOperator, double_arithmetic_operands};
-
-    // RealPlus and RealMultiply print the evaluated operands. The type
-    // names differ even though both operations use the same SQL template.
-    if let Some((operator, [lhs, rhs])) = double_arithmetic_operands(report) {
-        let (kind, symbol) = match operator {
-            DoubleOperator::Plus => ("DOUBLE", "+"),
-            DoubleOperator::Multiply => ("REAL", "*"),
-        };
-        return Some(CodecError::overflow(
-            kind,
-            format!("({lhs} {symbol} {rhs})"),
-        ));
-    }
     if report == tiforth_functions::scalar::decimal_overflow() {
         return Some(CodecError::overflow("", ""));
     }
@@ -1769,15 +1755,15 @@ mod render_codes {
         signed: i64,
         byte_args: &'static [&'static [u8]],
     ) -> ReportedCondition<'static> {
-        ReportedCondition {
-            template: SqlCondition {
+        ReportedCondition::new(
+            SqlCondition {
                 mysql_code: code,
                 sqlstate: *state,
                 template_id,
                 signed_args: [signed, 0],
             },
             byte_args,
-        }
+        )
     }
 
     fn rendered(report: ReportedCondition<'_>) -> Option<(i32, String)> {
