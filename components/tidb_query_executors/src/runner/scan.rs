@@ -862,7 +862,7 @@ fn timestamp_routes_bind_only_in_a_zone_tiforth_holds() {
             assert_eq!(trace.catalog_decline, None, "{id}");
         } else {
             assert_eq!(routes[1]["engine"], "native", "{id}");
-            assert_eq!(routes[1]["reason"], "K15", "{id}");
+            assert_eq!(routes[1]["reason"], "K29", "{id}");
             let decline = trace.catalog_decline.as_deref().unwrap_or_default();
             assert!(decline.contains("time zone"), "{id}: {decline}");
         }

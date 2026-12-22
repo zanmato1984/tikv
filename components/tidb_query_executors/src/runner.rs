@@ -490,11 +490,13 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     } else {
         None
     };
-    // The route reason of a stage the refused zone kept native.
+    // The route reason of a stage the refused zone kept native: K29, the
+    // request's time zone has no TiForth representation (distinct from K15,
+    // a catalog decline of one expression).
     let refusal = |id: &str| {
         refused.as_ref().map(|decline| {
             crate::tiforth_resolved::record_decline(id, decline);
-            std::borrow::Cow::Borrowed("K15")
+            std::borrow::Cow::Borrowed("K29")
         })
     };
     let aggregate_quota = operator_memory;
