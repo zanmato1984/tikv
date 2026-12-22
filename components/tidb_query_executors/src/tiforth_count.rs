@@ -1029,7 +1029,15 @@ mod tests {
         let mut other_column = agg();
         other_column.mut_agg_func()[0].mut_children()[0] =
             ExprDefBuilder::column_ref(1, FieldTypeTp::LongLong).build();
-        assert!(CountPlan::bind(&other_column, &[key(), key()]).is_some());
+        // Both columns carry NOT NULL declarations. Only the group key
+        // is present in the specialized carrier.
+        assert!(!CountPlan::one_word(&other_column, &[key(), key()]));
+        assert!(CountPlan::bind(&other_column, &[key(), key()]).is_none());
+        assert!(CountPlan::one_word(&agg(), &[key()]));
+        assert_eq!(
+            CountPlan::bind(&agg(), &[key()]).unwrap().argument,
+            CountArgument::Column(0)
+        );
     }
 
     // TiForth stores an INT at its declared width (#bootstrap:#130). A signed

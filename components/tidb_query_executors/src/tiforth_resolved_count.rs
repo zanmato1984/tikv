@@ -55,18 +55,13 @@ impl CountPlan {
                 (ExprType::Count, [arg]) => aggregate_argument(arg),
                 _ => return false,
             };
-            let arg = match arg {
+            // The one-word carrier reads only the group key. A declaration
+            // cannot establish the validity of a physical argument.
+            match arg {
                 AggregateArgument::Other => return false,
-                AggregateArgument::Column(slot)
-                    if native.get(slot).is_some_and(|f| {
-                        f.as_accessor().flag().contains(FieldTypeFlag::NOT_NULL)
-                    }) =>
-                {
-                    AggregateArgument::Constant { null: false }
-                }
                 AggregateArgument::Column(slot) if slot != key => return false,
-                other => other,
-            };
+                _ => {}
+            }
             if prior
                 .replace((arg, mode))
                 .is_some_and(|old| old != (arg, mode))
@@ -94,15 +89,12 @@ fn aggregate_argument(arg: &Expr) -> AggregateArgument {
     }
 }
 
-/// The carrier holds only the key: COUNT(key) reads it at column 0, and a
-/// COUNT of another NOT NULL column counts rows.
-fn count_argument(argument: CountArgument, key: usize, fields: &[Field]) -> Option<CountArgument> {
+/// Map the group key into the only column read by this carrier. Another
+/// column requires the general aggregate, which reads its validity.
+fn count_argument(argument: CountArgument, key: usize) -> Option<CountArgument> {
     match argument {
         CountArgument::Column(slot) if slot == key => Some(CountArgument::Column(0)),
-        // The original bound field proves a non-NULL contribution.
-        CountArgument::Column(slot) => {
-            (!fields.get(slot)?.is_nullable()).then_some(CountArgument::Rows)
-        }
+        CountArgument::Column(_) => None,
         other => Some(other),
     }
 }
@@ -210,14 +202,10 @@ pub(super) fn bind(
                 ExprType::Count,
                 Ok(AggregateBinding::Call(AggregateCall::Count { mode, argument })),
             ) => {
-                let argument = count_argument(argument, key, &fields)
+                let argument = count_argument(argument, key)
                     .ok_or_else(|| reject("COUNT argument is outside the input carrier"))?;
                 if let Some((prior, prior_mode)) = count {
-                    let same_count = prior == argument
-                        || (!key_nullable
-                            && prior != CountArgument::Null
-                            && argument != CountArgument::Null);
-                    if !same_count || prior_mode != mode {
+                    if prior != argument || prior_mode != mode {
                         return Err(reject(
                             "different COUNT calls require independent result fields",
                         ));
