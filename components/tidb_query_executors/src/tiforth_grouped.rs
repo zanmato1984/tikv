@@ -445,6 +445,7 @@ enum Bound {
 }
 
 pub(crate) struct BlockingPlan {
+    links: Vec<(fused::Channel, fused::Report)>,
     bound: Bound,
     pipes: Vec<SharedPipeOp<HashAggTypes>>,
     state: BlockingState,
@@ -593,6 +594,7 @@ impl BlockingPlan {
         Ok(Binding::Bound(Self {
             bound: Bound::Breaker(sink),
             pipes: Vec::new(),
+            links: Vec::new(),
             state: BlockingState {
                 output: native.to_vec(),
                 declared_output: Some(declared_output),
@@ -719,6 +721,7 @@ impl BlockingPlan {
         Ok(Binding::Bound(Self {
             bound,
             pipes,
+            links: Vec::new(),
             state: BlockingState {
                 output,
                 declared_output: Some(declared_output),
@@ -857,6 +860,7 @@ impl BlockingPlan {
         Ok(Binding::Bound(Self {
             bound: Bound::Breaker(sink),
             pipes: Vec::new(),
+            links: Vec::new(),
             state: BlockingState {
                 output,
                 declared_output: Some(declared_output),
@@ -918,6 +922,7 @@ impl BlockingPlan {
             bound,
             mut pipes,
             state: plan,
+            links,
         } = self;
         #[cfg(feature = "testexport")]
         let observer = crate::tiforth_projection_test::lookup(_id);
@@ -934,7 +939,7 @@ impl BlockingPlan {
         };
         let mut plan = plan;
         let feed = prefix.map(|(mut src, root, routes)| {
-            let read = fused::ReadInput::new(&mut plan, &mut src);
+            let read = fused::ReadInput::new(&mut plan, &mut src, None);
             pipes.insert(0, Arc::new(read));
             Box::new(src.into_feed(root, routes, &mut pipes))
         });
@@ -945,19 +950,15 @@ impl BlockingPlan {
                 None,
             )
         });
-        let pull = product::serial("TiKV blocking result", &plan.input.budget, async move {
-            let sink = match bound {
-                Bound::Breaker(sink) => sink,
-                Bound::Scalar(agg) => agg.sink::<HashAggTypes>(reader.memory.clone())?,
-                Bound::Ordered(agg) => {
-                    pipes.push(agg.pipe(0, reader.memory.clone(), || Ok(()))?);
-                    pipes.extend(suffix);
-                    return Ok(vec![broken_pipeline::PipelineChannel::new(reader, pipes)]);
-                }
-            };
-            product::prepare_projected(sink, reader, pipes, suffix).await
-        });
+        let (channels, reports): (Vec<_>, Vec<_>) = links.into_iter().unzip();
+        let channels = std::iter::once(fused::Channel { bound, pipes }).chain(channels);
+        let pull = product::serial(
+            "TiKV blocking result",
+            &plan.input.budget,
+            fused::prepare(reader, channels, suffix),
+        );
         BlockingExec {
+            reports,
             src,
             plan,
             feed,
@@ -1076,6 +1077,7 @@ fn host_output_schema(physical: &Schema, output: &[FieldType]) -> Result<Arc<Sch
 
 pub(crate) struct BlockingExec<Src: BatchExecutor> {
     feed: Option<Box<Feed>>,
+    reports: Vec<fused::Report>,
     src: Src,
     plan: BlockingState,
     pull: Option<tiforth_pipeline::pull::BatchPull<HashAggError>>,
@@ -1245,8 +1247,8 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         }
         // Count breaker rows before the first consumer. A filter may return
         // fewer, and LIMIT can finish the pipeline without pulling every row.
-        let consumed = self.result.as_ref().map_or(count, |tail| tail.rows());
-        if consumed > expected || (consumed != expected && !self.satisfied()) {
+        let consumed = self.scan_result().map_or(count, ResultStages::rows);
+        if consumed > expected || (consumed != expected && !self.stopped_early()) {
             return Err(diagnostic("unexpected row count before page handoff"));
         }
         Ok(result)
@@ -1271,12 +1273,12 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
             if let Some(err) = typed.take_error() {
                 return Err(err);
             }
-            if let Some(result) = &self.result {
+            if let Some(result) = self.scan_result() {
                 self.emitted = previous + result.rows() as u64;
             }
             match step? {
                 Step::Output(Some(page)) => {
-                    if self.result.is_none() {
+                    if self.scan_result().is_none() {
                         self.emitted += page.num_rows() as u64;
                     }
                     if let Some(arrow) = &mut self.arrow {
@@ -1295,7 +1297,7 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                     }
                 }
                 Step::Output(None) => {
-                    if self.satisfied() {
+                    if self.stopped_early() {
                         return Ok((result, BatchExecIsDrain::Drain));
                     }
                     if !closing.stop() {
@@ -1325,6 +1327,12 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                             continue;
                         }
                     }
+                    if self.stopped_early() {
+                        closing = BatchExecIsDrain::Drain;
+                        self.plan.input.place(None, true);
+                        waiter.resume();
+                        continue;
+                    }
                     if closing.stop() {
                         return Err(diagnostic("aggregate requested input after EOF"));
                     }
@@ -1345,6 +1353,10 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                 }
             }
         }
+    }
+
+    fn stopped_early(&self) -> bool {
+        self.reports.iter().any(fused::Report::satisfied) || self.satisfied()
     }
 
     fn satisfied(&self) -> bool {
@@ -1428,7 +1440,10 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         &mut self,
         warnings: &mut EvalWarnings,
     ) -> Result<(LazyBatchColumnVec, BatchExecIsDrain)> {
-        if self.satisfied() || matches!(self.plan.result, Output::TopN { limit: 0, .. }) {
+        if self.satisfied()
+            || self.no_demand()
+            || matches!(self.plan.result, Output::TopN { limit: 0, .. })
+        {
             return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain));
         }
         let step = match self.waiter.take() {
@@ -1556,6 +1571,9 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
             arrow.clear();
         }
         let mut warnings = self.plan.config.new_eval_warnings();
+        for report in &mut self.reports {
+            report.begin();
+        }
         let start = self.result.as_mut().map(|result| result.begin());
         let (columns, mut status) = match self.step(&mut warnings).await {
             Ok((columns, drained)) => (columns, Ok(drained)),
@@ -1565,6 +1583,9 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
             if let Err(error) = feed.finish(&mut warnings) {
                 status = Err(error);
             }
+        }
+        for report in &mut self.reports {
+            report.finish(&mut warnings, &mut status);
         }
         if let (Some(result), Some(start)) = (&mut self.result, start) {
             result.finish(start, &mut warnings, &mut status);
@@ -1605,6 +1626,9 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
         if let Some(feed) = &mut self.feed {
             feed.collect(dest);
+        }
+        for report in &mut self.reports {
+            report.collect(dest);
         }
         if let Some(result) = &mut self.result {
             result.collect(dest);

@@ -82,12 +82,24 @@ fn submit_page(
     keys: Option<u64>,
     enabled: bool,
 ) -> (PageResult, Vec<Value>) {
+    submit_tasks(request, store, range, page, keys, enabled, 4)
+}
+
+fn submit_tasks(
+    request: &DagRequest,
+    store: &FixtureStorage,
+    range: &KeyRange,
+    page: Option<u64>,
+    keys: Option<u64>,
+    enabled: bool,
+    tasks: usize,
+) -> (PageResult, Vec<Value>) {
     let capture = RouteCapture::new("group:1".into(), "dag".into());
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let opts = TiforthOptions {
         quota: enabled.then(|| quota.clone().into()),
         capture: Some(capture.clone()),
-        task_count: NonZeroUsize::new(4).unwrap(),
+        task_count: NonZeroUsize::new(tasks).unwrap(),
     };
     let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
         request.clone(),
@@ -1108,6 +1120,94 @@ fn aggregate_resume_keeps_the_open_group() {
         for enabled in [false, true] {
             let result = execute(&req, &empty, &range, Some(1), None, enabled);
             assert!(result.rows.is_empty() && result.range.is_none());
+        }
+    }
+}
+
+// Results of sinks are BP sources. Check the original slots as well as
+// the rows, so a return to TiKV columns between two BP plans fails here.
+#[test]
+fn adjacent_sinks_share_one_result_channel_chain() {
+    let key = field(FieldTypeTp::LongLong, 20, FieldTypeFlag::BINARY.bits());
+    let fields = [key.clone()];
+    let subtotal = field(FieldTypeTp::LongLong, 20, FieldTypeFlag::UNSIGNED.bits());
+    let groups = [subtotal, key];
+    let aggregate =
+        grouped(&fields, &[0], vec![count(column(0, &fields))]).get_executors()[1].clone();
+    let mut runs = aggregate.clone();
+    runs.set_tp(ExecType::TypeStreamAgg);
+    let sort = ordered(&groups, &[(1, true)], 2).get_executors()[1].clone();
+    let first = ordered(&fields, &[(0, false)], 5).get_executors()[1].clone();
+    let scalar = grouped(&groups, &[], vec![count(column(1, &groups))]).get_executors()[1].clone();
+    let keys = project(vec![column(1, &groups)]);
+    let mut limit = Executor::default();
+    limit.set_tp(ExecType::TypeLimit);
+    limit.mut_limit().set_limit(1);
+    let mut zero = limit.clone();
+    zero.mut_limit().set_limit(0);
+    let mut empty = sort.clone();
+    empty.mut_top_n().set_limit(0);
+    let rows: Vec<_> = [1, 1, 2, 2, 3, 3]
+        .into_iter()
+        .map(|k| vec![Datum::I64(k)])
+        .collect();
+    for (stages, expected, summaries) in [
+        (
+            vec![aggregate.clone(), sort.clone()],
+            vec![json!([2, 3]), json!([2, 2])],
+            vec![3, 2],
+        ),
+        (
+            vec![first, runs.clone(), sort.clone()],
+            vec![json!([1, 3]), json!([2, 2])],
+            vec![5, 3, 2],
+        ),
+        (
+            vec![aggregate.clone(), keys, aggregate.clone(), sort.clone()],
+            vec![json!([1, 3]), json!([1, 2])],
+            vec![3, 3, 3, 2],
+        ),
+        (
+            vec![aggregate.clone(), scalar.clone()],
+            vec![json!([3])],
+            vec![3, 1],
+        ),
+        (vec![runs, limit, scalar], vec![json!([1])], vec![3, 1, 1]),
+        (vec![aggregate.clone(), zero, sort], vec![], vec![0, 0, 0]),
+        (vec![aggregate, empty], vec![], vec![0, 0]),
+    ] {
+        let width = if stages.last().unwrap().get_tp() == ExecType::TypeTopN {
+            2
+        } else {
+            1
+        };
+        let mut req = dag(
+            std::iter::once(scan(&fields)).chain(stages).collect(),
+            (0..width).collect(),
+        );
+        req.set_flags(482);
+        let (store, range) = fixture_storage(&req, &rows);
+        for tasks in [1, 4] {
+            let (result, routes) = submit_tasks(&req, &store, &range, None, None, true, tasks);
+            let (reply, next) = result.unwrap();
+            assert!(next.is_none());
+            assert!(!reply.has_error(), "{:?}", reply.get_error());
+            assert_eq!(reply.get_warning_count(), 0);
+            assert_eq!(decode(&reply, width as usize), expected, "{routes:?}");
+            assert_eq!(routes.len(), summaries.len() + 1);
+            let root = format!("dag/{}", summaries.len());
+            for (slot, route) in routes.iter().enumerate().skip(1) {
+                assert_eq!(route["engine"], "tiforth", "{routes:?}");
+                assert_eq!(route["plan_id"], format!("dag/{slot}"));
+                assert_eq!(route.get("folded_into").unwrap_or(&route["plan_id"]), &root);
+            }
+            let counts: Vec<_> = reply
+                .get_execution_summaries()
+                .iter()
+                .skip(1)
+                .map(|s| s.get_num_produced_rows())
+                .collect();
+            assert_eq!(counts, summaries, "{routes:?}");
         }
     }
 }
