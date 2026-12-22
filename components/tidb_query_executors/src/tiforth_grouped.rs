@@ -1,0 +1,989 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! TiForth grouped aggregation and TopN over a TiKV batch source. The scanner
+//! owns ranges and continuation. We stop feeding at a batch boundary and finish
+//! every group in this request before returning that boundary to the runner.
+
+use codec::prelude::NumberEncoder;
+use tidb_query_datatype::{FieldTypeTp, builder::FieldTypeBuilder, expr::EvalConfig};
+use tiforth_functions::statement::StatementSettings;
+use tiforth_host_binding::{AggregateArgument, AggregateBinding, WireAggregate, bind_aggregate};
+use tiforth_operator::{
+    expression_program::ExpressionConfig,
+    hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggProgress},
+    ordering::{
+        NullPlacement, OrderPlan, OrderScope, SortDirection, SortKey, SortKeyType,
+        topn::{TopN, TopNCount},
+    },
+    projection::Projection,
+};
+use tiforth_types::{LogicalField, LogicalSchema};
+use tikv_util::memory::OwnedAllocated;
+use tipb::AggFunctionMode;
+
+use super::*;
+use crate::{
+    tiforth_projection::resolved::{Binding, BoundInputs, TypedInputs},
+    tiforth_wire::WriteBack,
+};
+
+fn diagnostic(error: impl std::fmt::Display) -> Error {
+    other_err!("TiForth blocking executor: {}", error)
+}
+
+#[derive(Default)]
+struct Arguments {
+    exprs: Vec<Expr>,
+    columns: Vec<(usize, usize)>,
+}
+
+impl Arguments {
+    fn add(&mut self, expr: &Expr) -> Result<usize> {
+        let next = self.exprs.len();
+        if expr.get_tp() == ExprType::ColumnRef {
+            let offset = crate::tiforth_bigint::column_offset(expr)
+                .ok_or_else(|| diagnostic("invalid input column offset"))?;
+            if let Some((_, slot)) = self.columns.iter().find(|(i, _)| *i == offset) {
+                return Ok(*slot);
+            }
+            self.columns.push((offset, next));
+        }
+        self.exprs.push(expr.clone());
+        Ok(next)
+    }
+}
+
+fn count_field() -> FieldType {
+    FieldTypeBuilder::new()
+        .tp(FieldTypeTp::LongLong)
+        .flag(FieldTypeFlag::UNSIGNED)
+        .build()
+}
+
+fn field(expr: &Expr, native: &[FieldType]) -> Result<FieldType> {
+    if let Some(slot) = crate::tiforth_bigint::column_offset(expr) {
+        return native
+            .get(slot)
+            .cloned()
+            .ok_or_else(|| diagnostic("unknown group column"));
+    }
+    Ok(expr.get_field_type().clone())
+}
+
+// Go 455ad14a builtin_arithmetic.go:319 and builtin_arithmetic_vec.go:496,
+// like TiKV RealPlus::calc, add finite doubles without storage rounding.
+// A protobuf field with only tp set reads as (0,0). Even when (M,D) is
+// present, the group key or aggregate argument consumes the working sum.
+// Only change the private binding copy. The response uses the request's
+// original field, and conversions and UNSIGNED results keep their checks.
+fn working_real_addition(expr: &mut Expr) {
+    let field = expr.get_field_type();
+    if expr.get_tp() == ExprType::ScalarFunc
+        && expr.get_sig() == tipb::ScalarFuncSig::PlusReal
+        && field.get_tp() == FieldTypeTp::Double as i32
+        && !field.as_accessor().is_unsigned()
+        && field.get_flen() >= 0
+        && field.get_decimal() >= 0
+    {
+        expr.mut_field_type().set_decimal(-1);
+    }
+    for child in expr.mut_children().iter_mut() {
+        working_real_addition(child);
+    }
+}
+
+struct GroupedInputs {
+    keys: Vec<Expr>,
+    arguments: Vec<Expr>,
+}
+
+fn descriptor(
+    request: &Aggregation,
+    native: &[FieldType],
+    settings: &StatementSettings,
+) -> Result<(GroupedInputs, HashAggPlan, Vec<FieldType>)> {
+    let mut inputs = Arguments::default();
+    let groups = request
+        .get_group_by()
+        .iter()
+        .map(|expr| inputs.add(expr))
+        .collect::<Result<Vec<_>>>()?;
+    // Use the number of slots, not the number of keys. Repeated columns
+    // and arguments that refer to a key reuse the original slot.
+    let key_slots = inputs.exprs.len();
+    let mut calls = Vec::new();
+    let mut outputs = Vec::new();
+    let mut fields = Vec::new();
+    for (ordinal, def) in request.get_agg_func().iter().enumerate() {
+        let mut args = Vec::new();
+        for child in def.get_children() {
+            if def.get_tp() == ExprType::Count
+                && !def.get_has_distinct()
+                && child.get_children().is_empty()
+                && matches!(
+                    def.get_agg_func_mode(),
+                    AggFunctionMode::CompleteMode | AggFunctionMode::Partial1Mode
+                )
+                && (child.get_tp() == ExprType::Null
+                    || (matches!(child.get_tp(), ExprType::Int64 | ExprType::Uint64)
+                        && child.get_val().len() == 8))
+            {
+                args.push(AggregateArgument::Constant {
+                    null: child.get_tp() == ExprType::Null,
+                });
+            } else {
+                args.push(AggregateArgument::Column(inputs.add(child)?));
+            }
+        }
+        // The coprocessor emits AVG as count and sum even for an explicit
+        // Complete mode or its protobuf default. See AggrFnDefinitionParserAvg
+        // and Go mockcopr's GetPartialResult. The caller owns final division.
+        let mode = if def.get_tp() == ExprType::Avg
+            && def.get_agg_func_mode() == AggFunctionMode::CompleteMode
+        {
+            AggFunctionMode::Partial1Mode
+        } else {
+            def.get_agg_func_mode()
+        };
+        let mut result = crate::tiforth_field::wire(def.get_field_type());
+        // As in rewrite_exp_for_sum_avg, widen integer values to DECIMAL.
+        // Only infer a missing width. Preserve the native output descriptor
+        // as received, including any explicit precision and scale.
+        if matches!(def.get_tp(), ExprType::Sum | ExprType::Avg)
+            && result.ty.code == FieldTypeTp::NewDecimal as i32
+            && !def.get_field_type().has_flen()
+            && def.get_children().len() == 1
+            && matches!(
+                field(&def.get_children()[0], native)?.as_accessor().tp(),
+                FieldTypeTp::Tiny
+                    | FieldTypeTp::Short
+                    | FieldTypeTp::Int24
+                    | FieldTypeTp::Long
+                    | FieldTypeTp::LongLong
+            )
+        {
+            result.ty.flen = tidb_query_datatype::MAX_DECIMAL_WIDTH as i32;
+        }
+        let wire = WireAggregate {
+            name: &format!("{:?}", def.get_tp()),
+            mode: crate::tiforth_resolved::aggregate_mode(mode)
+                .ok_or_else(|| diagnostic("unsupported aggregate phase"))?,
+            distinct: def.get_has_distinct(),
+            arguments: &args,
+            result,
+            ordered: !def.get_order_by().is_empty(),
+            grouping_id: 0,
+        };
+        let column = match bind_aggregate(&wire, &groups, settings.div_precision_increment)
+            .map_err(diagnostic)?
+        {
+            AggregateBinding::GroupKey(index) => HashAggColumn::Group(index),
+            AggregateBinding::Call(call) => {
+                let index = calls.len();
+                if def.get_tp() == ExprType::Avg
+                    && matches!(
+                        mode,
+                        AggFunctionMode::Partial1Mode | AggFunctionMode::Partial2Mode
+                    )
+                {
+                    outputs.push(HashAggOutput {
+                        name: format!("partial_count_{ordinal}"),
+                        column: HashAggColumn::PartialCount(index),
+                    });
+                    fields.push(count_field());
+                }
+                calls.push(call);
+                HashAggColumn::Aggregate(index)
+            }
+        };
+        outputs.push(HashAggOutput {
+            name: format!("aggregate_{ordinal}"),
+            column,
+        });
+        fields.push(match def.get_tp() {
+            ExprType::Count => count_field(),
+            ExprType::First | ExprType::Min | ExprType::Max if !def.has_field_type() => {
+                field(&def.get_children()[0], native)?
+            }
+            _ => def.get_field_type().clone(),
+        });
+    }
+    for (index, key) in request.get_group_by().iter().enumerate() {
+        outputs.push(HashAggOutput {
+            name: format!("key_{index}"),
+            column: HashAggColumn::Group(index),
+        });
+        fields.push(field(key, native)?);
+    }
+    for expr in &mut inputs.exprs {
+        working_real_addition(expr);
+    }
+    let arguments = inputs.exprs.split_off(key_slots);
+    Ok((
+        GroupedInputs {
+            keys: inputs.exprs,
+            arguments,
+        },
+        HashAggPlan {
+            groups,
+            calls,
+            outputs,
+        },
+        fields,
+    ))
+}
+
+enum Output {
+    Groups(Option<HashAggProgress>),
+    // The native TopN hands all winners back on the final input batch.
+    // Bound the reservation by actual rows even for an enormous LIMIT.
+    TopN {
+        limit: usize,
+        rows: usize,
+        work_per_row: u64,
+    },
+}
+
+struct InputProjection {
+    projection: Projection,
+    typed: TypedInputs,
+    raw: Arc<Schema>,
+    #[cfg(feature = "testexport")]
+    trace: Option<(crate::tiforth_projection_test::Observer, &'static str)>,
+}
+
+impl InputProjection {
+    fn new(inputs: BoundInputs, projection: Projection) -> Self {
+        Self {
+            projection,
+            typed: inputs.typed,
+            raw: inputs.arrow,
+            #[cfg(feature = "testexport")]
+            trace: None,
+        }
+    }
+
+    fn project(
+        &mut self,
+        columns: &mut LazyBatchColumnVec,
+        rows: &[usize],
+        memory: &HostMemory,
+        warnings: &mut EvalWarnings,
+        direct: Option<&crate::tiforth_direct::DirectPage>,
+    ) -> Result<RecordBatch> {
+        let result = (|| {
+            let arrays = self.typed.arrays(columns, rows, &self.raw, memory, direct)?;
+            let schema = crate::tiforth_bigint::observed_schema(&self.raw, &arrays);
+            let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(rows.len()));
+            let raw =
+                RecordBatch::try_new_with_options(schema, arrays, &options).map_err(diagnostic)?;
+            #[cfg(feature = "testexport")]
+            if let Some((trace, stage)) = &self.trace {
+                trace
+                    .lock()
+                    .unwrap()
+                    .grouped_inputs
+                    .push((*stage, raw.num_rows()));
+            }
+            self.projection.project(&raw).map_err(diagnostic)
+        })();
+        self.typed.take_warnings(warnings);
+        if let Some(err) = self.typed.take_error() {
+            return Err(err);
+        }
+        result
+    }
+}
+
+pub(crate) struct BlockingPlan {
+    output: Vec<FieldType>,
+    first: InputProjection,
+    arguments: Option<Box<InputProjection>>,
+    input: Arc<Input>,
+    result: Output,
+    pull: Option<tiforth_pipeline::pull::BatchPull<HashAggError>>,
+    config: Arc<EvalConfig>,
+    quota: crate::tiforth_memory::OperatorMemory,
+}
+
+impl BlockingPlan {
+    fn projection(
+        inputs: &BoundInputs,
+        memory: &HostMemory,
+        offset: usize,
+    ) -> Result<(Projection, Arc<Schema>)> {
+        let fields = BoundInputs::fields(&inputs.logical);
+        let outputs = inputs
+            .bound
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (format!("input_{}", offset + i), b.clone()))
+            .collect::<Vec<_>>();
+        let projection: Projection =
+            Projection::build_bound(&outputs, inputs.logical_schema(&fields)?, memory.clone(), 0)
+                .map_err(diagnostic)?
+                .with_output_effect_order(tiforth_expression::OutputEffectOrder::RowMajor)
+                .with_config(
+                    ExpressionConfig::default()
+                        .context(inputs.statement())
+                        .diagnostics(inputs.reporter()),
+                )
+                .map_err(diagnostic)?;
+        let schema = Arc::new(
+            Projection::<broken_pipeline::traits::arrow::ArrowTypes>::bound_output_schema(&outputs)
+                .map_err(diagnostic)?,
+        );
+        Ok((projection, schema))
+    }
+
+    pub(crate) fn bind_top_n(
+        request: &tipb::TopN,
+        native: &[FieldType],
+        config: Arc<EvalConfig>,
+        settings: &StatementSettings,
+        quota: crate::tiforth_memory::OperatorMemory,
+        tasks: NonZeroUsize,
+        id: &str,
+    ) -> Result<Binding<Self>> {
+        let limit = request.get_limit() as usize;
+        let mut arguments = Arguments::default();
+        // Keep the original payload first. A key may reuse one of its slots
+        // or be a computed expression whose value must not escape the sort.
+        for (slot, field) in native.iter().enumerate() {
+            let mut column = Expr::default();
+            column.set_tp(ExprType::ColumnRef);
+            column
+                .mut_val()
+                .write_i64(slot as i64)
+                .map_err(diagnostic)?;
+            column.set_field_type(field.clone());
+            arguments.add(&column)?;
+        }
+        let keys = request
+            .get_order_by()
+            .iter()
+            .map(|item| Ok((arguments.add(item.get_expr())?, item.get_desc())))
+            .collect::<Result<Vec<_>>>()?;
+        if crate::tiforth_projection::resolved::requires_native_typed_value(
+            &arguments.exprs,
+            native,
+            &config,
+        ) {
+            return Ok(Binding::Native("K12".into()));
+        }
+        let inputs = match BoundInputs::bind(
+            &arguments.exprs,
+            native,
+            config.clone(),
+            settings,
+            id,
+            false,
+        )? {
+            Binding::Bound(inputs) => inputs,
+            Binding::Native(code) => return Ok(Binding::Native(code)),
+        };
+        let memory = quota.host();
+        let (projection, schema) = Self::projection(&inputs, &memory, 0)?;
+        // Same RU estimate as BatchTopNExecutor::process_batch_input.
+        let work_per_row = (keys.len() as u64).saturating_mul(u64::from(limit.max(2).ilog2()));
+        let order = keys
+            .into_iter()
+            .map(|(slot, desc)| SortKey {
+                slot,
+                value_type: SortKeyType::Sql(inputs.bound[slot].result_type().sql_type),
+                direction: if desc {
+                    SortDirection::Descending
+                } else {
+                    SortDirection::Ascending
+                },
+                nulls: if desc {
+                    NullPlacement::Last
+                } else {
+                    NullPlacement::First
+                },
+            })
+            .collect();
+        let bound = TopN::bind_plan(
+            schema.clone(),
+            OrderPlan {
+                order,
+                output: (0..native.len()).collect(),
+                scope: OrderScope::Global(0),
+            },
+            TopNCount::Limited(limit),
+            NonZeroUsize::new(BATCH_MAX_SIZE).unwrap(),
+            tasks,
+        )
+        .map_err(diagnostic)?;
+        let input = Arc::new(Input::new(
+            bound.input_tasks(),
+            false,
+            memory.clone(),
+            schema,
+        ));
+        let reader = input.clone();
+        let sink = bound.sink::<HashAggTypes>(memory);
+        let pull = tiforth_pipeline::pull::BatchPull::new::<HashAggTypes, _>(move |output| {
+            product::run_breaker_to(sink, reader, output)
+        });
+        Ok(Binding::Bound(Self {
+            output: native.to_vec(),
+            first: InputProjection::new(inputs, projection),
+            arguments: None,
+            input,
+            result: Output::TopN {
+                limit,
+                rows: 0,
+                work_per_row,
+            },
+            pull: Some(pull),
+            config,
+            quota,
+        }))
+    }
+
+    pub(crate) fn bind_aggregate(
+        request: &Aggregation,
+        native: &[FieldType],
+        config: Arc<EvalConfig>,
+        settings: &StatementSettings,
+        quota: crate::tiforth_memory::OperatorMemory,
+        tasks: NonZeroUsize,
+        id: &str,
+    ) -> Result<Binding<Self>> {
+        if request.get_group_by().is_empty()
+            || request.get_streamed()
+            || !request.get_rpn_group_by().is_empty()
+            || !request.get_rpn_agg_func().is_empty()
+            || request.get_agg_func().iter().any(|def| {
+                !matches!(
+                    def.get_tp(),
+                    ExprType::Count
+                        | ExprType::First
+                        | ExprType::Avg
+                        | ExprType::Sum
+                        | ExprType::SumInt
+                        | ExprType::Min
+                        | ExprType::Max
+                        | ExprType::AggBitAnd
+                        | ExprType::AggBitOr
+                        | ExprType::AggBitXor
+                        | ExprType::VarPop
+                        | ExprType::VarSamp
+                )
+            })
+        {
+            return Ok(Binding::Native("K22".into()));
+        }
+        let (exprs, plan, output) = descriptor(request, native, settings)?;
+        let bind =
+            |part: &[Expr]| BoundInputs::bind(part, native, config.clone(), settings, id, false);
+        let keys = match bind(&exprs.keys)? {
+            Binding::Bound(inputs) => inputs,
+            Binding::Native(reason) => return Ok(Binding::Native(reason)),
+        };
+        let arguments = if exprs.arguments.is_empty() {
+            None
+        } else {
+            match bind(&exprs.arguments)? {
+                Binding::Bound(inputs) => Some(inputs),
+                Binding::Native(reason) => return Ok(Binding::Native(reason)),
+            }
+        };
+        let memory = quota.host();
+        let (key_projection, key_schema) = Self::projection(&keys, &memory, 0)?;
+        let (arg_projection, schema) = if let Some(args) = &arguments {
+            let (projection, arg_schema) = Self::projection(args, &memory, keys.bound.len())?;
+            let fields = key_schema
+                .fields()
+                .iter()
+                .chain(arg_schema.fields().iter())
+                .cloned()
+                .collect::<Vec<_>>();
+            (Some(projection), Arc::new(Schema::new(fields)))
+        } else {
+            (None, key_schema)
+        };
+        let expressions = keys
+            .bound
+            .iter()
+            .chain(arguments.iter().flat_map(|args| args.bound.iter()));
+        let logical = expressions
+            .clone()
+            .enumerate()
+            .map(|(i, b)| LogicalField {
+                id: i as u64,
+                name: schema.field(i).name(),
+                sql_type: b.result_type().sql_type,
+                nullable: b.result_type().nullable,
+            })
+            .collect::<Vec<_>>();
+        let layouts = expressions.map(|b| b.physical_layout()).collect::<Vec<_>>();
+        let logical = LogicalSchema::new(&logical)
+            .and_then(|s| s.with_layouts(&layouts))
+            .map_err(diagnostic)?;
+        let bound = HashAgg::bind(
+            schema.clone(),
+            logical,
+            plan,
+            settings.time_zone,
+            tasks,
+            NonZeroUsize::new(BATCH_MAX_SIZE).unwrap(),
+        )
+        .map_err(diagnostic)?;
+        let input = Arc::new(Input::new(tasks, false, memory.clone(), schema));
+        let reader = input.clone();
+        let (sink, progress) = if config.paging_size.is_some() || config.max_keys_read.is_some() {
+            let (sink, progress) = bound
+                .sink_with_group_progress::<HashAggTypes>(memory, || Ok(()))
+                .map_err(diagnostic)?;
+            (sink, Some(progress))
+        } else {
+            (
+                bound.sink::<HashAggTypes>(memory).map_err(diagnostic)?,
+                None,
+            )
+        };
+        let pull = tiforth_pipeline::pull::BatchPull::new::<HashAggTypes, _>(move |output| {
+            product::run_breaker_to(sink, reader, output)
+        });
+        Ok(Binding::Bound(Self {
+            output,
+            first: InputProjection::new(keys, key_projection),
+            arguments: arguments
+                .zip(arg_projection)
+                .map(|(args, projection)| Box::new(InputProjection::new(args, projection))),
+            input,
+            result: Output::Groups(progress),
+            pull: Some(pull),
+            config,
+            quota,
+        }))
+    }
+
+    pub(crate) fn build<Src: BatchExecutor>(self, src: Src, _id: &str) -> BlockingExec<Src> {
+        #[cfg(feature = "testexport")]
+        let observer = crate::tiforth_projection_test::lookup(_id);
+        #[cfg(feature = "testexport")]
+        let plan = {
+            let mut plan = self;
+            if let (Output::Groups(_), Some(trace)) = (&plan.result, &observer) {
+                plan.first.trace = Some((trace.clone(), "keys"));
+                if let Some(args) = &mut plan.arguments {
+                    args.trace = Some((trace.clone(), "arguments"));
+                }
+            }
+            plan
+        };
+        #[cfg(not(feature = "testexport"))]
+        let plan = self;
+        BlockingExec {
+            src,
+            plan,
+            waiter: None,
+            arrow: None,
+            direct: Default::default(),
+            #[cfg(feature = "testexport")]
+            observer,
+        }
+    }
+
+    fn project(
+        &mut self,
+        columns: &mut LazyBatchColumnVec,
+        rows: &[usize],
+        warnings: &mut EvalWarnings,
+        direct: Option<&crate::tiforth_direct::DirectPage>,
+    ) -> Result<Option<Batch>> {
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let first = self
+            .first
+            .project(columns, rows, &self.input.memory, warnings, direct)?;
+        match &mut self.result {
+            Output::Groups(_) => {
+                // As in FastHashAgg, a key error incurs no grouped work.
+                // Charge before even decoding a separate argument column.
+                record_executor_work(ExecutorName::batch_fast_hash_aggr, rows.len() as u64);
+                if let Some(args) = &mut self.arguments {
+                    let rest = args.project(columns, rows, &self.input.memory, warnings, direct)?;
+                    let arrays = first
+                        .columns()
+                        .iter()
+                        .chain(rest.columns())
+                        .cloned()
+                        .collect();
+                    let page = RecordBatch::try_new(self.input.schema.clone(), arrays)
+                        .map_err(diagnostic)?;
+                    return Ok(Some(Arc::new(page)));
+                }
+            }
+            Output::TopN {
+                limit,
+                rows: seen,
+                work_per_row,
+            } => {
+                *seen = seen.saturating_add(rows.len()).min(*limit);
+                record_executor_work(
+                    ExecutorName::batch_top_n,
+                    (rows.len() as u64).saturating_mul(*work_per_row),
+                );
+            }
+        }
+        Ok(Some(Arc::new(first)))
+    }
+}
+
+pub(crate) struct BlockingExec<Src: BatchExecutor> {
+    src: Src,
+    plan: BlockingPlan,
+    waiter: Option<SharedResumer>,
+    /// The pages of this batch when the operator is the DAG root; the
+    /// runner encodes them (`take_arrow_output`).
+    arrow: Option<ArrowOutput>,
+    /// The scan columns this operator reads as Arrow (`tiforth_scan`).
+    direct: crate::tiforth_direct::DirectColumns,
+    #[cfg(feature = "testexport")]
+    observer: Option<crate::tiforth_projection_test::Observer>,
+}
+
+impl<Src: BatchExecutor> BlockingExec<Src> {
+    /// What each input slot of the keys and arguments needs from the scan
+    /// (see `tiforth_direct`).
+    pub(crate) fn direct_needs(&self) -> Vec<crate::tiforth_direct::Need> {
+        let mut needs = self.plan.first.typed.direct_needs(&self.plan.first.raw);
+        if let Some(arguments) = &self.plan.arguments {
+            needs.extend(arguments.typed.direct_needs(&arguments.raw));
+        }
+        needs
+    }
+
+    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectColumns) -> Self {
+        self.direct = direct;
+        self
+    }
+
+    async fn next(&mut self) -> Result<Step> {
+        let pull = self
+            .plan
+            .pull
+            .as_mut()
+            .ok_or_else(|| diagnostic("operator already stopped"))?;
+        poll_next(pull, &self.plan.input, BATCH_MAX_SIZE).await
+    }
+
+    // The runner stops on its own key/row budget even on Remain. Once
+    // that budget can fire, return the complete result in a single batch.
+    async fn finish_page(&mut self, expected: usize) -> Result<LazyBatchColumnVec> {
+        let result = self.collect_page(expected).await;
+        match (result, &mut self.arrow) {
+            // The write-back would have failed on an earlier page before the
+            // next one was pulled.
+            (Err(error), Some(arrow)) => {
+                let error = arrow.precede(error, &self.plan.output);
+                arrow.clear();
+                Err(error)
+            }
+            (result, _) => result,
+        }
+    }
+
+    async fn collect_page(&mut self, expected: usize) -> Result<LazyBatchColumnVec> {
+        let mut result = LazyBatchColumnVec::empty();
+        let mut charge = OwnedAllocated::new(self.plan.quota.pool().clone());
+        let mut count = 0usize;
+        loop {
+            let page = match self.next().await? {
+                Step::Output(Some(page)) => page,
+                Step::Output(None) => break,
+                Step::Input(_) => return Err(diagnostic("input requested after EOF")),
+            };
+            count = count
+                .checked_add(page.num_rows())
+                .filter(|&n| n <= expected)
+                .ok_or_else(|| diagnostic("row count exceeded at page handoff"))?;
+            if let Some(arrow) = &mut self.arrow {
+                // The pages stay admitted until the runner encodes them; no
+                // TiKV column is built.
+                arrow.push(page);
+                continue;
+            }
+            // Pre-admit the row indices, validity and fixed-width columns;
+            // Binary payloads are admitted as their pages become available.
+            if result.columns_len() == 0 {
+                let mut width = std::mem::size_of::<usize>();
+                for col in page.columns() {
+                    let bytes = match col.data_type() {
+                        DataType::Decimal128(..)
+                        | DataType::Decimal256(..)
+                        | DataType::FixedSizeBinary(_) => {
+                            std::mem::size_of::<tidb_query_datatype::codec::mysql::Decimal>()
+                        }
+                        _ => 8,
+                    };
+                    width = width
+                        .checked_add(bytes + 1)
+                        .ok_or_else(|| diagnostic("output page too wide"))?;
+                }
+                charge
+                    .alloc(
+                        expected
+                            .checked_mul(width)
+                            .ok_or_else(|| diagnostic("output page too large"))?,
+                    )
+                    .map_err(|_| crate::tiforth_memory::quota_error())?;
+            }
+            for col in page.columns() {
+                if let Some(bytes) = col.as_any().downcast_ref::<arrow_array::BinaryArray>() {
+                    charge
+                        .alloc(
+                            bytes
+                                .value_data()
+                                .len()
+                                .checked_mul(2)
+                                .ok_or_else(|| diagnostic("output payload too large"))?,
+                        )
+                        .map_err(|_| crate::tiforth_memory::quota_error())?;
+                }
+            }
+            let mut values = crate::tiforth_projection::output_columns(&page, &self.plan.output)?;
+            if result.columns_len() == 0 {
+                result = if count == expected {
+                    values
+                } else {
+                    let mut dest = values.clone_empty(expected);
+                    append(&mut dest, &mut values);
+                    dest
+                };
+            } else {
+                append(&mut result, &mut values);
+            }
+        }
+        if count != expected {
+            return Err(diagnostic("operator lost rows before page handoff"));
+        }
+        Ok(result)
+    }
+
+    async fn step(
+        &mut self,
+        warnings: &mut EvalWarnings,
+    ) -> Result<(LazyBatchColumnVec, BatchExecIsDrain)> {
+        if matches!(self.plan.result, Output::TopN { limit: 0, .. }) {
+            return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain));
+        }
+        let step = match self.waiter.take() {
+            Some(waiter) => Step::Input(waiter),
+            None => self.next().await?,
+        };
+        let waiter = match step {
+            Step::Input(waiter) => waiter,
+            Step::Output(Some(page)) => {
+                let columns = match &mut self.arrow {
+                    Some(arrow) => {
+                        arrow.push(page);
+                        LazyBatchColumnVec::empty()
+                    }
+                    None => crate::tiforth_projection::output_columns(&page, &self.plan.output)?,
+                };
+                return Ok((columns, BatchExecIsDrain::Remain));
+            }
+            Step::Output(None) => {
+                return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain));
+            }
+        };
+        let mut child = self.src.next_batch(BATCH_MAX_SIZE).await;
+        *warnings = child.warnings;
+        let direct = self.direct.take(child.physical_columns.rows_len());
+        let drained = child.is_drained?;
+        let direct = direct?;
+        let page = self.plan.project(
+            &mut child.physical_columns,
+            &child.logical_rows,
+            warnings,
+            direct.as_ref(),
+        )?;
+        let budget = matches!(self.plan.result, Output::Groups(Some(_)));
+        self.plan.input.place(page, !budget && drained.stop());
+        waiter.resume();
+        match self.plan.result {
+            Output::TopN { rows, .. } if drained.stop() => {
+                return Ok((self.finish_page(rows).await?, BatchExecIsDrain::Drain));
+            }
+            Output::Groups(Some(_)) => {}
+            _ => return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Remain)),
+        }
+        // In a single-task pipeline, the next source park acknowledges
+        // consumption by the sink, even for an empty selection. Never pull
+        // a speculative batch to find out if this page is complete.
+        let Step::Input(next) = self.next().await? else {
+            return Err(diagnostic("aggregate output before page close"));
+        };
+        let Output::Groups(Some(progress)) = &self.plan.result else {
+            return Err(diagnostic("missing aggregate progress"));
+        };
+        let groups = progress.group_count();
+        let config = &self.plan.config;
+        let end = if drained == BatchExecIsDrain::PagingDrain
+            || config
+                .paging_size
+                .is_some_and(|limit| groups as u64 >= limit)
+            || (drained == BatchExecIsDrain::Remain
+                && config
+                    .max_keys_read
+                    .is_some_and(|limit| self.src.peek_scanned_rows_sum() as u64 >= limit))
+        {
+            BatchExecIsDrain::PagingDrain
+        } else if drained == BatchExecIsDrain::Drain {
+            BatchExecIsDrain::Drain
+        } else {
+            self.waiter = Some(next);
+            return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Remain));
+        };
+        self.plan.input.place(None, true);
+        next.resume();
+        Ok((self.finish_page(groups).await?, end))
+    }
+}
+
+fn append(dest: &mut LazyBatchColumnVec, src: &mut LazyBatchColumnVec) {
+    for (out, part) in dest.as_mut_slice().iter_mut().zip(src.as_mut_slice()) {
+        out.mut_decoded().append(part.mut_decoded());
+    }
+}
+
+#[async_trait]
+impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
+    type StorageStats = Src::StorageStats;
+
+    fn schema(&self) -> &[FieldType] {
+        &self.plan.output
+    }
+
+    fn intermediate_schema(&self, index: usize) -> Result<&[FieldType]> {
+        self.src.intermediate_schema(index)
+    }
+
+    fn consume_and_fill_intermediate_results(
+        &mut self,
+        results: &mut [Vec<BatchExecuteResult>],
+    ) -> Result<()> {
+        self.src.consume_and_fill_intermediate_results(results)
+    }
+
+    async fn next_batch(&mut self, _scan_rows: usize) -> BatchExecuteResult {
+        if let Some(arrow) = &mut self.arrow {
+            arrow.clear();
+        }
+        let mut warnings = EvalWarnings::default();
+        let (columns, status) = match self.step(&mut warnings).await {
+            Ok((columns, drained)) => (columns, Ok(drained)),
+            Err(error) => (LazyBatchColumnVec::empty(), Err(error)),
+        };
+        let rows = match &mut self.arrow {
+            Some(arrow) if status.is_err() => {
+                arrow.clear();
+                0
+            }
+            Some(arrow) => arrow.rows(),
+            None => columns.rows_len(),
+        };
+        if !matches!(status, Ok(BatchExecIsDrain::Remain)) {
+            // A failed input projection can leave a populated sink parked.
+            // Refund it now, even if the runner retains the executor.
+            self.waiter = None;
+            self.plan.pull = None;
+            self.plan.input.place(None, true);
+        }
+        #[cfg(feature = "testexport")]
+        if let Some(observer) = &self.observer {
+            let mut trace = observer.lock().unwrap();
+            let drained = matches!(
+                status,
+                Ok(BatchExecIsDrain::Drain | BatchExecIsDrain::PagingDrain)
+            );
+            trace.pages.push((rows, drained));
+            trace.finishes += usize::from(drained);
+        }
+        BatchExecuteResult {
+            logical_rows: (0..rows).collect(),
+            physical_columns: columns,
+            warnings,
+            is_drained: status,
+        }
+    }
+
+    fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
+        self.src.collect_exec_stats(dest)
+    }
+
+    fn collect_storage_stats(&mut self, dest: &mut Self::StorageStats) {
+        self.src.collect_storage_stats(dest)
+    }
+
+    fn peek_scanned_rows_sum(&self) -> usize {
+        self.src.peek_scanned_rows_sum()
+    }
+
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        self.src.peek_scanned_bytes_sum()
+    }
+
+    fn take_scanned_range(&mut self) -> IntervalRange {
+        self.src.take_scanned_range()
+    }
+
+    fn can_be_cached(&self) -> bool {
+        self.src.can_be_cached()
+    }
+
+    fn route_arrow_output(&mut self) -> bool {
+        self.arrow = Some(ArrowOutput::new(WriteBack::Projection));
+        true
+    }
+
+    fn take_arrow_output(&mut self) -> Option<ArrowOutput> {
+        self.arrow.as_mut().and_then(ArrowOutput::take)
+    }
+}
+
+#[test]
+fn only_signed_double_sums_bind_without_storage_rounding() {
+    use tipb::ScalarFuncSig;
+
+    let mut sum = Expr::default();
+    sum.set_tp(ExprType::ScalarFunc);
+    sum.set_sig(ScalarFuncSig::PlusReal);
+    sum.mut_field_type().set_tp(FieldTypeTp::Double as i32);
+    let mut binding = sum.clone();
+    working_real_addition(&mut binding);
+    assert_eq!(binding.get_field_type().get_decimal(), -1);
+    assert!(!binding.get_field_type().has_flen());
+
+    sum.mut_field_type().set_flen(22);
+    sum.mut_field_type().set_decimal(3);
+    let mut cast = sum.clone();
+    cast.set_sig(ScalarFuncSig::CastRealAsReal);
+    cast.mut_children().push(sum.clone());
+    working_real_addition(&mut cast);
+    assert_eq!(cast.get_field_type(), sum.get_field_type());
+    let child = cast.get_children()[0].get_field_type();
+    assert_eq!((child.get_flen(), child.get_decimal()), (22, -1));
+
+    let mut unsigned = sum.clone();
+    unsigned
+        .mut_field_type()
+        .set_flag(FieldTypeFlag::UNSIGNED.bits());
+    let mut float = sum.clone();
+    float.mut_field_type().set_tp(FieldTypeTp::Float as i32);
+    let mut invalid = sum.clone();
+    invalid.mut_field_type().set_flen(-2);
+    let mut literal = sum;
+    literal.set_tp(ExprType::Float64);
+    for original in [unsigned, float, invalid, literal] {
+        let mut copy = original.clone();
+        working_real_addition(&mut copy);
+        assert_eq!(copy, original);
+    }
+}
