@@ -731,9 +731,15 @@ impl ArrowSink for ScanSink {
     #[inline]
     fn push_default(&mut self, slot: usize, datum: &[u8]) -> Result<()> {
         let staged = &mut self.slot(slot)?.staged;
-        if staged.default.as_slice() != datum {
-            staged.default = datum.to_vec();
+        if staged.default.as_slice() == datum {
+            return staged.push(DEFAULT, &[]);
         }
+        // A scan's column has one default. A different one, while cells of
+        // this page still read the old, keeps its own bytes.
+        if staged.tags.contains(&DEFAULT) {
+            return staged.push(DATUM, datum);
+        }
+        staged.default = datum.to_vec();
         staged.push(DEFAULT, &[])
     }
 
