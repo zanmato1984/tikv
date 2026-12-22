@@ -47,7 +47,7 @@ use tipb::AggFunctionMode;
 use tipb::{Aggregation, Expr, ExprType, FieldType};
 
 use self::product::{Error as HashAggError, Types as HashAggTypes};
-use crate::{interface::*, runner::BATCH_MAX_SIZE};
+use crate::{interface::*, runner::BATCH_MAX_SIZE, tiforth_wire::WriteBack};
 
 const PAGE_ROWS: usize = 32;
 /// Result page of the grouped COUNT route: up to one runner batch, whatever
@@ -65,7 +65,10 @@ mod prepared;
 mod product;
 #[path = "tiforth_resolved_count.rs"]
 mod resolved;
-pub(crate) use prepared::simple::{PreparedSimpleAggPlan, ordered_index_prefix};
+pub(crate) use prepared::{
+    aggregate_decimal, aggregate_real, output_columns as aggregate_columns,
+    simple::{PreparedSimpleAggPlan, ordered_index_prefix},
+};
 
 pub(crate) struct CountPlan {
     time_zone: tiforth_functions::cast::CivilTimeZone,
@@ -144,6 +147,7 @@ impl CountPlan {
             input,
             pull,
             direct: Default::default(),
+            arrow: None,
             #[cfg(feature = "testexport")]
             quota: quota.pool().clone(),
         })
@@ -160,8 +164,29 @@ fn column_offset(expr: &Expr) -> Option<usize> {
     usize::try_from(expr.get_val().read_i64().ok()?).ok()
 }
 
-fn diagnostic(error: impl std::fmt::Display) -> Error {
+pub(crate) fn diagnostic(error: impl std::fmt::Display) -> Error {
     other_err!("TiForth grouped COUNT: {}", error)
+}
+
+/// Today's write-back of a result page: TiKV's `[count, key]` columns, from
+/// page columns 1 and 0. Each result slot then reads one of them.
+pub(crate) fn count_columns(page: &RecordBatch) -> Result<LazyBatchColumnVec> {
+    let mut columns = Vec::with_capacity(2);
+    for slot in [1, 0] {
+        let array = page
+            .column(slot)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| diagnostic("invalid output type"))?;
+        let mut values = ChunkedVecSized::with_capacity(array.len());
+        if array.null_count() == 0 {
+            values.extend_valid_from_slice(array.values());
+        } else {
+            product::append_nullable_keys(&mut values, array, 0, array.len());
+        }
+        columns.push(LazyBatchColumn::Decoded(VectorValue::Int(values)));
+    }
+    Ok(columns.into())
 }
 
 // BP's source callback is synchronous. Park it, return to the host, then poll
@@ -231,10 +256,10 @@ impl Input {
         let rows = result.logical_rows;
         let page = if rows.is_empty() {
             None
-        } else if let Some(keys) = direct.as_ref().and_then(|page| page.column(key)) {
-            // The scan decoded the keys from the row format as 64-bit words
-            // (product::bind takes BIGINT words; tiforth_resolved_count.rs).
-            let array = crate::tiforth_direct::read(keys, &rows, &DataType::Int64, &self.memory)?;
+        } else if let Some(page) = direct.as_ref().filter(|page| page.has(key)) {
+            // The scan decoded the keys as 64-bit words (product::bind takes
+            // BIGINT words; tiforth_resolved_count.rs).
+            let array = page.read(key, &rows, &DataType::Int64, &self.memory)?;
             if !self.schema.field(0).is_nullable() && array.null_count() != 0 {
                 return Err(diagnostic("NULL in non-null group column"));
             }
@@ -364,18 +389,22 @@ pub(crate) struct CountExec<Src> {
     input: Arc<Input>,
     pull: tiforth_pipeline::pull::BatchPull<HashAggError>,
     /// The key column the scan decodes for this COUNT.
-    direct: crate::tiforth_direct::DirectIntegers,
+    direct: crate::tiforth_direct::DirectColumns,
+    /// The pages of this batch when the COUNT is the DAG root; the runner
+    /// encodes each slot from its page column (`take_arrow_output`).
+    arrow: Option<ArrowOutput>,
     #[cfg(feature = "testexport")]
     quota: Arc<MemoryQuota>,
 }
 
 impl<Src> CountExec<Src> {
     /// The key slot, read from the scan as a 64-bit word.
-    pub(crate) fn direct_needs(&self) -> Vec<(usize, Option<tiforth_types::IntegerStorage>)> {
-        vec![(self.key, Some(tiforth_types::IntegerStorage::Int64))]
+    pub(crate) fn direct_needs(&self) -> Vec<crate::tiforth_direct::Need> {
+        let word = Field::new("key", DataType::Int64, true);
+        vec![(self.key, Some(Arc::new(word)))]
     }
 
-    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectIntegers) -> Self {
+    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectColumns) -> Self {
         self.direct = direct;
         self
     }
@@ -450,26 +479,18 @@ impl<Src: BatchExecutor> CountExec<Src> {
                 Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain))
             }
             Step::Output(Some(page)) => {
-                let mut columns = Vec::with_capacity(2);
-                for slot in [1, 0] {
-                    let array = page
-                        .column(slot)
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .ok_or_else(|| diagnostic("invalid output type"))?;
-                    #[cfg(feature = "testexport")]
-                    if slot == 1 {
-                        crate::tiforth_count_test::capture(&self.quota, array);
-                    }
-                    let mut values = ChunkedVecSized::with_capacity(array.len());
-                    if array.null_count() == 0 {
-                        values.extend_valid_from_slice(array.values());
-                    } else {
-                        product::append_nullable_keys(&mut values, array, 0, array.len());
-                    }
-                    columns.push(LazyBatchColumn::Decoded(VectorValue::Int(values)));
+                #[cfg(feature = "testexport")]
+                if let Some(counts) = page.column(1).as_any().downcast_ref::<Int64Array>() {
+                    crate::tiforth_count_test::capture(&self.quota, counts);
                 }
-                Ok((columns.into(), BatchExecIsDrain::Remain))
+                let columns = match &mut self.arrow {
+                    Some(arrow) => {
+                        arrow.push(page);
+                        LazyBatchColumnVec::empty()
+                    }
+                    None => count_columns(&page)?,
+                };
+                Ok((columns, BatchExecIsDrain::Remain))
             }
         }
     }
@@ -493,17 +514,35 @@ impl<Src: BatchExecutor> BatchExecutor for CountExec<Src> {
     }
 
     async fn next_batch(&mut self, _scan_rows: usize) -> BatchExecuteResult {
+        if let Some(arrow) = &mut self.arrow {
+            arrow.clear();
+        }
         let mut warnings = EvalWarnings::default();
         let (columns, status) = match self.step(&mut warnings).await {
             Ok((columns, drained)) => (columns, Ok(drained)),
             Err(e) => (LazyBatchColumnVec::empty(), Err(e)),
         };
+        let rows = match &mut self.arrow {
+            Some(arrow) if status.is_err() => {
+                arrow.clear();
+                0
+            }
+            Some(arrow) => arrow.rows(),
+            None => columns.rows_len(),
+        };
         #[cfg(feature = "testexport")]
-        resolved::observe_handoff(
-            &self.observer,
-            &columns,
-            matches!(status, Ok(BatchExecIsDrain::Drain)),
-        );
+        match &self.arrow {
+            Some(arrow) => resolved::observe_arrow_handoff(
+                &self.observer,
+                arrow,
+                matches!(status, Ok(BatchExecIsDrain::Drain)),
+            ),
+            None => resolved::observe_handoff(
+                &self.observer,
+                &columns,
+                matches!(status, Ok(BatchExecIsDrain::Drain)),
+            ),
+        }
         let columns = if columns.columns_len() > 0 && self.slots.as_slice() != [0, 1] {
             self.slots
                 .iter()
@@ -514,7 +553,7 @@ impl<Src: BatchExecutor> BatchExecutor for CountExec<Src> {
             columns
         };
         BatchExecuteResult {
-            logical_rows: (0..columns.rows_len()).collect(),
+            logical_rows: (0..rows).collect(),
             physical_columns: columns,
             warnings,
             is_drained: status,
@@ -538,6 +577,17 @@ impl<Src: BatchExecutor> BatchExecutor for CountExec<Src> {
     }
     fn can_be_cached(&self) -> bool {
         self.src.can_be_cached()
+    }
+    fn route_arrow_output(&mut self) -> bool {
+        // TiKV's write-back builds `[count, key]` from page columns 1 and 0,
+        // and each result slot reads one of them. Read the page column
+        // instead of cloning the column.
+        let permutation = self.slots.iter().map(|&slot| usize::from(slot == 0));
+        self.arrow = Some(ArrowOutput::new(WriteBack::Count).permuted(permutation.collect()));
+        true
+    }
+    fn take_arrow_output(&mut self) -> Option<ArrowOutput> {
+        self.arrow.as_mut().and_then(ArrowOutput::take)
     }
 }
 
@@ -586,10 +636,13 @@ mod tests {
 
         for width in [1, 4] {
             for cancelled in [true, false] {
-                let src = MockExecutor::new(vec![key()], vec![
-                    batch(&[3, 9, 9], &[0, 1, 2], BatchExecIsDrain::Remain),
-                    batch(&[3, 9], &[0, 1], BatchExecIsDrain::Drain),
-                ]);
+                let src = MockExecutor::new(
+                    vec![key()],
+                    vec![
+                        batch(&[3, 9, 9], &[0, 1, 2], BatchExecIsDrain::Remain),
+                        batch(&[3, 9], &[0, 1], BatchExecIsDrain::Drain),
+                    ],
+                );
                 let quota = Arc::new(MemoryQuota::new(1024 * 1024));
                 let mut exec = CountPlan::bind(&agg(), src.schema())
                     .unwrap()
@@ -606,7 +659,11 @@ mod tests {
                     let slots = &exec.input.slots;
                     assert_eq!(slots.len(), width);
                     assert!(matches!(*slots[0].lock().unwrap(), Slot::Waiting(_)));
-                    assert!(slots[1..].iter().all(|s| matches!(*s.lock().unwrap(), Slot::Empty)));
+                    assert!(
+                        slots[1..]
+                            .iter()
+                            .all(|s| matches!(*s.lock().unwrap(), Slot::Empty))
+                    );
                 }
                 let signal = exec.input.waiter().unwrap();
                 if cancelled {
@@ -644,7 +701,13 @@ mod tests {
                 .unwrap();
             let failed = block_on(exec.next_batch(32));
             assert!(failed.logical_rows.is_empty());
-            assert!(failed.is_drained.unwrap_err().to_string().contains("first page failure"));
+            assert!(
+                failed
+                    .is_drained
+                    .unwrap_err()
+                    .to_string()
+                    .contains("first page failure")
+            );
             drop(exec);
             assert_eq!(quota.in_use(), 0);
         }

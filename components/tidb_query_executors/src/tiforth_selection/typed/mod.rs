@@ -33,9 +33,8 @@ use tiforth_operator::{
 use tikv_util::memory::MemoryQuota;
 use tipb::{FieldType, Selection};
 
-use crate::tiforth_projection::resolved::Binding;
 use super::SELECTION_BATCH_ROWS;
-use crate::{interface::*, tiforth_stream::Fragment};
+use crate::{interface::*, tiforth_projection::resolved::Binding, tiforth_stream::Fragment};
 
 pub(crate) struct Plan {
     pub(crate) typed: crate::tiforth_projection::resolved::TypedInputs,
@@ -81,10 +80,11 @@ impl Plan {
         id: &str,
     ) -> Result<Binding<Self>> {
         use crate::tiforth_projection::resolved::BoundInputs;
-        let inputs = match BoundInputs::bind(desc.get_conditions(), native, config, settings, id, true)? {
-            Binding::Bound(inputs) => inputs,
-            Binding::Native(reason) => return Ok(Binding::Native(reason)),
-        };
+        let inputs =
+            match BoundInputs::bind(desc.get_conditions(), native, config, settings, id, true)? {
+                Binding::Bound(inputs) => inputs,
+                Binding::Native(reason) => return Ok(Binding::Native(reason)),
+            };
         let fields = BoundInputs::fields(&inputs.logical);
         let logical = inputs.logical_schema(&fields)?;
         crate::tiforth_resolved::attempt(id);
@@ -141,6 +141,8 @@ impl Plan {
             context: EvalContext::new(config),
             scan_pages: unary_warning_input::ScanPages::default(),
             direct: Default::default(),
+            root: false,
+            arrow: None,
             #[cfg(feature = "testexport")]
             observer,
         })
@@ -155,19 +157,23 @@ pub(crate) struct SelectionExec<Src> {
     fragment: Fragment,
     context: EvalContext,
     scan_pages: unary_warning_input::ScanPages,
-    /// The integer columns the scan decodes for this chain.
-    direct: crate::tiforth_direct::DirectIntegers,
+    /// The scan columns this chain reads as Arrow (`tiforth_scan`).
+    direct: crate::tiforth_direct::DirectColumns,
+    /// The DAG root: the scan's page of each batch goes to the response
+    /// encoder (`take_arrow_output`).
+    root: bool,
+    arrow: Option<ArrowOutput>,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
 }
 
 impl<Src> SelectionExec<Src> {
     /// What each input slot needs from the scan (see `tiforth_direct`).
-    pub(crate) fn direct_needs(&self) -> Vec<(usize, Option<tiforth_types::IntegerStorage>)> {
+    pub(crate) fn direct_needs(&self) -> Vec<crate::tiforth_direct::Need> {
         self.typed.direct_needs(&self.input)
     }
 
-    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectIntegers) -> Self {
+    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectColumns) -> Self {
         self.direct = direct;
         self
     }
@@ -215,6 +221,7 @@ impl<Src: BatchExecutor> SelectionExec<Src> {
                 &mut child.physical_columns,
                 &child.logical_rows,
                 &self.input,
+                direct,
             )?;
         }
         super::select_pages(child, |child, eof| self.select(child, direct, eof))
@@ -308,6 +315,7 @@ impl<Src: BatchExecutor> BatchExecutor for SelectionExec<Src> {
         self.src.consume_and_fill_intermediate_results(results)
     }
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
+        self.arrow = None;
         // Read the runner's batch as native Selection does (32 rows growing
         // to 1024, paged or not); select_batch evaluates it in bounded pages.
         let (mut child, page) = if let Some(pending) = self.scan_pages.next(&self.context.cfg) {
@@ -338,12 +346,16 @@ impl<Src: BatchExecutor> BatchExecutor for SelectionExec<Src> {
         };
         let selected = self.select_batch(&mut child, page.as_ref());
         self.typed.hold_rows(self.scan_pages.holds_rows());
-        self.direct.put(page);
         if let Err(e) = selected {
             child.is_drained = child.is_drained.and(Err(e));
             child.logical_rows.clear();
         } else {
             child.warnings.merge(&mut self.context.warnings);
+        }
+        if self.root {
+            self.arrow = super::hand_over(Ok(page), &mut child);
+        } else {
+            self.direct.put(page);
         }
         child
     }
@@ -364,6 +376,15 @@ impl<Src: BatchExecutor> BatchExecutor for SelectionExec<Src> {
     }
     fn can_be_cached(&self) -> bool {
         self.src.can_be_cached()
+    }
+
+    fn route_arrow_output(&mut self) -> bool {
+        self.root = self.direct.route_root();
+        self.root
+    }
+
+    fn take_arrow_output(&mut self) -> Option<ArrowOutput> {
+        self.arrow.take()
     }
 }
 

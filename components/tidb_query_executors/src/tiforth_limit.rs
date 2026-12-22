@@ -26,6 +26,9 @@ pub(crate) struct LimitExec<Src> {
     limit: Arc<Limit>,
     fragment: Fragment,
     schema: Arc<Schema>,
+    /// The logical rows the last batch kept: a prefix of the child's, and so
+    /// of the Arrow pages a child root hands over.
+    kept: usize,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
 }
@@ -42,6 +45,7 @@ impl<Src> LimitExec<Src> {
             limit,
             fragment,
             schema: Arc::new(Schema::empty()),
+            kept: 0,
             #[cfg(feature = "testexport")]
             observer: None,
         })
@@ -167,6 +171,7 @@ impl<Src: BatchExecutor> BatchExecutor for LimitExec<Src> {
             batch.logical_rows.clear();
             batch.is_drained = Err(other_err!("TiForth Limit: {}", e));
         }
+        self.kept = batch.logical_rows.len();
         batch
     }
 
@@ -192,6 +197,16 @@ impl<Src: BatchExecutor> BatchExecutor for LimitExec<Src> {
 
     fn can_be_cached(&self) -> bool {
         self.src.can_be_cached()
+    }
+
+    fn route_arrow_output(&mut self) -> bool {
+        self.src.route_arrow_output()
+    }
+
+    fn take_arrow_output(&mut self) -> Option<ArrowOutput> {
+        let mut output = self.src.take_arrow_output()?;
+        output.truncate(self.kept);
+        (output.rows() > 0).then_some(output)
     }
 }
 

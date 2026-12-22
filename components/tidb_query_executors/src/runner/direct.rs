@@ -1,8 +1,8 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! The scan decodes the integer columns of an all-TiForth chain straight from
-//! the row format (`tiforth_direct`). Each case runs the same request natively
-//! and through TiForth over the same mixed v1 and v2 rows.
+//! The scan decodes the columns of an all-TiForth chain straight from the
+//! row format (`tiforth_direct`, `tiforth_scan`). Each case runs the same
+//! request natively and through TiForth over the same mixed v1 and v2 rows.
 use std::time::Duration;
 
 use ::tiforth_memory::SiteId;
@@ -39,6 +39,7 @@ const GATHER: SiteId = SiteId::host(0x4b0d);
 const DATUM_VALUES: SiteId = SiteId::host(0x4b02);
 const NARROWED: SiteId = SiteId::host(0x4b0a);
 const COUNT_KEYS: SiteId = SiteId::host(0x4b01);
+const STAGING: SiteId = SiteId::host(0x4b19);
 
 /// The scan columns: the INT handle, five integer widths (signed and
 /// unsigned), BIGINT UNSIGNED, VARCHAR and DECIMAL on the datum path, and an
@@ -462,10 +463,11 @@ fn resolved_selection_under_projection_reads_the_runner_batches() {
     );
 }
 
-/// Both paged shapes delegate Selection. Under Projection the scan
-/// still supplies ordinary TiKV columns, without the direct decoder.
+/// Both paged shapes delegate Selection, and the scan decodes their columns
+/// as for an unpaged request: at the root the Selection hands the scan's
+/// page to the response encoder, under a Projection the Projection reads it.
 #[test]
-fn paged_resolved_selection_reads_the_runner_batches_without_direct_pages() {
+fn paged_resolved_selection_reads_the_runner_batches_from_scan_pages() {
     let fields = fields();
     let width = fields.len();
     let paging = Some(1024);
@@ -482,11 +484,7 @@ fn paged_resolved_selection_reads_the_runner_batches_without_direct_pages() {
         "{id}: {}",
         rows.len()
     );
-    assert_eq!(
-        observation.unwrap().grants(DIRECT),
-        0,
-        "{id}: nothing claimed"
-    );
+    assert!(observation.unwrap().grants(DIRECT) > 0, "{id}: scan page");
     {
         let trace = watch.trace.lock().unwrap();
         assert_eq!(
@@ -507,10 +505,9 @@ fn paged_resolved_selection_reads_the_runner_batches_without_direct_pages() {
     let (rows, observation) = run_with(request, 1, true, paging);
     assert_eq!(rows, native, "{parent}");
     assert!(!rows.is_empty(), "{parent}");
-    assert_eq!(
-        observation.unwrap().grants(DIRECT),
-        0,
-        "{parent}: nothing claimed"
+    assert!(
+        observation.unwrap().grants(DIRECT) > 0,
+        "{parent}: scan page"
     );
     let trace = watch.trace.lock().unwrap();
     assert_eq!(
@@ -640,10 +637,11 @@ fn grouped_count_key_from_row_format() {
     assert_eq!(watch.grants(COUNT_KEYS), 0);
 }
 
-/// A Selection at the root returns the scan's columns to the native encoder:
-/// nothing is claimed and the integers keep their datum path.
+/// A Selection at the root hands the scan's page to the response encoder:
+/// the column it reads is decoded, every other output column is staged and
+/// copied from storage, and no integer takes the datum path.
 #[test]
-fn chain_without_replacing_stage_claims_nothing() {
+fn selection_root_hands_the_scan_page_to_the_encoder() {
     let fields = fields();
     let width = fields.len();
     let request = dag(
@@ -659,12 +657,14 @@ fn chain_without_replacing_stage_claims_nothing() {
     );
     let (rows, watch) = both(request, width, false);
     assert!(!rows.is_empty());
-    assert_eq!(watch.grants(DIRECT), 0);
-    assert!(watch.grants(DATUM_VALUES) > 0);
+    assert!(watch.grants(DIRECT) > 0);
+    assert!(watch.grants(STAGING) > 0);
+    assert_eq!(watch.grants(DATUM_VALUES), 0);
 }
 
 /// The single switch enables both nodes. A separate, explicitly constructed
-/// native reader above the Selection must still receive datum columns.
+/// native reader above the Selection must still receive datum columns: a
+/// Selection the runner does not ask for Arrow pages claims nothing.
 #[test]
 fn native_reader_keeps_datum_columns() {
     let fields = fields();
@@ -691,7 +691,7 @@ fn native_reader_keeps_datum_columns() {
     let watch = observe_first_page(&quota);
     let (store, range) = storage(&fields);
     let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
-        request,
+        request.clone(),
         vec![range],
         store,
         StubAccessor::none(),
@@ -708,13 +708,26 @@ fn native_reader_keeps_datum_columns() {
         },
     )
     .unwrap();
+    // The runner's tree routes the Selection's pages to its encoder. Build
+    // the Selection again without that request, under the native reader.
+    let (store, range) = storage(&fields);
+    let selection = build_executors::<_, ApiV1>(
+        request.take_executors().into(),
+        &[],
+        store,
+        StubAccessor::none(),
+        vec![range],
+        runner.config.clone(),
+        false,
+        TiforthOptions {
+            quota: Some(quota.clone()),
+            ..TiforthOptions::default()
+        },
+    )
+    .unwrap();
     runner.out_most_executor = Box::new(
-        BatchProjectionExecutor::new(
-            runner.config.clone(),
-            runner.out_most_executor,
-            parent.take_exprs().into(),
-        )
-        .unwrap(),
+        BatchProjectionExecutor::new(runner.config.clone(), selection, parent.take_exprs().into())
+            .unwrap(),
     );
     let (response, _) = block_on(runner.handle_request()).unwrap();
     assert!(!response.has_error());
@@ -870,12 +883,11 @@ fn corrupt_v1_datum_on_filtered_row_fails_direct_decode() {
 /// The catalog Selection under the host replay's
 /// selection/where_computed_parent: `SELECT id + 1 FROM t
 /// WHERE a < b` over two nullable BIGINT columns and the handle, every row
-/// in the v2 format. Without paging the runner's batches grow past 64 rows
-/// and the scan hands `a`, `b` and `id` over as a direct page with empty
-/// native entries; the Selection must not decode those entries for a batch
-/// above 64 rows (it once failed the batch and returned no rows). With paging
-/// the scan decodes ordinary columns. Both Selection and its optional
-/// Projection parent still run on TiForth.
+/// in the v2 format. The runner's batches grow past 64 rows and the scan
+/// hands `a`, `b` and `id` over as a direct page with empty native entries,
+/// paged or not; the Selection must not decode those entries for a batch
+/// above 64 rows (it once failed the batch and returned no rows). Both
+/// Selection and its optional Projection parent still run on TiForth.
 #[test]
 fn bigint_comparison_under_a_projection_reads_batches_above_64_rows() {
     let pk = 2 | FieldTypeFlag::NOT_NULL.bits();

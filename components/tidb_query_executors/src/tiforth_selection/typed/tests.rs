@@ -5,10 +5,10 @@ use tidb_query_datatype::{
     FieldTypeTp,
     codec::{batch::LazyBatchColumnVec, data_type::VectorValue},
 };
+use tipb::ScalarFuncSig;
 use tipb_helper::ExprDefBuilder as Expr;
 
 use super::*;
-use tipb::ScalarFuncSig;
 use crate::{BatchSelectionExecutor, util::mock_executor::MockExecutor};
 
 fn typed_nonnull(
@@ -21,7 +21,9 @@ fn typed_nonnull(
     field.set_flag(FieldTypeFlag::NOT_NULL.bits());
     let column = |slot| {
         let mut column = Expr::column_ref(slot, FieldTypeTp::Double).build();
-        column.mut_field_type().set_flag(FieldTypeFlag::NOT_NULL.bits());
+        column
+            .mut_field_type()
+            .set_flag(FieldTypeFlag::NOT_NULL.bits());
         column
     };
     let mut condition = Expr::scalar_func(signature, FieldTypeTp::LongLong).build();
@@ -48,9 +50,17 @@ fn typed_nonnull(
     );
     let config = Arc::new(EvalConfig::default());
     let quota = Arc::new(MemoryQuota::new(64 << 20));
-    let plan = Plan::bind_resolved(&desc, source.schema(), quota, config.clone(), "typed-nonnull")
-        .unwrap();
-    let mut selected = plan.build(source, config, "typed-nonnull", std::num::NonZeroUsize::MIN).expect("valid pipeline");
+    let plan = Plan::bind_resolved(
+        &desc,
+        source.schema(),
+        quota,
+        config.clone(),
+        "typed-nonnull",
+    )
+    .unwrap();
+    let mut selected = plan
+        .build(source, config, "typed-nonnull", std::num::NonZeroUsize::MIN)
+        .expect("valid pipeline");
     let BatchExecuteResult {
         logical_rows,
         is_drained,
@@ -104,7 +114,9 @@ fn typed_nonnull_pages_keep_their_validity_binding_across_survivor_runs() {
     field.set_flag(FieldTypeFlag::NOT_NULL.bits());
     let column = |slot| {
         let mut column = Expr::column_ref(slot, FieldTypeTp::Double).build();
-        column.mut_field_type().set_flag(FieldTypeFlag::NOT_NULL.bits());
+        column
+            .mut_field_type()
+            .set_flag(FieldTypeFlag::NOT_NULL.bits());
         column
     };
     let mut condition = Expr::scalar_func(ScalarFuncSig::LtReal, FieldTypeTp::LongLong).build();
@@ -168,9 +180,11 @@ fn typed_nonnull_pages_keep_their_validity_binding_across_survivor_runs() {
     let source = scan();
     let id = "typed-nonnull-pages";
     let observation = observe(id);
-    let plan = Plan::bind_resolved(&desc, source.schema(), quota.clone(), config.clone(), id)
-        .unwrap();
-    let mut selected = plan.build(source, config, id, std::num::NonZeroUsize::MIN).expect("valid pipeline");
+    let plan =
+        Plan::bind_resolved(&desc, source.schema(), quota.clone(), config.clone(), id).unwrap();
+    let mut selected = plan
+        .build(source, config, id, std::num::NonZeroUsize::MIN)
+        .expect("valid pipeline");
     let declared = selected.input.clone();
     for rows in [&[0, 2, 4][..], &[0, 2][..], &[1, 2][..]] {
         let a = block_on(native.next_batch(32));
@@ -202,7 +216,11 @@ fn typed_nonnull_pages_keep_their_validity_binding_across_survivor_runs() {
     assert_eq!(layouts[0], declared);
     assert_eq!(layouts[2], declared);
     let anchor = declared.fields().len() - 1;
-    let relaxed: Vec<_> = layouts[1].fields().iter().map(|f| f.is_nullable()).collect();
+    let relaxed: Vec<_> = layouts[1]
+        .fields()
+        .iter()
+        .map(|f| f.is_nullable())
+        .collect();
     let wanted: Vec<_> = declared
         .fields()
         .iter()
@@ -234,8 +252,12 @@ fn int_operands_cross_at_their_declared_width() {
 
     let field: FieldType = FieldTypeTp::Long.into();
     let mut condition = Expr::scalar_func(ScalarFuncSig::LtInt, FieldTypeTp::LongLong).build();
-    condition.mut_children().push(Expr::column_ref(0, FieldTypeTp::Long).build());
-    condition.mut_children().push(Expr::column_ref(1, FieldTypeTp::Long).build());
+    condition
+        .mut_children()
+        .push(Expr::column_ref(0, FieldTypeTp::Long).build());
+    condition
+        .mut_children()
+        .push(Expr::column_ref(1, FieldTypeTp::Long).build());
     let mut desc = Selection::default();
     desc.set_conditions(vec![condition].into());
     let left = [Some(-2_147_483_648_i64), Some(5), None, Some(3)];
@@ -265,8 +287,8 @@ fn int_operands_cross_at_their_declared_width() {
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let id = "typed-int-operands";
     let observation = observe(id);
-    let plan = Plan::bind_resolved(&desc, source.schema(), quota.clone(), config.clone(), id)
-        .unwrap();
+    let plan =
+        Plan::bind_resolved(&desc, source.schema(), quota.clone(), config.clone(), id).unwrap();
     let mut selected = plan
         .build(source, config, id, std::num::NonZeroUsize::MIN)
         .expect("valid pipeline");
@@ -278,7 +300,11 @@ fn int_operands_cross_at_their_declared_width() {
     let [(_, layout)] = trace.input_layouts.as_slice() else {
         panic!("{:?}", trace.input_layouts);
     };
-    let types: Vec<_> = layout.fields().iter().map(|f| f.data_type().clone()).collect();
+    let types: Vec<_> = layout
+        .fields()
+        .iter()
+        .map(|f| f.data_type().clone())
+        .collect();
     assert_eq!(types, [DataType::Int32, DataType::Int32, DataType::Int64]);
     drop(trace);
     drop(output);

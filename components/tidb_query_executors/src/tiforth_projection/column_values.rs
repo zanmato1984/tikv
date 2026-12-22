@@ -5,18 +5,30 @@ use std::sync::Arc;
 
 use arrow_array::{
     Array, ArrayRef, BinaryArray, FixedSizeBinaryArray, Float32Array, ListArray, PrimitiveArray,
+    StructArray,
     types::{Decimal128Type, Decimal256Type, DecimalType},
 };
 use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer, i256};
 use arrow_schema::{DataType, Field};
 use tidb_query_common::Result;
-use tidb_query_datatype::codec::{
-    batch::LazyBatchColumn,
-    data_type::{ChunkRef as _, ChunkedVec, ChunkedVecJson, ChunkedVecSized, Real, VectorValue},
-    mysql::{Decimal, JsonType, VectorFloat32Ref, VectorFloat32Encoder, json::JsonRef},
+use tidb_query_datatype::{
+    codec::{
+        batch::LazyBatchColumn,
+        data_type::{
+            ChunkRef as _, ChunkedVec, ChunkedVecJson, ChunkedVecSized, Real, VectorValue,
+        },
+        mysql::{
+            Decimal, JsonType, Time, TimeType, VectorFloat32Encoder, VectorFloat32Ref,
+            json::JsonRef,
+        },
+    },
+    expr::EvalContext,
 };
 use tiforth_memory::{BitmapLayout, HostMemory, ScalarLayout, SiteId};
-use tiforth_types::{DecimalIntermediate, DecimalIntermediateLayout, decimal_fits};
+use tiforth_types::{
+    CivilColumn, DateTimeValue, DecimalIntermediate, DecimalIntermediateLayout, SqlKind,
+    decimal_fits,
+};
 
 use super::diagnostic;
 
@@ -125,7 +137,7 @@ fn invalid_decimal() -> tidb_query_common::error::Error {
     diagnostic("native DECIMAL does not fit its bound precision and scale")
 }
 
-pub(super) fn coefficient(value: &Decimal, precision: u8, scale: u8) -> Result<i256> {
+pub(crate) fn coefficient(value: &Decimal, precision: u8, scale: u8) -> Result<i256> {
     let (negative, integer_digits, fraction_digits, _, words) = value.tiforth_words();
     let integer_words = usize::from(integer_digits.div_ceil(9));
     let radix = i256::from(DecimalIntermediate::RADIX as i32);
@@ -213,7 +225,7 @@ pub(super) fn read_decimal_intermediate(
     ))
 }
 
-pub(super) fn working_decimal(value: &Decimal) -> Result<DecimalIntermediate> {
+pub(crate) fn working_decimal(value: &Decimal) -> Result<DecimalIntermediate> {
     let (negative, integer, fraction, result, words) = value.tiforth_words();
     DecimalIntermediate::from_words(negative, integer, fraction, result, words).map_err(diagnostic)
 }
@@ -222,14 +234,20 @@ pub(super) fn write_decimal_intermediate(values: &FixedSizeBinaryArray) -> Resul
     let mut output = ChunkedVecSized::with_capacity(values.len());
     for cell in values {
         if let Some(cell) = cell {
-            let value = DecimalIntermediate::decode(cell, DecimalIntermediateLayout::Words)
-                .map_err(diagnostic)?;
-            output.push_data(native_decimal(value)?);
+            output.push_data(working_decimal_cell(cell)?);
         } else {
             output.push_null();
         }
     }
     Ok(VectorValue::Decimal(output).into())
+}
+
+/// The native image of one working DECIMAL result cell (`Words` layout).
+/// The write-back above and the response encoder (`tiforth_wire`) share it.
+pub(crate) fn working_decimal_cell(cell: &[u8]) -> Result<Decimal> {
+    let value =
+        DecimalIntermediate::decode(cell, DecimalIntermediateLayout::Words).map_err(diagnostic)?;
+    native_decimal(value)
 }
 
 pub(super) fn read_decimal(
@@ -320,26 +338,37 @@ pub(super) fn write_decimal<T: DecimalType>(values: &PrimitiveArray<T>) -> Resul
 where
     i256: From<T::Native>,
 {
-    let (precision, scale) = match *values.data_type() {
+    let (precision, scale) = decimal_digits(values.data_type())?;
+    let mut output = ChunkedVecSized::with_capacity(values.len());
+    for value in values {
+        if let Some(value) = value {
+            output.push_data(fitted_decimal(i256::from(value), precision, scale)?);
+        } else {
+            output.push_null();
+        }
+    }
+    Ok(VectorValue::Decimal(output).into())
+}
+
+/// The precision and scale of a fitted (Decimal128/256) DECIMAL result.
+pub(crate) fn decimal_digits(data_type: &DataType) -> Result<(u8, u8)> {
+    let (precision, scale) = match *data_type {
         DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale) => {
             (precision, scale)
         }
         _ => return Err(invalid_decimal()),
     };
     let scale = u8::try_from(scale).map_err(|_| invalid_decimal())?;
-    let mut output = ChunkedVecSized::with_capacity(values.len());
-    for value in values {
-        if let Some(value) = value {
-            let coefficient = i256::from(value);
-            if !decimal_fits(coefficient, precision) {
-                return Err(invalid_decimal());
-            }
-            output.push_data(from_coefficient(coefficient, scale)?);
-        } else {
-            output.push_null();
-        }
+    Ok((precision, scale))
+}
+
+/// The native value of one fitted DECIMAL result coefficient. The
+/// write-back above and the response encoder (`tiforth_wire`) share it.
+pub(crate) fn fitted_decimal(coefficient: i256, precision: u8, scale: u8) -> Result<Decimal> {
+    if !decimal_fits(coefficient, precision) {
+        return Err(invalid_decimal());
     }
-    Ok(VectorValue::Decimal(output).into())
+    from_coefficient(coefficient, scale)
 }
 
 fn from_coefficient(coefficient: i256, scale: u8) -> Result<Decimal> {
@@ -355,63 +384,79 @@ fn native_decimal(value: DecimalIntermediate) -> Result<Decimal> {
         .ok_or_else(invalid_decimal)
 }
 
-/// Read the validated civil value once. This is storage decoding of an
-/// existing civil value, including zero and partial dates. Do not reapply the
-/// statement's input policy or convert through a timestamp.
-pub(super) fn write_civil(
-    values: &arrow_array::StructArray,
-    kind: tiforth_types::SqlKind,
-) -> Result<LazyBatchColumn> {
-    use tidb_query_datatype::{
-        codec::mysql::{Time, TimeType},
-        expr::EvalContext,
-    };
-    use tiforth_types::{CivilColumn, SqlKind};
-
-    let dates = CivilColumn::new(values, kind).map_err(diagnostic)?;
+pub(super) fn write_civil(values: &StructArray, kind: SqlKind) -> Result<LazyBatchColumn> {
+    let dates = civil_column(values, kind)?;
     let mut output = ChunkedVecSized::with_capacity(values.len());
     let mut decoder = EvalContext::default();
     for row in 0..values.len() {
-        let date = dates.value(row).map_err(diagnostic)?;
+        let date = civil_cell(&dates, row)?;
         output.push(
-            date.map(|value| {
-                let (tp, fsp) = match value.cell_kind(kind) {
-                    SqlKind::Date => (TimeType::Date, 0),
-                    SqlKind::DateTime { fsp } => (TimeType::DateTime, fsp),
-                    SqlKind::Timestamp { fsp } => (TimeType::Timestamp, fsp),
-                    _ => return Err(diagnostic("unexpected civil column")),
-                };
-                Ok(Time::from_packed_civil(
-                    &mut decoder,
-                    value.packed(),
-                    tp,
-                    fsp as i8,
-                )?)
-            })
-            .transpose()?,
+            date.map(|value| civil_time(&mut decoder, value, kind))
+                .transpose()?,
         );
     }
     Ok(VectorValue::DateTime(output).into())
+}
+
+/// Bind a civil result column under its declaration.
+pub(crate) fn civil_column(values: &StructArray, kind: SqlKind) -> Result<CivilColumn<'_>> {
+    CivilColumn::new(values, kind).map_err(diagnostic)
+}
+
+/// One validated civil result cell; None for SQL NULL.
+pub(crate) fn civil_cell(dates: &CivilColumn<'_>, row: usize) -> Result<Option<DateTimeValue>> {
+    dates.value(row).map_err(diagnostic)
+}
+
+/// Read the validated civil value once. This is storage decoding of an
+/// existing civil value, including zero and partial dates. Do not reapply the
+/// statement's input policy or convert through a timestamp. A TIMESTAMP
+/// stays in statement time. The write-back above and the response encoder
+/// (`tiforth_wire`) share it; each decodes a column of a page with its own
+/// default context.
+pub(crate) fn civil_time(
+    decoder: &mut EvalContext,
+    value: DateTimeValue,
+    kind: SqlKind,
+) -> Result<Time> {
+    let (tp, fsp) = match value.cell_kind(kind) {
+        SqlKind::Date => (TimeType::Date, 0),
+        SqlKind::DateTime { fsp } => (TimeType::DateTime, fsp),
+        SqlKind::Timestamp { fsp } => (TimeType::Timestamp, fsp),
+        _ => return Err(diagnostic("unexpected civil column")),
+    };
+    Ok(Time::from_packed_civil(
+        decoder,
+        value.packed(),
+        tp,
+        fsp as i8,
+    )?)
 }
 
 pub(super) fn write_json(values: &BinaryArray) -> Result<LazyBatchColumn> {
     let mut output = ChunkedVecJson::with_capacity(values.len());
     for cell in values {
         if let Some(cell) = cell {
-            let (&tag, payload) = cell
-                .split_first()
-                .ok_or_else(|| diagnostic("empty BinaryJSON cell"))?;
             // Arrow validity marks SQL NULL. A valid cell with the JSON null
             // tag and payload must survive the native response encoder.
-            output.push_ref(JsonRef::new(
-                JsonType::try_from(tag).map_err(diagnostic)?,
-                payload,
-            ));
+            output.push_ref(json_cell(cell)?);
         } else {
             output.push_null();
         }
     }
     Ok(VectorValue::Json(output).into())
+}
+
+/// One BinaryJSON result cell: the TiDB type code, then the value. The
+/// write-back above and the response encoder (`tiforth_wire`) share it.
+pub(crate) fn json_cell(cell: &[u8]) -> Result<JsonRef<'_>> {
+    let (&tag, payload) = cell
+        .split_first()
+        .ok_or_else(|| diagnostic("empty BinaryJSON cell"))?;
+    Ok(JsonRef::new(
+        JsonType::try_from(tag).map_err(diagnostic)?,
+        payload,
+    ))
 }
 
 #[cfg(test)]
@@ -430,10 +475,20 @@ pub(super) fn read_float32(
     // (docs/requirements.md#declared-not-null-at-host-receipt).
     let nullable = nullable || rows.iter().any(|&row| source.get_option_ref(row).is_none());
     let mut values = ScalarLayout::<f32>::try_new(rows.len(), 0)
-        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT)).map_err(diagnostic)?;
-    let mut valid = nullable.then(|| BitmapLayout::try_new(rows.len(), 0)
-        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT))).transpose().map_err(diagnostic)?;
-    for (index, (&row, dest)) in rows.iter().zip(values.as_mut_bytes().chunks_exact_mut(4)).enumerate() {
+        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT))
+        .map_err(diagnostic)?;
+    let mut valid = nullable
+        .then(|| {
+            BitmapLayout::try_new(rows.len(), 0)
+                .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT))
+        })
+        .transpose()
+        .map_err(diagnostic)?;
+    for (index, (&row, dest)) in rows
+        .iter()
+        .zip(values.as_mut_bytes().chunks_exact_mut(4))
+        .enumerate()
+    {
         if let Some(value) = source.get_option_ref(row) {
             let value = value.into_inner() as f32;
             dest.copy_from_slice(&value.to_ne_bytes());
@@ -442,7 +497,10 @@ pub(super) fn read_float32(
             }
         }
     }
-    Ok(Arc::new(Float32Array::new(values.freeze(), valid.map(|map| NullBuffer::new(map.freeze())))))
+    Ok(Arc::new(Float32Array::new(
+        values.freeze(),
+        valid.map(|map| NullBuffer::new(map.freeze())),
+    )))
 }
 
 pub(super) fn read_vector<'a>(
@@ -458,20 +516,31 @@ pub(super) fn read_vector<'a>(
     // (docs/requirements.md#declared-not-null-at-host-receipt).
     let nullable = nullable || rows.iter().any(|&row| read(row).is_none());
     let mut offsets = ScalarLayout::<i32>::try_new(rows.len() + 1, 0)
-        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT)).map_err(diagnostic)?;
-    let mut valid = nullable.then(|| BitmapLayout::try_new(rows.len(), 0)
-        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT))).transpose().map_err(diagnostic)?;
+        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT))
+        .map_err(diagnostic)?;
+    let mut valid = nullable
+        .then(|| {
+            BitmapLayout::try_new(rows.len(), 0)
+                .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT))
+        })
+        .transpose()
+        .map_err(diagnostic)?;
     let mut count = 0i32;
     let mut max = 0usize;
     let mut boundaries = offsets.as_mut_bytes().chunks_exact_mut(4);
-    boundaries.next().expect("initial vector offset").copy_from_slice(&0i32.to_ne_bytes());
+    boundaries
+        .next()
+        .expect("initial vector offset")
+        .copy_from_slice(&0i32.to_ne_bytes());
     for (index, (&row, offset)) in rows.iter().zip(boundaries).enumerate() {
         if let Some(vector) = read(row) {
             let lanes = vector.len();
             if lanes > usize::from(tiforth_types::MAX_VECTOR_FLOAT32_DIMENSION) {
                 return Err(diagnostic("native vector dimension exceeds TiForth domain"));
             }
-            count = count.checked_add(lanes as i32).ok_or_else(|| diagnostic("vector offsets exceed INT32"))?;
+            count = count
+                .checked_add(lanes as i32)
+                .ok_or_else(|| diagnostic("vector offsets exceed INT32"))?;
             max = max.max(lanes);
             if let Some(map) = &mut valid {
                 map.as_mut_bytes()[index / 8] |= 1 << (index % 8);
@@ -480,9 +549,11 @@ pub(super) fn read_vector<'a>(
         offset.copy_from_slice(&count.to_ne_bytes());
     }
     let mut values = ScalarLayout::<f32>::try_new(count as usize, 0)
-        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT)).map_err(diagnostic)?;
+        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT))
+        .map_err(diagnostic)?;
     let mut scratch = ScalarLayout::<u32>::try_new(max + 1, 0)
-        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT)).map_err(diagnostic)?;
+        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT))
+        .map_err(diagnostic)?;
     let mut dest = values.as_mut_bytes().chunks_exact_mut(4);
     for &row in rows {
         if let Some(vector) = read(row) {
@@ -491,13 +562,19 @@ pub(super) fn read_vector<'a>(
             cursor.write_vector_float32(vector).map_err(diagnostic)?;
             for lane in encoded[4..].chunks_exact(4) {
                 let value = f32::from_le_bytes(lane.try_into().expect("f32 width"));
-                dest.next().expect("sized vector output").copy_from_slice(&value.to_ne_bytes());
+                dest.next()
+                    .expect("sized vector output")
+                    .copy_from_slice(&value.to_ne_bytes());
             }
         }
     }
-    Ok(Arc::new(ListArray::try_new(
-        item.clone(), OffsetBuffer::new(offsets.freeze()),
-        Arc::new(Float32Array::new(values.freeze(), None)),
-        valid.map(|map| NullBuffer::new(map.freeze())),
-    ).map_err(diagnostic)?))
+    Ok(Arc::new(
+        ListArray::try_new(
+            item.clone(),
+            OffsetBuffer::new(offsets.freeze()),
+            Arc::new(Float32Array::new(values.freeze(), None)),
+            valid.map(|map| NullBuffer::new(map.freeze())),
+        )
+        .map_err(diagnostic)?,
+    ))
 }

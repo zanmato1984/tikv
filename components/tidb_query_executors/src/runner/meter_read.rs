@@ -1,7 +1,8 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 //! Physical read stages of TiDB's meter tests. SQL statement accounting is
-//! upstream of this coprocessor runner. The quota here is the adapter's account.
+//! upstream of this coprocessor runner. The quota here is the adapter's
+//! account.
 use super::*;
 
 type Store = (FixtureStorage, KeyRange);

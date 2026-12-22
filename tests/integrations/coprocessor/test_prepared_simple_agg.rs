@@ -218,7 +218,7 @@ fn hex(bytes: &[u8]) -> String {
 #[test]
 fn native_scalar_and_ordered_subtotals_across_regions() {
     let (mut cluster, engine, ctx) = new_raft_engine(1, "");
-    let (mut store, _, _) = init_data_with_details(
+    let (mut store, ..) = init_data_with_details(
         ctx.clone(),
         engine,
         &ProductTable::new(),
@@ -452,7 +452,7 @@ fn native_scalar_and_ordered_subtotals_across_regions() {
 #[test]
 fn native_ordered_group_keys_without_functions_across_pages() {
     let (_cluster, engine, ctx) = new_raft_engine(1, "");
-    let (mut store, _, _) = init_data_with_details(
+    let (mut store, ..) = init_data_with_details(
         ctx.clone(),
         engine,
         &ProductTable::new(),

@@ -24,7 +24,7 @@ pub fn decode_v2_u64(v: &[u8]) -> Result<u64> {
 }
 
 #[inline]
-fn decode_v2_i64(v: &[u8]) -> Result<i64> {
+pub fn decode_v2_i64(v: &[u8]) -> Result<i64> {
     // See `decodeUint` in TiDB.
     match v.len() {
         1 => Ok(i64::from(v[0] as i8)),
@@ -252,11 +252,12 @@ mod tests {
     /// word kind and payload width.
     #[test]
     fn test_int_word_matches_datum() {
+        use tipb::FieldType;
+
         use crate::{
             FieldTypeFlag,
             codec::{datum_codec::decode_int_datum, row::v2::decode_v2_int_word},
         };
-        use tipb::FieldType;
         let kinds = [
             FieldTypeTp::Tiny,
             FieldTypeTp::Short,

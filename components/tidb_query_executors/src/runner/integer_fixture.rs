@@ -1,10 +1,11 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 //! Native descriptor builders shared by the integer DAG fixtures.
-use super::*;
 use tidb_query_datatype::FieldTypeTp;
 use tikv_util::codec::number::NumberEncoder;
 use tipb::{ColumnInfo, Executor, Expr, TableScan};
+
+use super::*;
 
 pub(super) fn field(tp: FieldTypeTp, width: i32, flags: u32) -> FieldType {
     let mut f = FieldType::default();

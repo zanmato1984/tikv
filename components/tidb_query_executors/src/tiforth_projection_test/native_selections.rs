@@ -1,4 +1,5 @@
-// Testexport observers for unmodified physical plans, including repeated or absent executor IDs.
+// Testexport observers for unmodified physical plans, including repeated or
+// absent executor IDs.
 use std::{
     collections::HashMap,
     sync::{

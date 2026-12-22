@@ -22,7 +22,10 @@ use tikv_util::memory::OwnedAllocated;
 use tipb::AggFunctionMode;
 
 use super::*;
-use crate::tiforth_projection::resolved::{Binding, BoundInputs, TypedInputs};
+use crate::{
+    tiforth_projection::resolved::{Binding, BoundInputs, TypedInputs},
+    tiforth_wire::WriteBack,
+};
 
 fn diagnostic(error: impl std::fmt::Display) -> Error {
     other_err!("TiForth blocking executor: {}", error)
@@ -266,9 +269,12 @@ impl InputProjection {
         rows: &[usize],
         memory: &HostMemory,
         warnings: &mut EvalWarnings,
+        direct: Option<&crate::tiforth_direct::DirectPage>,
     ) -> Result<RecordBatch> {
         let result = (|| {
-            let arrays = self.typed.arrays(columns, rows, &self.raw, memory, None)?;
+            let arrays = self
+                .typed
+                .arrays(columns, rows, &self.raw, memory, direct)?;
             let schema = crate::tiforth_bigint::observed_schema(&self.raw, &arrays);
             let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(rows.len()));
             let raw =
@@ -577,6 +583,8 @@ impl BlockingPlan {
             src,
             plan,
             waiter: None,
+            arrow: None,
+            direct: Default::default(),
             #[cfg(feature = "testexport")]
             observer,
         }
@@ -587,20 +595,21 @@ impl BlockingPlan {
         columns: &mut LazyBatchColumnVec,
         rows: &[usize],
         warnings: &mut EvalWarnings,
+        direct: Option<&crate::tiforth_direct::DirectPage>,
     ) -> Result<Option<Page>> {
         if rows.is_empty() {
             return Ok(None);
         }
         let first = self
             .first
-            .project(columns, rows, &self.input.memory, warnings)?;
+            .project(columns, rows, &self.input.memory, warnings, direct)?;
         match &mut self.result {
             Output::Groups(_) => {
                 // As in FastHashAgg, a key error incurs no grouped work.
                 // Charge before even decoding a separate argument column.
                 record_executor_work(ExecutorName::batch_fast_hash_aggr, rows.len() as u64);
                 if let Some(args) = &mut self.arguments {
-                    let rest = args.project(columns, rows, &self.input.memory, warnings)?;
+                    let rest = args.project(columns, rows, &self.input.memory, warnings, direct)?;
                     let arrays = first
                         .columns()
                         .iter()
@@ -632,11 +641,31 @@ pub(crate) struct BlockingExec<Src: BatchExecutor> {
     src: Src,
     plan: BlockingPlan,
     waiter: Option<SharedResumer>,
+    /// The pages of this batch when the operator is the DAG root; the
+    /// runner encodes them (`take_arrow_output`).
+    arrow: Option<ArrowOutput>,
+    /// The scan columns this operator reads as Arrow (`tiforth_scan`).
+    direct: crate::tiforth_direct::DirectColumns,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
 }
 
 impl<Src: BatchExecutor> BlockingExec<Src> {
+    /// What each input slot of the keys and arguments needs from the scan
+    /// (see `tiforth_direct`).
+    pub(crate) fn direct_needs(&self) -> Vec<crate::tiforth_direct::Need> {
+        let mut needs = self.plan.first.typed.direct_needs(&self.plan.first.raw);
+        if let Some(arguments) = &self.plan.arguments {
+            needs.extend(arguments.typed.direct_needs(&arguments.raw));
+        }
+        needs
+    }
+
+    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectColumns) -> Self {
+        self.direct = direct;
+        self
+    }
+
     async fn next(&mut self) -> Result<Step> {
         let pull = self
             .plan
@@ -649,6 +678,20 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
     // The runner stops on its own key/row budget even on Remain. Once
     // that budget can fire, return the complete result in a single batch.
     async fn finish_page(&mut self, expected: usize) -> Result<LazyBatchColumnVec> {
+        let result = self.collect_page(expected).await;
+        match (result, &mut self.arrow) {
+            // The write-back would have failed on an earlier page before the
+            // next one was pulled.
+            (Err(error), Some(arrow)) => {
+                let error = arrow.precede(error, &self.plan.output);
+                arrow.clear();
+                Err(error)
+            }
+            (result, _) => result,
+        }
+    }
+
+    async fn collect_page(&mut self, expected: usize) -> Result<LazyBatchColumnVec> {
         let mut result = LazyBatchColumnVec::empty();
         let mut charge = OwnedAllocated::new(self.plan.quota.pool().clone());
         let mut count = 0usize;
@@ -662,6 +705,12 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                 .checked_add(page.num_rows())
                 .filter(|&n| n <= expected)
                 .ok_or_else(|| diagnostic("row count exceeded at page handoff"))?;
+            if let Some(arrow) = &mut self.arrow {
+                // The pages stay admitted until the runner encodes them; no
+                // TiKV column is built.
+                arrow.push(page);
+                continue;
+            }
             // Pre-admit the row indices, validity and fixed-width columns;
             // Binary payloads are admitted as their pages become available.
             if result.columns_len() == 0 {
@@ -733,10 +782,14 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         let waiter = match step {
             Step::Input(waiter) => waiter,
             Step::Output(Some(page)) => {
-                return Ok((
-                    crate::tiforth_projection::output_columns(&page, &self.plan.output)?,
-                    BatchExecIsDrain::Remain,
-                ));
+                let columns = match &mut self.arrow {
+                    Some(arrow) => {
+                        arrow.push(page);
+                        LazyBatchColumnVec::empty()
+                    }
+                    None => crate::tiforth_projection::output_columns(&page, &self.plan.output)?,
+                };
+                return Ok((columns, BatchExecIsDrain::Remain));
             }
             Step::Output(None) => {
                 return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain));
@@ -744,10 +797,15 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         };
         let mut child = self.src.next_batch(BATCH_MAX_SIZE).await;
         *warnings = child.warnings;
+        let direct = self.direct.take(child.physical_columns.rows_len());
         let drained = child.is_drained?;
-        let page = self
-            .plan
-            .project(&mut child.physical_columns, &child.logical_rows, warnings)?;
+        let direct = direct?;
+        let page = self.plan.project(
+            &mut child.physical_columns,
+            &child.logical_rows,
+            warnings,
+            direct.as_ref(),
+        )?;
         let budget = matches!(self.plan.result, Output::Groups(Some(_)));
         self.plan.input.place(page, !budget && drained.stop());
         waiter.resume();
@@ -817,10 +875,21 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
     }
 
     async fn next_batch(&mut self, _scan_rows: usize) -> BatchExecuteResult {
+        if let Some(arrow) = &mut self.arrow {
+            arrow.clear();
+        }
         let mut warnings = EvalWarnings::default();
         let (columns, status) = match self.step(&mut warnings).await {
             Ok((columns, drained)) => (columns, Ok(drained)),
             Err(error) => (LazyBatchColumnVec::empty(), Err(error)),
+        };
+        let rows = match &mut self.arrow {
+            Some(arrow) if status.is_err() => {
+                arrow.clear();
+                0
+            }
+            Some(arrow) => arrow.rows(),
+            None => columns.rows_len(),
         };
         if !matches!(status, Ok(BatchExecIsDrain::Remain)) {
             // A failed input projection can leave a populated sink parked.
@@ -836,11 +905,11 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
                 status,
                 Ok(BatchExecIsDrain::Drain | BatchExecIsDrain::PagingDrain)
             );
-            trace.pages.push((columns.rows_len(), drained));
+            trace.pages.push((rows, drained));
             trace.finishes += usize::from(drained);
         }
         BatchExecuteResult {
-            logical_rows: (0..columns.rows_len()).collect(),
+            logical_rows: (0..rows).collect(),
             physical_columns: columns,
             warnings,
             is_drained: status,
@@ -869,6 +938,15 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
 
     fn can_be_cached(&self) -> bool {
         self.src.can_be_cached()
+    }
+
+    fn route_arrow_output(&mut self) -> bool {
+        self.arrow = Some(ArrowOutput::new(WriteBack::Projection));
+        true
+    }
+
+    fn take_arrow_output(&mut self) -> Option<ArrowOutput> {
+        self.arrow.as_mut().and_then(ArrowOutput::take)
     }
 }
 

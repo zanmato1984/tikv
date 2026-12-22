@@ -13,7 +13,7 @@ use tiforth_functions::{
 };
 use tiforth_host_binding::{
     AggregateMode, ConstantKind, Decline, HostBinding, NodeKind, OperandNode, WireCall,
-    WireDagSettings, semantics::HostSemantics, settings_from_dag, settings_from_dag_in_zone,
+    WireDagSettings, semantics::HostSemantics, settings_from_dag_in_zone,
 };
 use tiforth_operator::{UnsupportedOperator, expression_program::ProgramError};
 use tipb::{AggFunctionMode, Expr, ExprType};
@@ -107,40 +107,69 @@ pub(crate) fn node_kind(expr: &Expr) -> NodeKind<'static> {
     }
 }
 
-/// A manually built executor has a resolved EvalConfig and no wire DAG.
-pub(crate) fn statement_settings(config: &EvalConfig) -> Result<StatementSettings, Decline> {
+/// The request's one time zone, exactly as TiForth holds it, or why it
+/// cannot. The zone is the one EvalConfig resolved from the DAG once (its
+/// time_zone_name, else its offset), which the scan's EvalContext converts
+/// stored TIMESTAMP values in, so the session time TiForth receives and the
+/// zone it computes in agree by construction:
+///
+/// - a named zone by that name, from TiForth's zone database;
+/// - an offset-only DAG as the same fixed offset. When `dag` (the DAG's own
+///   name and offset) is given, the offset is the DAG's: EvalConfig narrows it
+///   to 32 bits, and TiForth does not read the narrowed one;
+/// - System as chrono's process zone (CivilTimeZone::Local), as TiKV's
+///   `Tz::Local` reads it; the TZ variable is not re-read per request.
+///
+/// Nothing else stands in for a zone TiForth cannot hold: a name TiForth's
+/// zone database does not know is not replaced by the DAG's offset (that is
+/// the zone's offset when TiDB sent the request, not at each value), nor by
+/// UTC. The caller keeps the fragment native.
+pub(crate) fn request_zone(
+    config: &EvalConfig,
+    dag: Option<(&str, i64)>,
+) -> Result<CivilTimeZone, Decline> {
     use tidb_query_datatype::codec::mysql::Tz;
+    if let Some(("", offset)) = dag {
+        if i32::try_from(offset).is_err() {
+            return Err(Decline::Statement("time zone offset"));
+        }
+    }
     match &config.tz {
-        Tz::Name(zone) => request_settings(config, zone.name(), 0),
-        Tz::Offset(offset) => request_settings(config, "", i64::from(offset.local_minus_utc())),
-        Tz::Local(_) => request_settings(config, "System", 0),
+        Tz::Name(zone) => {
+            CivilTimeZone::named(zone.name()).ok_or(Decline::Statement("time zone name"))
+        }
+        Tz::Offset(offset) => CivilTimeZone::fixed(offset.local_minus_utc())
+            .ok_or(Decline::Statement("time zone offset")),
+        Tz::Local(_) => Ok(CivilTimeZone::Local),
     }
 }
 
-/// For a temporal operand retain the original i64 offset. EvalConfig has
-/// already validated the name, including TiKV's spellings of System.
-pub(crate) fn request_settings(
+/// The request's statement settings in a zone `request_zone` resolved.
+pub(crate) fn settings_in_zone(
     config: &EvalConfig,
-    name: &str,
-    offset: i64,
+    zone: CivilTimeZone,
 ) -> Result<StatementSettings, Decline> {
     let dag = WireDagSettings {
         flags: config.request_flags,
         sql_mode: config.request_sql_mode,
-        time_zone_name: name,
-        time_zone_offset: offset,
+        time_zone_name: "",
+        time_zone_offset: 0,
         local_time_zone: None,
         div_precision_increment: Some(u32::from(config.div_precision_increment)),
         max_allowed_packet: config.max_allowed_packet,
     };
-    if name.eq_ignore_ascii_case("System") {
-        settings_from_dag_in_zone(&dag, CivilTimeZone::local())
-    } else {
-        settings_from_dag(&dag)
-    }
+    settings_from_dag_in_zone(&dag, zone)
 }
 
-/// A nested cast can need civil time even when its output is an integer.
+/// A manually built executor has a resolved EvalConfig and no wire DAG.
+pub(crate) fn statement_settings(config: &EvalConfig) -> Result<StatementSettings, Decline> {
+    settings_in_zone(config, request_zone(config, None)?)
+}
+
+/// Whether the fragment reads or writes TIMESTAMP values, or reads the
+/// zone otherwise: a scan column, or a call, key or result that is civil
+/// time. A nested cast can need civil time even when its output is an
+/// integer.
 pub(crate) fn needs_time_zone(ed: &tipb::Executor) -> bool {
     fn temporal(expr: &Expr) -> bool {
         matches!(expr.get_field_type().get_tp(), 7 | 10 | 12 | 14 | 17 | 18)
@@ -148,7 +177,10 @@ pub(crate) fn needs_time_zone(ed: &tipb::Executor) -> bool {
             || expr.get_children().iter().any(temporal)
     }
     use tipb::ExecType;
+    let timestamp = |columns: &[tipb::ColumnInfo]| columns.iter().any(|c| c.get_tp() == 7);
     match ed.get_tp() {
+        ExecType::TypeTableScan => timestamp(ed.get_tbl_scan().get_columns()),
+        ExecType::TypeIndexScan => timestamp(ed.get_idx_scan().get_columns()),
         ExecType::TypeSelection => ed.get_selection().get_conditions().iter().any(temporal),
         ExecType::TypeProjection => ed.get_projection().get_exprs().iter().any(temporal),
         ExecType::TypeTopN => ed
@@ -315,29 +347,87 @@ mod tiforth_time_zone {
 
     use super::*;
 
+    /// The zone of a DAG with this zone name and offset, as the runner
+    /// resolves it after EvalConfig did, for a fragment that reads it.
+    fn bind(name: &str, offset: i64) -> std::result::Result<CivilTimeZone, String> {
+        let mut config = EvalConfig::default();
+        if name.is_empty() {
+            config.set_time_zone_by_offset(offset)
+        } else {
+            config.set_time_zone_by_name(name)
+        }
+        .map_err(|e| e.to_string())?;
+        let zone = request_zone(&config, Some((name, offset))).map_err(|e| e.to_string())?;
+        assert_eq!(settings_in_zone(&config, zone).unwrap().time_zone, zone);
+        Ok(zone)
+    }
+
     #[test]
-    fn dag_uses_the_original_offset_and_name_before_narrowing() {
-        let config = EvalConfig::default();
-        let bind = |name, offset| request_settings(&config, name, offset);
+    fn a_named_zone_is_that_zone() {
         let ny = CivilTimeZone::named("America/New_York").unwrap();
-        assert_eq!(bind("America/New_York", 20_700).unwrap().time_zone, ny);
+        // TiDB sends the zone's offset when it sent the request; the name
+        // keeps the rules of every value's own instant.
+        assert_eq!(bind("America/New_York", -14_400), Ok(ny));
+        assert_eq!(bind("America/New_York", (1_i64 << 32) + 3600), Ok(ny));
         assert_eq!(
-            bind("", 20_700).unwrap().time_zone,
-            CivilTimeZone::fixed(20_700).unwrap()
+            bind("Asia/Kathmandu", 0),
+            Ok(CivilTimeZone::named("Asia/Kathmandu").unwrap())
         );
-        assert!(bind("", (1_i64 << 32) + 3600).is_err());
-        assert!(bind("", 86_400).is_err());
+        // A name neither database knows fails the request natively.
         assert!(bind("Not/AZone", 0).is_err());
+    }
+
+    #[test]
+    fn an_offset_only_zone_is_that_fixed_offset() {
+        for offset in [0, 20_700, -3600, 86_399, -86_399] {
+            assert_eq!(
+                bind("", offset),
+                Ok(CivilTimeZone::fixed(offset as i32).unwrap())
+            );
+        }
+        // An offset no zone has fails the request natively.
+        assert!(bind("", 86_400).is_err());
+    }
+
+    #[test]
+    fn an_unrepresentable_zone_is_refused_not_replaced() {
+        // EvalConfig keeps the low 32 bits of the DAG's offset (+01:00
+        // here); TiForth holds neither that nor any stand-in.
+        let wrapped = (1_i64 << 32) + 3600;
+        let refused = Decline::Statement("time zone offset").to_string();
+        assert_eq!(bind("", wrapped), Err(refused.clone()));
+        assert_eq!(bind("", -(1_i64 << 32) - 3600), Err(refused));
+        // A fragment that reads no zone has no DAG offset to hold: the
+        // zone native evaluates in is still the one TiForth carries.
+        let mut config = EvalConfig::default();
+        config.set_time_zone_by_offset(wrapped).unwrap();
+        assert_eq!(
+            statement_settings(&config).unwrap().time_zone,
+            CivilTimeZone::fixed(3600).unwrap()
+        );
+        // A name TiKV's zone database still has and TiForth's newer one
+        // dropped (tzdata 2020b) is refused, never replaced by the DAG's
+        // offset or UTC.
+        assert_eq!(
+            bind("US/Pacific-New", -25_200),
+            Err(Decline::Statement("time zone name").to_string())
+        );
+        config.set_time_zone_by_name("US/Pacific-New").unwrap();
+        assert!(statement_settings(&config).is_err());
     }
 
     #[test]
     fn system_uses_local_rules_and_ignores_the_request_offset() {
         for name in ["System", "system", "SYSTEM"] {
+            // chrono's process zone, as TiKV's Tz::Local: not a zone read
+            // from TZ when the request binds.
+            assert_eq!(bind(name, 20_700), Ok(CivilTimeZone::Local));
             let mut config = EvalConfig::default();
             config.set_time_zone_by_name(name).unwrap();
-            let zone = request_settings(&config, name, 20_700).unwrap().time_zone;
-            assert_eq!(zone, CivilTimeZone::local());
-            assert_eq!(zone, statement_settings(&config).unwrap().time_zone);
+            assert_eq!(
+                statement_settings(&config).unwrap().time_zone,
+                CivilTimeZone::Local
+            );
         }
     }
 

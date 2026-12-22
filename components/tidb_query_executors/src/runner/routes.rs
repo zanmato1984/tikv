@@ -22,6 +22,24 @@ struct Capture {
     stmt: String,
     fragment: String,
     opens: Mutex<Vec<Value>>,
+    boundary: Mutex<Vec<BoundaryReceipt>>,
+}
+
+/// One timed conversion at the TiForth boundary, timed with two clock
+/// reads:
+///
+/// - `in`: a scan converting the stored cells it staged into TiForth's Arrow
+///   layout (`tiforth_scan`, phase B), once per scan page with rows.
+/// - `out`: the runner encoding a TiForth root's Arrow pages into the response,
+///   once per batch with rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundaryReceipt {
+    pub direction: &'static str,
+    pub ns: u64,
+    pub rows: u64,
+    /// `in`: the stored bytes the conversion read. `out`: the bytes it
+    /// appended to the response.
+    pub bytes: u64,
 }
 
 impl RouteCapture {
@@ -30,11 +48,20 @@ impl RouteCapture {
             stmt,
             fragment,
             opens: Mutex::new(Vec::new()),
+            boundary: Mutex::new(Vec::new()),
         }))
     }
 
     pub fn take(&self) -> Vec<Value> {
         std::mem::take(&mut *self.0.opens.lock().unwrap())
+    }
+
+    pub fn take_boundary(&self) -> Vec<BoundaryReceipt> {
+        std::mem::take(&mut *self.0.boundary.lock().unwrap())
+    }
+
+    pub(crate) fn record_boundary(&self, receipt: BoundaryReceipt) {
+        self.0.boundary.lock().unwrap().push(receipt);
     }
 }
 
