@@ -862,6 +862,8 @@ impl BlockingPlan {
             src,
             plan,
             waiter: None,
+            emitted: 0,
+            has_input: false,
             arrow: None,
             direct: Default::default(),
             #[cfg(feature = "testexport")]
@@ -933,6 +935,9 @@ pub(crate) struct BlockingExec<Src: BatchExecutor> {
     src: Src,
     plan: BlockingPlan,
     waiter: Option<SharedResumer>,
+    /// Progress of the scalar or ordered aggregate within this request.
+    emitted: u64,
+    has_input: bool,
     /// The pages of this batch when the operator is the DAG root; the
     /// runner encodes them (`take_arrow_output`).
     arrow: Option<ArrowOutput>,
@@ -1067,9 +1072,80 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         Ok(result)
     }
 
+    // Native aggregation consumes exactly one complete source batch per
+    // iteration. OrderedAgg emits closed groups, retaining one open tail.
+    // ScalarAgg retains just that tail. A resume range cannot name it, so
+    // complete it before returning a page at a row or key budget.
+    async fn advance_runs(
+        &mut self,
+        drained: BatchExecIsDrain,
+        warnings: &mut EvalWarnings,
+    ) -> Result<(LazyBatchColumnVec, BatchExecIsDrain)> {
+        let mut result = LazyBatchColumnVec::empty();
+        let mut closing = drained;
+        loop {
+            let step = self.next(BATCH_MAX_SIZE).await;
+            let typed = &self.plan.first.typed;
+            typed.take_warnings(warnings);
+            if let Some(err) = typed.take_error() {
+                return Err(err);
+            }
+            match step? {
+                Step::Output(Some(page)) => {
+                    self.emitted += page.num_rows() as u64;
+                    if let Some(arrow) = &mut self.arrow {
+                        arrow.push(page);
+                    } else {
+                        let mut next =
+                            crate::tiforth_projection::output_columns(&page, &self.plan.output)?;
+                        if result.columns_len() == 0 {
+                            result = next;
+                        } else {
+                            append(&mut result, &mut next);
+                        }
+                    }
+                }
+                Step::Output(None) => {
+                    if !closing.stop() {
+                        return Err(diagnostic("aggregate finished before its source"));
+                    }
+                    // A row budget takes precedence even at natural EOF
+                    // (util/aggr_executor.rs, handle_next_batch).
+                    if self
+                        .plan
+                        .config
+                        .paging_size
+                        .is_some_and(|limit| self.emitted >= limit)
+                    {
+                        closing = BatchExecIsDrain::PagingDrain;
+                    }
+                    return Ok((result, closing));
+                }
+                Step::Input(waiter) => {
+                    if closing.stop() {
+                        return Err(diagnostic("aggregate requested input after EOF"));
+                    }
+                    let config = &self.plan.config;
+                    let groups = self.emitted + u64::from(self.has_input);
+                    if config.paging_size.is_some_and(|limit| groups >= limit)
+                        || config
+                            .max_keys_read
+                            .is_some_and(|limit| self.src.peek_scanned_rows_sum() as u64 >= limit)
+                    {
+                        closing = BatchExecIsDrain::PagingDrain;
+                        self.plan.input.place(None, true);
+                        waiter.resume();
+                    } else {
+                        self.waiter = Some(waiter);
+                        return Ok((result, BatchExecIsDrain::Remain));
+                    }
+                }
+            }
+        }
+    }
+
     async fn step(
         &mut self,
-        scan_rows: usize,
         warnings: &mut EvalWarnings,
     ) -> Result<(LazyBatchColumnVec, BatchExecIsDrain)> {
         if matches!(self.plan.result, Output::TopN { limit: 0, .. }) {
@@ -1077,15 +1153,6 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         }
         let step = match self.waiter.take() {
             Some(waiter) => Step::Input(waiter),
-            None if matches!(self.plan.result, Output::Ordered | Output::Scalar(_)) => {
-                let step = self.next(scan_rows).await;
-                let typed = &self.plan.first.typed;
-                typed.take_warnings(warnings);
-                if let Some(err) = typed.take_error() {
-                    return Err(err);
-                }
-                step?
-            }
             None => self.next(BATCH_MAX_SIZE).await?,
         };
         let waiter = match step {
@@ -1119,6 +1186,10 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         self.plan.input.place(page, !budget && drained.stop());
         waiter.resume();
         match self.plan.result {
+            Output::Ordered | Output::Scalar(_) => {
+                self.has_input |= !child.logical_rows.is_empty();
+                return self.advance_runs(drained, warnings).await;
+            }
             Output::TopN { rows, .. } if drained.stop() => {
                 return Ok((self.finish_page(rows).await?, BatchExecIsDrain::Drain));
             }
@@ -1183,12 +1254,12 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
         self.src.consume_and_fill_intermediate_results(results)
     }
 
-    async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
+    async fn next_batch(&mut self, _scan_rows: usize) -> BatchExecuteResult {
         if let Some(arrow) = &mut self.arrow {
             arrow.clear();
         }
         let mut warnings = self.plan.config.new_eval_warnings();
-        let (columns, status) = match self.step(scan_rows, &mut warnings).await {
+        let (columns, status) = match self.step(&mut warnings).await {
             Ok((columns, drained)) => (columns, Ok(drained)),
             Err(error) => (LazyBatchColumnVec::empty(), Err(error)),
         };

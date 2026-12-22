@@ -916,11 +916,6 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                 let id = ed.get_executor_id();
                 let binding = match aggregate_quota.zip(statement.as_ref()) {
                     None => Binding::Native(refusal(id).unwrap_or_else(|| "switch_off".into())),
-                    // A scan resume key cannot carry a partly accumulated scalar
-                    // or the last open run. Keep native page closure in that case.
-                    Some(_) if paged || config.max_keys_read.is_some() => {
-                        Binding::Native("K02".into())
-                    }
                     Some((quota, settings)) => BlockingPlan::bind_aggregate(
                         kind,
                         ed.get_aggregation(),

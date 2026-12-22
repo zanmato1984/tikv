@@ -151,7 +151,7 @@ fn run_page(
                 summaries[1].get_num_produced_rows()
             );
         }
-    } else {
+    } else if last_exec.get_tp() != ExecType::TypeStreamAgg {
         rows.sort_by_cached_key(Value::to_string);
     }
     Reply {
@@ -993,7 +993,6 @@ fn scalar_constant_counts_keep_rows_without_projected_arrays() {
 }
 
 /// A refusal while binding a key or argument stays with that expression.
-/// A resumable page instead needs native aggregate closure (K02).
 #[test]
 fn scalar_and_stream_preserve_expression_and_page_refusals() {
     let fields = [field(FieldTypeTp::LongLong, 20, 0)];
@@ -1014,8 +1013,8 @@ fn scalar_and_stream_preserve_expression_and_page_refusals() {
         let (store, range) = fixture_storage(request, &input);
         for (page, keys, why) in [
             (None, None, "unregistered:hexintarg"),
-            (Some(1), None, "K02"),
-            (None, Some(1), "K02"),
+            (Some(1), None, "unregistered:hexintarg"),
+            (None, Some(1), "unregistered:hexintarg"),
         ] {
             let off = run_page(request, &store, &range, page, keys, false);
             let on = run_page(request, &store, &range, page, keys, true);
@@ -1025,6 +1024,89 @@ fn scalar_and_stream_preserve_expression_and_page_refusals() {
             let node = on.routes.last().unwrap();
             assert_eq!(node["engine"], "native", "{node}");
             assert_eq!(node["reason"], why, "{node}");
+        }
+    }
+}
+
+#[test]
+fn aggregate_resume_keeps_the_open_group() {
+    let fields = [field(FieldTypeTp::LongLong, 20, 0)];
+    // Run 341 starts with the last row of the first complete scan batch.
+    // Key 682 spans the second boundary. A single scalar spans both.
+    let input = (0..2049)
+        .map(|i| vec![Datum::I64(i / 3)])
+        .collect::<Vec<_>>();
+    for scalar in [false, true] {
+        let keys: &[usize] = if scalar { &[] } else { &[0] };
+        let mut req = grouped(&fields, keys, vec![count(column(0, &fields))]);
+        req.mut_executors()[1].set_tp(ExecType::TypeStreamAgg);
+        for desc in [false, true] {
+            req.mut_executors()[0].mut_tbl_scan().set_desc(desc);
+            let (store, range) = fixture_storage(&req, &input);
+            let check = |limit, max| {
+                let mut suffix = range.clone();
+                let mut total = 0i64;
+                let mut groups = std::collections::BTreeMap::<i64, i64>::new();
+                let mut pages = 0;
+                loop {
+                    let on = execute(&req, &store, &suffix, limit, max, true);
+                    let off = execute(&req, &store, &suffix, limit, max, false);
+                    assert_eq!(on.scanned, off.scanned);
+                    assert_eq!(on.range, off.range);
+                    let mut rows = on.rows;
+                    if max.is_some() && on.range.is_some() && limit.is_none() {
+                        // #124. The runner may stop native aggregation on Remain
+                        // before the still open group reaches the response.
+                        assert_eq!(rows.len(), off.rows.len() + 1);
+                        let count = rows.iter().map(|row| row[0].as_i64().unwrap()).sum::<i64>();
+                        assert_eq!(count, on.scanned);
+                        assert_eq!(&rows[..off.rows.len()], &off.rows);
+                    } else {
+                        assert_eq!(
+                            rows, off.rows,
+                            "scalar={scalar} desc={desc} limit={limit:?} page={pages}"
+                        );
+                    }
+                    for row in rows.drain(..) {
+                        let count = row[0].as_i64().unwrap();
+                        total += count;
+                        if !scalar {
+                            *groups.entry(row[1].as_i64().unwrap()).or_default() += count;
+                        }
+                    }
+                    pages += 1;
+                    assert!(pages <= 4);
+                    let Some(span) = on.range else { break };
+                    if desc {
+                        assert!(span.lower_inclusive.as_slice() < suffix.get_end());
+                        suffix.set_end(span.lower_inclusive);
+                    } else {
+                        assert!(span.upper_exclusive.as_slice() > suffix.get_start());
+                        suffix.set_start(span.upper_exclusive);
+                    }
+                    // A page budget also fires at natural EOF. A range
+                    // covering the last key leaves no valid suffix.
+                    assert!(suffix.get_start() <= suffix.get_end());
+                    if suffix.get_start() == suffix.get_end() {
+                        break;
+                    }
+                }
+                assert_eq!(total, 2049);
+                if !scalar {
+                    assert_eq!(groups.len(), 683);
+                    assert!(groups.values().all(|&v| v == 3));
+                }
+            };
+            for limit in [1, 342, 343, 683, 684] {
+                check(Some(limit), None);
+            }
+            check(None, Some(1024));
+            check(Some(1), Some(1));
+        }
+        let (empty, range) = fixture_storage(&req, &[]);
+        for enabled in [false, true] {
+            let result = execute(&req, &empty, &range, Some(1), None, enabled);
+            assert!(result.rows.is_empty() && result.range.is_none());
         }
     }
 }

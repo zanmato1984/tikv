@@ -103,25 +103,27 @@ fn ordered_delivers_before_next_feed_and_releases_on_drop() {
     let quota = Arc::new(MemoryQuota::new(128 * 1024));
     for cancel in [true, false] {
         let mut exec = open(true, ordered_feeds(), quota.clone());
-        assert_eq!(
-            read(block_on(exec.next_batch(1))),
-            (vec![], BatchExecIsDrain::Remain)
-        );
-        assert_eq!(
-            read(block_on(exec.next_batch(1))),
-            (vec![(None, 0)], BatchExecIsDrain::Remain)
-        );
+        let mut agg = count(true);
+        let mut native = crate::BatchStreamAggregationExecutor::new(
+            Arc::new(EvalConfig::default()),
+            MockExecutor::new(vec![FieldTypeTp::LongLong.into()], ordered_feeds()),
+            agg.take_group_by().into(),
+            agg.take_agg_func().into(),
+        )
+        .unwrap();
+        // Return the complete runs on the very call that consumed their
+        // input. The last run remains live across the batch boundary.
+        let first = read(block_on(exec.next_batch(1)));
+        assert_eq!(first, read(block_on(native.next_batch(1))));
+        assert_eq!(first, (vec![(None, 0)], BatchExecIsDrain::Remain));
         assert!(quota.in_use() > 0);
         if !cancel {
-            let mut rows = Vec::new();
-            loop {
-                let (page, status) = read(block_on(exec.next_batch(1)));
-                rows.extend(page);
-                if status == BatchExecIsDrain::Drain {
-                    break;
-                }
-            }
-            assert_eq!(rows, [(Some(2), 2), (Some(4), 1)]);
+            let last = read(block_on(exec.next_batch(1)));
+            assert_eq!(last, read(block_on(native.next_batch(1))));
+            assert_eq!(
+                last,
+                (vec![(Some(2), 2), (Some(4), 1)], BatchExecIsDrain::Drain)
+            );
         }
         drop(exec);
         assert_eq!(quota.in_use(), 0);
@@ -132,18 +134,26 @@ fn ordered_delivers_before_next_feed_and_releases_on_drop() {
 fn scalar_waits_for_eof_and_empty_partial_has_no_row() {
     let quota = Arc::new(MemoryQuota::new(128 * 1024));
     let mut scalar = open(false, ordered_feeds(), quota.clone());
-    for _ in 0..2 {
+    let mut native = crate::BatchSimpleAggregationExecutor::new(
+        Arc::new(EvalConfig::default()),
+        MockExecutor::new(vec![FieldTypeTp::LongLong.into()], ordered_feeds()),
+        count(false).take_agg_func().into(),
+    )
+    .unwrap();
+    for status in [BatchExecIsDrain::Remain, BatchExecIsDrain::Drain] {
         let result = block_on(scalar.next_batch(1));
-        assert!(result.logical_rows.is_empty());
-        assert!(result.is_drained.unwrap().is_remain());
+        let expected = block_on(native.next_batch(1));
+        assert_eq!(expected.is_drained.unwrap(), status);
+        assert_eq!(result.is_drained.unwrap(), status);
+        assert_eq!(result.logical_rows, expected.logical_rows);
+        if status.is_remain() {
+            assert!(result.logical_rows.is_empty());
+        } else {
+            let values = result.physical_columns[0].decoded().to_int_vec();
+            assert_eq!(values, expected.physical_columns[0].decoded().to_int_vec());
+            assert_eq!(values, [Some(3)]);
+        }
     }
-    let result = block_on(scalar.next_batch(1));
-    assert_eq!(result.physical_columns[0].decoded().to_int_vec(), [Some(3)]);
-    assert!(result.is_drained.unwrap().is_remain());
-    assert_eq!(
-        block_on(scalar.next_batch(1)).is_drained.unwrap(),
-        BatchExecIsDrain::Drain
-    );
     assert_eq!(quota.in_use(), 0);
 
     let mut empty = open(
