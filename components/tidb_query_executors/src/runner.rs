@@ -470,27 +470,33 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
     // Resolve once before enabling direct decoding. Each stage, including
     // ordered aggregation, must see the same request snapshot. The zone is
     // the one the scan's EvalContext decodes TIMESTAMP values in
-    // (`request_zone`).
-    let statement =
-        if operator_memory.is_some() {
-            use crate::tiforth_resolved::{
-                needs_time_zone, request_settings, statement_settings, zoneless_settings,
-            };
-            let settings = if executor_descriptors.iter().any(needs_time_zone) {
-                match dag_zone {
-                    Some((name, offset)) => request_settings(&config, name, offset),
-                    None => statement_settings(&config),
-                }
-            } else {
-                // Still validate statement flags. No key or call reads the zone.
-                zoneless_settings(&config)
-            };
-            Some(settings.map_err(|reason| {
+    // (`request_zone`). TiForth binds no stage of a fragment whose zone it
+    // cannot hold exactly: each stays native, its route reason the shared
+    // binding's refusal (K15) and its decline the zone.
+    let mut refused = None;
+    let statement = if operator_memory.is_some() {
+        use crate::tiforth_resolved::{needs_time_zone, request_zone, settings_in_zone};
+        // The DAG's own offset matters only where the zone is read.
+        let dag = dag_zone.filter(|_| executor_descriptors.iter().any(needs_time_zone));
+        match request_zone(&config, dag) {
+            Ok(zone) => Some(settings_in_zone(&config, zone).map_err(|reason| {
                 tidb_query_common::error::EvaluateError::Other(reason.to_string())
-            })?)
-        } else {
-            None
-        };
+            })?),
+            Err(decline) => {
+                refused = Some(decline);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // The route reason of a stage the refused zone kept native.
+    let refusal = |id: &str| {
+        refused.as_ref().map(|decline| {
+            crate::tiforth_resolved::record_decline(id, decline);
+            std::borrow::Cow::Borrowed("K15")
+        })
+    };
     let aggregate_quota = operator_memory;
     let linear_table = executor_descriptors.first().is_some_and(|scan| {
         scan.get_tp() == ExecType::TypeTableScan
@@ -740,7 +746,6 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
         executor = match ed.get_tp() {
             ExecType::TypeSelection => {
                 EXECUTOR_COUNT_METRICS.batch_selection.inc();
-                let mut reason = "switch_off".into();
                 let observer_id = ed.get_executor_id();
                 #[cfg(feature = "testexport")]
                 let observer_id = observed_stages
@@ -748,6 +753,7 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     .and_then(|stages| stages.get(&summary_slot_index))
                     .map(String::as_str)
                     .unwrap_or(observer_id);
+                let mut reason = refusal(observer_id).unwrap_or_else(|| "switch_off".into());
 
                 // One or two ordered integer comparisons first, then the
                 // general typed predicates through the catalog.
@@ -883,6 +889,9 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     .and_then(|stages| stages.get(&summary_slot_index))
                     .map(String::as_str)
                     .unwrap_or(observer_id);
+                if let Some(code) = refusal(observer_id) {
+                    reason = code;
+                }
                 let plan = match (plan, expression_quota.zip(statement.as_ref())) {
                     (None, Some((quota, settings))) => {
                         let desc = ed.get_projection();
@@ -983,11 +992,14 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     {
                         watch.lock().unwrap().native += 1;
                     }
-                    engine = Engine::native(if aggregate_input.is_none() {
-                        "K02"
-                    } else {
-                        "K23"
-                    });
+                    engine = match aggregate_input.and_then(|_| refusal(ed.get_executor_id())) {
+                        Some(code) => Engine::Native(code),
+                        None => Engine::native(if aggregate_input.is_none() {
+                            "K02"
+                        } else {
+                            "K23"
+                        }),
+                    };
                     Box::new(
                         BatchSimpleAggregationExecutor::new(
                             config.clone(),
@@ -1048,7 +1060,9 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                                 ed.get_executor_id(),
                             )?
                         }
-                        None => Binding::Native("switch_off".into()),
+                        None => Binding::Native(
+                            refusal(ed.get_executor_id()).unwrap_or_else(|| "switch_off".into()),
+                        ),
                     };
                     match grouped {
                         Binding::Bound(plan) => {
@@ -1136,11 +1150,14 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                     {
                         watch.lock().unwrap().native += 1;
                     }
-                    engine = Engine::native(if aggregate_input.is_none() {
-                        "K02"
-                    } else {
-                        "K23"
-                    });
+                    engine = match aggregate_input.and_then(|_| refusal(ed.get_executor_id())) {
+                        Some(code) => Engine::Native(code),
+                        None => Engine::native(if aggregate_input.is_none() {
+                            "K02"
+                        } else {
+                            "K23"
+                        }),
+                    };
                     Box::new(
                         BatchStreamAggregationExecutor::new(
                             config.clone(),
@@ -1258,7 +1275,13 @@ fn build_executors_with_warning_batches<S: Storage + 'static, F: KvFormat>(
                             ed.get_executor_id(),
                         )?
                     }
-                    _ => Binding::Native("K26".into()),
+                    Some(_) => Binding::Native("K26".into()),
+                    None => Binding::Native(
+                        Some(ed.get_top_n())
+                            .filter(|top_n| top_n.get_partition_by().is_empty())
+                            .and_then(|_| refusal(ed.get_executor_id()))
+                            .unwrap_or_else(|| "K26".into()),
+                    ),
                 };
                 match plan {
                     Binding::Bound(plan) => {
