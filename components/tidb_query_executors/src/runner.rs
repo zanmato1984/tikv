@@ -687,14 +687,22 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
 
         let mut ed = item.1;
         // Bind adjacent streaming operators against their logical child.
-        // A native refusal or a blocking operator closes the current segment.
+        // Offer a stream to the next input channel before committing it to the host.
         let streaming = matches!(
             ed.get_tp(),
             ExecType::TypeSelection | ExecType::TypeProjection
         ) || (ed.get_tp() == ExecType::TypeLimit
             && ed.get_limit().get_partition_by().is_empty()
             && ed.get_limit().get_truncate_key_expr().is_empty());
-        if !streaming {
+        let feed = matches!(
+            ed.get_tp(),
+            ExecType::TypeAggregation | ExecType::TypeStreamAgg
+        ) || (ed.get_tp() == ExecType::TypeTopN
+            && !(ed.get_top_n().get_partition_by().is_empty()
+                && config
+                    .paging_size
+                    .is_some_and(|page| ed.get_top_n().get_limit() > page)));
+        if !streaming && (!feed || stream.as_ref().is_some_and(|builder| builder.has_breaker())) {
             if let Some(plan) = stream.take() {
                 executor = plan.finish_dag(executor, chain.as_mut(), &routes)?;
             }
@@ -938,11 +946,15 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                     Some((quota, settings)) => BlockingPlan::bind_aggregate(
                         kind,
                         ed.get_aggregation(),
-                        executor.schema(),
+                        stream
+                            .as_ref()
+                            .map_or_else(|| executor.schema(), |builder| builder.schema()),
                         config.clone(),
                         settings,
                         quota.clone(),
-                        tasks,
+                        stream
+                            .as_ref()
+                            .map_or(tasks, |builder| builder.input_tasks()),
                         id,
                         request_budget(),
                     )?,
@@ -963,11 +975,15 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                             stage_tp,
                             plan,
                             id,
+                            stream.take(),
                         ));
                         direct_stage = true;
                         executor
                     }
                     Binding::Native(reason) => {
+                        if let Some(child) = stream.take() {
+                            executor = child.finish_dag(executor, chain.as_mut(), &routes)?;
+                        }
                         engine = Engine::Native(reason);
                         #[cfg(feature = "testexport")]
                         if let Some(watch) = crate::tiforth_projection_test::lookup(id) {
@@ -1001,13 +1017,19 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                 let aggregation = ed.get_aggregation();
                 // The one-word fast path is an optimization. Other supported
                 // shapes (including paged COUNT) use the general HashAgg.
-                let count_shape =
-                    crate::tiforth_count::CountPlan::one_word(aggregation, executor.schema());
+                let count_shape = crate::tiforth_count::CountPlan::one_word(
+                    aggregation,
+                    stream
+                        .as_ref()
+                        .map_or_else(|| executor.schema(), |builder| builder.schema()),
+                );
                 let count = match unpaged_quota.zip(statement.as_ref()) {
-                    Some((quota, settings)) if count_shape => {
+                    Some((quota, settings)) if count_shape && stream.is_none() => {
                         crate::tiforth_count::CountPlan::bind_request(
                             aggregation,
-                            executor.schema(),
+                            stream
+                                .as_ref()
+                                .map_or_else(|| executor.schema(), |builder| builder.schema()),
                             settings,
                             ed.get_executor_id(),
                         )?
@@ -1031,7 +1053,9 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                         plan,
                         config.clone(),
                         quota.clone(),
-                        tasks,
+                        stream
+                            .as_ref()
+                            .map_or(tasks, |builder| builder.input_tasks()),
                         request_budget(),
                     ));
                     direct_stage = true;
@@ -1042,11 +1066,15 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                             crate::tiforth_count::BlockingPlan::bind_aggregate(
                                 crate::tiforth_count::AggregateKind::Hash,
                                 aggregation,
-                                executor.schema(),
+                                stream
+                                    .as_ref()
+                                    .map_or_else(|| executor.schema(), |builder| builder.schema()),
                                 config.clone(),
                                 settings,
                                 quota.clone(),
-                                tasks,
+                                stream
+                                    .as_ref()
+                                    .map_or(tasks, |builder| builder.input_tasks()),
                                 ed.get_executor_id(),
                                 request_budget(),
                             )?
@@ -1070,11 +1098,15 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                                 stage_tp,
                                 plan,
                                 ed.get_executor_id(),
+                                stream.take(),
                             ));
                             direct_stage = true;
                             executor
                         }
                         Binding::Native(reason) => {
+                            if let Some(child) = stream.take() {
+                                executor = child.finish_dag(executor, chain.as_mut(), &routes)?;
+                            }
                             engine = Engine::Native(reason);
                             if BatchFastHashAggregationExecutor::check_supported(
                                 ed.get_aggregation(),
@@ -1225,11 +1257,15 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                     Some((quota, settings)) if ed.get_top_n().get_partition_by().is_empty() => {
                         crate::tiforth_count::BlockingPlan::bind_top_n(
                             ed.get_top_n(),
-                            executor.schema(),
+                            stream
+                                .as_ref()
+                                .map_or_else(|| executor.schema(), |builder| builder.schema()),
                             config.clone(),
                             settings,
                             quota.clone(),
-                            tasks,
+                            stream
+                                .as_ref()
+                                .map_or(tasks, |builder| builder.input_tasks()),
                             ed.get_executor_id(),
                             request_budget(),
                         )?
@@ -1256,11 +1292,15 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                             stage_tp,
                             plan,
                             ed.get_executor_id(),
+                            stream.take(),
                         ));
                         direct_stage = true;
                         executor
                     }
                     Binding::Native(reason) => {
+                        if let Some(child) = stream.take() {
+                            executor = child.finish_dag(executor, chain.as_mut(), &routes)?;
+                        }
                         engine = Engine::Native(reason);
                         let mut d = ed.take_top_n();
                         let order_bys = d.get_order_by().len();

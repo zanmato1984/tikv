@@ -4,6 +4,8 @@
 //! ranges and continuation. Ordered groups can be delivered during the scan.
 //! Blocking operators finish their input before returning a page.
 
+#[path = "tiforth_grouped_input.rs"]
+mod fused;
 use broken_pipeline::{SharedPipeOp, SharedSinkOp};
 use codec::prelude::NumberEncoder;
 use tidb_query_datatype::{FieldTypeTp, builder::FieldTypeBuilder, expr::EvalConfig};
@@ -32,7 +34,9 @@ use tipb::AggFunctionMode;
 
 use super::*;
 use crate::{
+    runner::routes::Routes,
     tiforth_projection::resolved::{Binding, BoundInputs, TypedInputs},
+    tiforth_stream::linear::{Builder, Feed},
     tiforth_wire::WriteBack,
 };
 
@@ -900,7 +904,7 @@ impl BlockingPlan {
 
     #[cfg(test)]
     pub(crate) fn build<Src: BatchExecutor>(self, src: Src, id: &str) -> BlockingExec<Src> {
-        self.build_result(src, id, None)
+        self.build_result(src, id, None, None)
     }
 
     pub(crate) fn build_result<Src: BatchExecutor>(
@@ -908,6 +912,7 @@ impl BlockingPlan {
         src: Src,
         _id: &str,
         mut result: Option<Box<ResultStages>>,
+        prefix: Option<(Box<Builder>, usize, &Routes)>,
     ) -> BlockingExec<Src> {
         let Self {
             bound,
@@ -927,6 +932,12 @@ impl BlockingPlan {
             }
             plan
         };
+        let mut plan = plan;
+        let feed = prefix.map(|(mut src, root, routes)| {
+            let read = fused::ReadInput::new(&mut plan, &mut src);
+            pipes.insert(0, Arc::new(read));
+            Box::new(src.into_feed(root, routes, &mut pipes))
+        });
         let reader = plan.input.clone();
         let suffix = result.as_mut().map_or_else(Vec::new, |tail| {
             tail.pipes(
@@ -949,6 +960,7 @@ impl BlockingPlan {
         BlockingExec {
             src,
             plan,
+            feed,
             result,
             pull: Some(pull),
             waiter: None,
@@ -1063,6 +1075,7 @@ fn host_output_schema(physical: &Schema, output: &[FieldType]) -> Result<Arc<Sch
 }
 
 pub(crate) struct BlockingExec<Src: BatchExecutor> {
+    feed: Option<Box<Feed>>,
     src: Src,
     plan: BlockingState,
     pull: Option<tiforth_pipeline::pull::BatchPull<HashAggError>>,
@@ -1086,6 +1099,9 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
     /// What each input slot of the keys and arguments needs from the scan
     /// (see `tiforth_direct`).
     pub(crate) fn direct_needs(&self) -> Vec<crate::tiforth_direct::Need> {
+        if let Some(feed) = &self.feed {
+            return feed.direct_needs();
+        }
         let mut needs = self
             .plan
             .first
@@ -1298,6 +1314,17 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                     return Ok((result, closing));
                 }
                 Step::Input(waiter) => {
+                    if let Some(feed) = self.feed.as_mut().filter(|f| f.in_flight()) {
+                        self.has_input |= feed.finish(warnings)? != 0;
+                        if feed.satisfied() {
+                            closing = BatchExecIsDrain::Drain;
+                        }
+                        if closing.stop() {
+                            self.plan.input.place(None, true);
+                            waiter.resume();
+                            continue;
+                        }
+                    }
                     if closing.stop() {
                         return Err(diagnostic("aggregate requested input after EOF"));
                     }
@@ -1322,6 +1349,79 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
 
     fn satisfied(&self) -> bool {
         self.result.as_deref().is_some_and(ResultStages::satisfied)
+    }
+
+    // Resume the input channel and consume the page before asking TiKV
+    // for a new one. The final host page is closed at the source park so
+    // even a final LIMIT can supply fewer rows than the scan returned.
+    async fn supply_stream(
+        &mut self,
+        waiter: SharedResumer,
+        warnings: &mut EvalWarnings,
+    ) -> Result<(LazyBatchColumnVec, BatchExecIsDrain)> {
+        let feed = self.feed.as_mut().unwrap();
+        let demand = feed.demand(BATCH_MAX_SIZE);
+        let mut child = if demand == 0 {
+            BatchExecuteResult {
+                physical_columns: LazyBatchColumnVec::empty(),
+                logical_rows: Vec::new(),
+                warnings: EvalWarnings::default(),
+                is_drained: Ok(BatchExecIsDrain::Drain),
+            }
+        } else {
+            self.src.next_batch(demand).await
+        };
+        warnings.merge(&mut child.warnings);
+        let mut drained = std::mem::replace(&mut child.is_drained, Ok(BatchExecIsDrain::Remain))?;
+        child.is_drained = Ok(drained);
+        let direct = self.direct.take(child.physical_columns.rows_len())?;
+        let input = feed.place(
+            child,
+            direct,
+            #[cfg(any(test, feature = "testexport"))]
+            &self.boundary,
+        )?;
+        self.plan.input.place_batch(input, false);
+        waiter.resume();
+        let runs = matches!(self.plan.result, Output::Ordered | Output::Scalar(_));
+        if runs {
+            return self.advance_runs(drained, warnings).await;
+        }
+        let step = self.next(BATCH_MAX_SIZE).await;
+        let feed = self.feed.as_mut().unwrap();
+        let count = feed.finish(warnings)?;
+        self.plan.first.typed.take_warnings(warnings);
+        if let Some(err) = self.plan.first.typed.take_error() {
+            return Err(err);
+        }
+        if let Some(args) = &self.plan.arguments {
+            args.typed.take_warnings(warnings);
+            if let Some(err) = args.typed.take_error() {
+                return Err(err);
+            }
+        }
+        if feed.satisfied() {
+            drained = BatchExecIsDrain::Drain;
+        }
+        let Step::Input(next) = step? else {
+            return Err(diagnostic("breaker output before input close"));
+        };
+        if let Output::TopN { rows, limit, .. } = &mut self.plan.result {
+            *rows = rows.saturating_add(count).min(*limit);
+        }
+        if matches!(self.plan.result, Output::Groups(Some(_))) {
+            return self.page_groups(next, drained).await;
+        }
+        if !drained.stop() {
+            self.waiter = Some(next);
+            return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Remain));
+        }
+        self.plan.input.place(None, true);
+        next.resume();
+        if let Output::TopN { rows, .. } = self.plan.result {
+            return Ok((self.finish_page(rows).await?, BatchExecIsDrain::Drain));
+        }
+        Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Remain))
     }
 
     async fn step(
@@ -1355,6 +1455,9 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                 return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain));
             }
         };
+        if self.feed.is_some() {
+            return self.supply_stream(waiter, warnings).await;
+        }
         let mut child = self.src.next_batch(BATCH_MAX_SIZE).await;
         warnings.merge(&mut child.warnings);
         let direct = self.direct.take(child.physical_columns.rows_len());
@@ -1388,6 +1491,14 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         let Step::Input(next) = self.next(BATCH_MAX_SIZE).await? else {
             return Err(diagnostic("aggregate output before page close"));
         };
+        self.page_groups(next, drained).await
+    }
+
+    async fn page_groups(
+        &mut self,
+        next: SharedResumer,
+        drained: BatchExecIsDrain,
+    ) -> Result<(LazyBatchColumnVec, BatchExecIsDrain)> {
         let Output::Groups(Some(progress)) = &self.plan.result else {
             return Err(diagnostic("missing aggregate progress"));
         };
@@ -1450,6 +1561,11 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
             Ok((columns, drained)) => (columns, Ok(drained)),
             Err(error) => (LazyBatchColumnVec::empty(), Err(error)),
         };
+        if let Some(feed) = self.feed.as_mut().filter(|f| f.in_flight()) {
+            if let Err(error) = feed.finish(&mut warnings) {
+                status = Err(error);
+            }
+        }
         if let (Some(result), Some(start)) = (&mut self.result, start) {
             result.finish(start, &mut warnings, &mut status);
         }
@@ -1487,6 +1603,9 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
     }
 
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
+        if let Some(feed) = &mut self.feed {
+            feed.collect(dest);
+        }
         if let Some(result) = &mut self.result {
             result.collect(dest);
         }

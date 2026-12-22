@@ -18,6 +18,7 @@ use crate::{
 
 pub(super) struct Pending {
     slot: usize,
+    prefix: Option<Box<Builder>>,
     producer: Producer,
 }
 
@@ -64,6 +65,10 @@ pub(super) fn column(array: &ArrayRef, field: &FieldRef) -> ArrayRef {
 }
 
 impl Builder {
+    pub(crate) fn has_breaker(&self) -> bool {
+        self.result.is_some()
+    }
+
     pub(crate) fn after_count(
         slot: usize,
         count: CountPlan,
@@ -75,6 +80,7 @@ impl Builder {
         let mut builder = Self::new(&count.schema, config, quota.host(), NonZeroUsize::MIN);
         builder.result = Some(Box::new(Pending {
             slot,
+            prefix: None,
             producer: Producer::Count {
                 plan: count,
                 quota,
@@ -85,10 +91,17 @@ impl Builder {
         builder
     }
 
-    pub(crate) fn after_blocker(slot: usize, tp: ExecType, plan: BlockingPlan, _id: &str) -> Self {
+    pub(crate) fn after_blocker(
+        slot: usize,
+        tp: ExecType,
+        plan: BlockingPlan,
+        _id: &str,
+        prefix: Option<Builder>,
+    ) -> Self {
         let mut builder = plan.result_builder();
         builder.result = Some(Box::new(Pending {
             slot,
+            prefix: prefix.map(Box::new),
             producer: Producer::General {
                 plan: Box::new(plan),
                 tp,
@@ -108,7 +121,11 @@ impl Builder {
         let Some(pending) = self.result.take() else {
             return Ok(Box::new(self.finish(src, chain, routes)?));
         };
-        let Pending { slot, producer } = *pending;
+        let Pending {
+            slot,
+            producer,
+            prefix,
+        } = *pending;
         let root = self
             .nodes
             .last()
@@ -168,7 +185,7 @@ impl Builder {
                 #[cfg(not(feature = "testexport"))]
                 let id = "";
                 plan.output(self.fields, self.aliases, self.projected)?;
-                let exec = plan.build_result(src, id, tail);
+                let exec = plan.build_result(src, id, tail, prefix.map(|src| (src, root, routes)));
                 let exec = match chain.and_then(|c| c.replace(exec.direct_needs(), false)) {
                     Some(handle) => exec.read_direct(handle),
                     None => exec,
@@ -192,7 +209,7 @@ pub(crate) struct CountTrace {
     pub(crate) quota: Arc<tikv_util::memory::MemoryQuota>,
 }
 
-struct FromResult {
+pub(super) struct FromResult {
     rows: Arc<AtomicUsize>,
     #[cfg(feature = "testexport")]
     count: Option<CountTrace>,
@@ -250,37 +267,47 @@ pub(crate) struct ResultStages {
     rows: Arc<AtomicUsize>,
 }
 
+pub(super) fn adapt(
+    stages: Vec<SharedPipeOp<TiForthTypes>>,
+    nodes: &[Node],
+    mut first: Option<FromResult>,
+) -> Vec<SharedPipeOp<Types>> {
+    #[cfg(not(feature = "testexport"))]
+    let _ = nodes;
+    #[cfg(feature = "testexport")]
+    for node in nodes {
+        if let Some(watch) = &node.observer {
+            watch
+                .lock()
+                .unwrap()
+                .opens
+                .push(stages[node.stage].name().to_owned());
+        }
+    }
+    let ctx = Arc::new(context(()));
+    stages
+        .into_iter()
+        .map(|stage| {
+            Arc::new(ResultPipe {
+                first: first.take(),
+                stage,
+                context: ctx.clone(),
+            }) as SharedPipeOp<Types>
+        })
+        .collect()
+}
+
 impl ResultStages {
     pub(crate) fn pipes(
         &mut self,
         #[cfg(feature = "testexport")] count: Option<CountTrace>,
     ) -> Vec<SharedPipeOp<Types>> {
-        #[cfg(feature = "testexport")]
-        for node in &self.nodes {
-            if let Some(watch) = &node.observer {
-                watch
-                    .lock()
-                    .unwrap()
-                    .opens
-                    .push(self.stages[node.stage].name().to_owned());
-            }
-        }
-        let mut first = Some(FromResult {
+        let first = Some(FromResult {
             rows: self.rows.clone(),
             #[cfg(feature = "testexport")]
             count,
         });
-        let ctx = Arc::new(context(()));
-        std::mem::take(&mut self.stages)
-            .into_iter()
-            .map(|stage| {
-                Arc::new(ResultPipe {
-                    first: first.take(),
-                    stage,
-                    context: ctx.clone(),
-                }) as SharedPipeOp<Types>
-            })
-            .collect()
+        adapt(std::mem::take(&mut self.stages), &self.nodes, first)
     }
 
     pub(crate) fn rows(&self) -> usize {
