@@ -22,7 +22,7 @@ use tiforth_memory::{BitmapLayout, HostMemory, ScalarLayout, SiteId};
 use tiforth_operator::{
     Batch,
     aggregate::AggregateError,
-    hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan},
+    hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggShape},
     ordering::OrderingError,
 };
 use tiforth_pipeline::{
@@ -188,7 +188,7 @@ pub(super) fn bind(
         LogicalSchema::new(&field).map_err(AggregateError::from)?,
         plan,
         time_zone,
-        tasks,
+        HashAggShape::resident(tasks),
         NonZeroUsize::new(super::COUNT_OUTPUT_ROWS).unwrap(),
     )?)
 }

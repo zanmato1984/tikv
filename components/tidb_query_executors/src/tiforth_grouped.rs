@@ -10,7 +10,10 @@ use tiforth_functions::statement::StatementSettings;
 use tiforth_host_binding::{AggregateArgument, AggregateBinding, WireAggregate, bind_aggregate};
 use tiforth_operator::{
     expression_program::ExpressionConfig,
-    hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggProgress},
+    hash_agg::{
+        HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggProgress, HashAggRoute,
+        HashAggShape,
+    },
     ordering::{
         NullPlacement, OrderPlan, OrderScope, SortDirection, SortKey, SortKeyType,
         topn::{TopN, TopNCount},
@@ -518,18 +521,22 @@ impl BlockingPlan {
         let logical = LogicalSchema::new(&logical)
             .and_then(|s| s.with_layouts(&layouts))
             .map_err(diagnostic)?;
+        let mut shape = HashAggShape::resident(tasks);
+        if config.paging_size.is_some() || config.max_keys_read.is_some() {
+            shape.route = HashAggRoute::ResidentWithProgress;
+        }
         let bound = HashAgg::bind(
             schema.clone(),
             logical,
             plan,
             settings.time_zone,
-            tasks,
+            shape,
             NonZeroUsize::new(BATCH_MAX_SIZE).unwrap(),
         )
         .map_err(diagnostic)?;
         let input = Arc::new(Input::new(tasks, false, memory.clone(), schema));
         let reader = input.clone();
-        let (sink, progress) = if config.paging_size.is_some() || config.max_keys_read.is_some() {
+        let (sink, progress) = if shape.route == HashAggRoute::ResidentWithProgress {
             let (sink, progress) = bound
                 .sink_with_group_progress::<HashAggTypes>(memory, || Ok(()))
                 .map_err(diagnostic)?;
