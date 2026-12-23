@@ -44,7 +44,9 @@ fn open(
 ) -> BlockingExec<MockExecutor> {
     let src = MockExecutor::new(vec![FieldTypeTp::LongLong.into()], feeds);
     let config = Arc::new(EvalConfig::default());
-    let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+    let settings = crate::tiforth_resolved::RequestStatement::new(
+        crate::tiforth_resolved::statement_settings(&config).unwrap(),
+    );
     BlockingPlan::bind_aggregate(
         if ordered {
             AggregateKind::Ordered
@@ -209,7 +211,7 @@ fn integer_sum_avg_arguments_declare_decimal_65_0_from_the_native_rewrite() {
         &aggregation,
         &columns,
         config.clone(),
-        &settings,
+        &crate::tiforth_resolved::RequestStatement::new(settings),
         memory.into(),
         NonZeroUsize::MIN,
         "",

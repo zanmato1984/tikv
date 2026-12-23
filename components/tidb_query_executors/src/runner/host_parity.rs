@@ -28,6 +28,9 @@ use crate::tiforth_projection_test::observe;
 mod cases;
 #[path = "locate.rs"]
 mod locate;
+// Bind once: what building a request constructs, in both orders.
+#[path = "bind_once.rs"]
+mod bind_once;
 
 fn fixture(name: &str) -> Value {
     serde_json::from_slice(&fs::read(fixture_path(name)).unwrap()).unwrap()

@@ -71,12 +71,23 @@ fn bind_locate(
     .ok()
 }
 
-pub(crate) fn bind_dual_locate(
+/// The decision of the LOCATE pair: both calls bound, the outputs and the
+/// operands' layout checked. [`Self::build`] builds the projection.
+pub(crate) struct DualLocate {
+    calls: [BoundCall; 2],
+    slots: [usize; 3],
+    nullable: [bool; 3],
+    start_storage: DataType,
+    layout: RecordBatchLayout,
+    outputs: [FieldType; 2],
+}
+
+/// Every refusal of the LOCATE pair. Builds nothing.
+pub(crate) fn check_dual_locate(
     desc: &Projection,
     input: &[FieldType],
-    quota: impl Into<crate::tiforth_memory::OperatorMemory>,
     statement: &StatementSettings,
-) -> Option<Plan> {
+) -> Option<DualLocate> {
     if desc.has_child() || !desc.get_rpn_exprs().is_empty() {
         return None;
     }
@@ -153,45 +164,62 @@ pub(crate) fn bind_dual_locate(
             return None;
         }
     }
-    let names = ["needle", "haystack", "start"];
+    // The operands' layout; TiForth reads no input name.
     let fields: [LogicalField<'_>; 3] = std::array::from_fn(|i| LogicalField {
         id: slots[i] as u64,
-        name: names[i],
+        name: "",
         sql_type: types[i],
         nullable: arguments[i].nullable,
     });
-    let logical = LogicalSchema::new(&fields).ok()?;
-    let memory = quota.into().host();
-    let output = Arc::new(Schema::new(
-        outputs
-            .into_iter()
-            .zip(["out_0", "out_1"])
-            .map(|(field, name)| Field::new(name, DataType::Int64, nullable(field)))
-            .collect::<Vec<_>>(),
-    ));
+    let layout = RecordBatchLayout::new(LogicalSchema::new(&fields).ok()?);
     // The start operand crosses at its declared storage (MEDIUMINT: Int32).
     let start_storage = start.arrow_data_type().ok()?;
-    let pipe = DualProjection {
+    Some(DualLocate {
         calls,
-        #[cfg(feature = "testexport")]
         slots,
-        layout: RecordBatchLayout::new(logical),
-        output,
-        memory,
-        #[cfg(feature = "testexport")]
-        observer: None,
-    };
-    Some(Plan {
-        input: Arc::new(Schema::new(vec![
-            Field::new(names[0], DataType::Binary, arguments[0].nullable),
-            Field::new(names[1], DataType::Binary, arguments[1].nullable),
-            Field::new(names[2], start_storage, arguments[2].nullable),
-        ])),
-        slots: slots.to_vec(),
-        result: outputs.into_iter().cloned().collect(),
-        typed: None,
-        pipe: BoundPipe::Dual(pipe),
+        nullable: arguments.map(|argument| argument.nullable),
+        start_storage,
+        layout,
+        outputs: outputs.map(Clone::clone),
     })
+}
+
+impl DualLocate {
+    /// Build the chosen route. Names are made here, once.
+    pub(crate) fn build(self, quota: impl Into<crate::tiforth_memory::OperatorMemory>) -> Plan {
+        #[cfg(test)]
+        crate::tiforth_construction_test::projection_build();
+        let names = ["needle", "haystack", "start"];
+        let memory = quota.into().host();
+        let output = Arc::new(Schema::new(
+            self.outputs
+                .iter()
+                .zip(["out_0", "out_1"])
+                .map(|(field, name)| Field::new(name, DataType::Int64, nullable(field)))
+                .collect::<Vec<_>>(),
+        ));
+        let pipe = DualProjection {
+            calls: self.calls,
+            #[cfg(feature = "testexport")]
+            slots: self.slots,
+            layout: self.layout,
+            output,
+            memory,
+            #[cfg(feature = "testexport")]
+            observer: None,
+        };
+        Plan {
+            input: Arc::new(Schema::new(vec![
+                Field::new(names[0], DataType::Binary, self.nullable[0]),
+                Field::new(names[1], DataType::Binary, self.nullable[1]),
+                Field::new(names[2], self.start_storage, self.nullable[2]),
+            ])),
+            slots: self.slots.to_vec(),
+            result: self.outputs.into(),
+            typed: None,
+            pipe: BoundPipe::Dual(pipe),
+        }
+    }
 }
 
 pub(super) struct DualProjection {

@@ -19,7 +19,7 @@ pub(crate) use column_values::{
     civil_cell, civil_column, civil_time, coefficient, decimal_digits, fitted_decimal, json_cell,
     working_decimal, working_decimal_cell,
 };
-pub(crate) use dual::bind_dual_locate;
+pub(crate) use dual::{DualLocate, check_dual_locate};
 use tidb_query_common::{Result, error::Error};
 use tidb_query_datatype::codec::{
     batch::{LazyBatchColumn, LazyBatchColumnVec},
@@ -54,6 +54,51 @@ impl BoundPipe {
             Self::Projection(op) => Arc::new(op),
             Self::Dual(op) => Arc::new(op),
         }
+    }
+}
+
+/// The route a Projection binder chose. Every refusal has run; nothing is
+/// built until the runner knows the stream does not alias the columns.
+pub(crate) enum Decision {
+    Locate(BinaryLocate),
+    Dual(DualLocate),
+    Integer(bind::Checked),
+    Resolved(resolved::CheckedResolved),
+}
+
+impl Decision {
+    /// The specialized binders, in the runner's order: LOCATE over one
+    /// literal, the LOCATE pair, then the integer plan.
+    pub(crate) fn specialized(
+        desc: &tipb::Projection,
+        input: &[FieldType],
+        statement: &tiforth_functions::statement::StatementSettings,
+    ) -> Option<Self> {
+        if let Some(locate) = BinaryLocate::inspect(desc, input, statement) {
+            return Some(Self::Locate(locate));
+        }
+        if let Some(dual) = check_dual_locate(desc, input, statement) {
+            return Some(Self::Dual(dual));
+        }
+        Plan::check(desc, input, statement).map(Self::Integer)
+    }
+
+    /// Build exactly the chosen route. A LOCATE plan takes the descriptor,
+    /// as it did when its decision built it. `None`: an integer plan whose
+    /// bound trees did not compile, which its decision rules out.
+    pub(crate) fn build(
+        self,
+        desc: &mut tipb::Projection,
+        input: &[FieldType],
+        quota: &crate::tiforth_memory::OperatorMemory,
+        id: &str,
+    ) -> Result<Option<Plan>> {
+        Ok(match self {
+            Self::Locate(locate) => Some(locate.build(std::mem::take(desc), quota.clone())?),
+            Self::Dual(dual) => Some(dual.build(quota.clone())),
+            Self::Integer(checked) => checked.build(desc, input, quota.clone()),
+            Self::Resolved(checked) => Some(checked.build(quota.clone(), id)?),
+        })
     }
 }
 

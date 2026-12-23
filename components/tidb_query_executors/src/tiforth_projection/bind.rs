@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use arrow_schema::{Field, Schema};
+use arrow_schema::{DataType, Field, Schema};
 use tiforth_expression::BoundExpression;
 use tiforth_functions::{scalar::SessionCapabilities, statement::StatementSettings};
 use tiforth_host_binding::{CallMetadata, HostTree, NodeBinding, NodeKind, WireField};
@@ -13,7 +13,7 @@ use tipb::{Expr, ExprType, FieldType, Projection};
 use crate::{
     tiforth_bigint::{column_slot, integer_type},
     tiforth_field::wire,
-    tiforth_resolved::{host_binding, node_kind},
+    tiforth_resolved::{host_binding, node_kind, scalar_sig},
 };
 
 pub(crate) struct Plan {
@@ -79,6 +79,11 @@ impl<'a> HostTree for Integers<'a> {
         BoundExpression::column(self.dense[slot].ok_or(())?, self.logical).map_err(|_| ())
     }
 
+    #[cfg(test)]
+    fn on_attempt(&mut self, _: &'a Expr) {
+        crate::tiforth_construction_test::catalog_call();
+    }
+
     fn on_bound(&mut self, expr: &'a Expr, bound: &NodeBinding) -> Result<(), ()> {
         // No session services in a coprocessor batch; each call returns a
         // Boolean at most as nullable as its declaration.
@@ -89,6 +94,15 @@ impl<'a> HostTree for Integers<'a> {
             .then_some(())
             .ok_or(())
     }
+}
+
+/// A call `Integers::on_bound` refuses whatever the catalog binds: every
+/// entry of its signature returns a fixed result that is not BOOLEAN. The
+/// catalog then need not bind it, nor the resolved binder after it.
+fn bound_non_boolean(expr: &Expr) -> bool {
+    expr.get_tp() == ExprType::ScalarFunc
+        && (host_binding().boolean_result(scalar_sig(expr)) == Some(false)
+            || expr.get_children().iter().any(bound_non_boolean))
 }
 
 // Mark the physical slots an expression references.
@@ -104,22 +118,56 @@ fn reference(expr: &Expr, input: &[FieldType], dense: &mut [Option<usize>]) -> O
     Some(())
 }
 
+/// The decision of [`Plan::check`]: every refusal has run and every output is
+/// bound against the imported columns. Nothing is named and nothing is
+/// built.
+pub(crate) struct Checked {
+    slots: Vec<usize>,
+    /// The imported columns; TiForth reads no input name.
+    fields: Vec<LogicalField<'static>>,
+    arrow_types: Vec<DataType>,
+    outputs: Vec<BoundExpression>,
+}
+
 impl Plan {
-    // Resolve every physical slot and return type before opening a fragment.
-    pub(crate) fn bind(
+    /// Resolve every physical slot and return type before opening a
+    /// fragment: every refusal of the integer plan, those that allocate
+    /// nothing first. [`Checked::build`] builds it.
+    ///
+    /// Allocates only the slot map and the bound trees the decision needs.
+    pub(crate) fn check(
         desc: &Projection,
         input: &[FieldType],
-        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
         statement: &StatementSettings,
-    ) -> Option<Self> {
-        if desc.get_exprs().is_empty() || desc.has_child() || !desc.get_rpn_exprs().is_empty() {
+    ) -> Option<Checked> {
+        let exprs = desc.get_exprs();
+        if exprs.is_empty() || desc.has_child() || !desc.get_rpn_exprs().is_empty() {
             return None;
         }
         // Keep the whole-schema eligibility gate, then import only the
         // physical operands this projection references.
-        let types = input.iter().map(integer_type).collect::<Option<Vec<_>>>()?;
+        if !input.iter().all(|field| integer_type(field).is_some()) {
+            return None;
+        }
+        // The order before bind once checked eligibility after allocating
+        // the imported columns, and let the catalog bind a call that cannot
+        // return BOOLEAN.
+        #[cfg(test)]
+        let legacy = crate::tiforth_construction_test::legacy();
+        #[cfg(not(test))]
+        let legacy = false;
+        if !legacy && !exprs.iter().all(|expr| eligible(expr, input)) {
+            return None;
+        }
+        // `Integers::on_bound` refuses a call that cannot return BOOLEAN
+        // only after the catalog has bound it.
+        if !legacy && exprs.iter().any(bound_non_boolean) {
+            return None;
+        }
+        #[cfg(test)]
+        crate::tiforth_construction_test::plan_allocation();
         let mut dense = vec![None; input.len()];
-        for expr in desc.get_exprs() {
+        for expr in exprs {
             reference(expr, input, &mut dense)?;
         }
         let mut slots = Vec::new();
@@ -129,27 +177,23 @@ impl Plan {
                 slots.push(physical);
             }
         }
-        let input_names: Vec<_> = slots.iter().map(|slot| format!("col_{slot}")).collect();
         let fields: Vec<_> = slots
             .iter()
-            .zip(&input_names)
-            .map(|(&slot, name)| {
-                let (sql_type, nullable) = types[slot];
-                LogicalField {
+            .map(|&slot| {
+                let (sql_type, nullable) = integer_type(&input[slot])?;
+                Some(LogicalField {
                     id: slot as u64,
-                    name,
+                    name: "",
                     sql_type,
                     nullable,
-                }
+                })
             })
-            .collect();
+            .collect::<Option<_>>()?;
         let logical = LogicalSchema::new(&fields).ok()?;
-        let (outputs, result): (Vec<_>, Vec<_>) = desc
-            .get_exprs()
+        let outputs = exprs
             .iter()
-            .enumerate()
-            .map(|(i, expr)| {
-                if !eligible(expr, input) {
+            .map(|expr| {
+                if legacy && !eligible(expr, input) {
                     return None;
                 }
                 let mut tree = Integers {
@@ -157,18 +201,51 @@ impl Plan {
                     dense: &dense,
                     logical,
                 };
-                let bound = host_binding()
+                host_binding()
                     .bind_tree(&mut tree, expr, SessionCapabilities::default(), statement)
-                    .ok()?;
-                let native = match expr.get_tp() {
-                    ExprType::ColumnRef => input[column_slot(expr, input)?].clone(),
-                    _ => expr.get_field_type().clone(),
-                };
-                Some(((format!("out_{i}"), bound), native))
+                    .ok()
             })
-            .collect::<Option<Vec<_>>>()?
+            .collect::<Option<Vec<_>>>()?;
+        let arrow_types = fields
+            .iter()
+            .map(|f| f.sql_type.arrow_data_type().ok())
+            .collect::<Option<Vec<_>>>()?;
+        Some(Checked {
+            slots,
+            fields,
+            arrow_types,
+            outputs,
+        })
+    }
+}
+
+impl Checked {
+    /// Build the chosen route. Names are made here, once. `None` only when
+    /// the bound trees do not compile against the columns they were bound
+    /// against, which [`Plan::check`] rules out.
+    pub(crate) fn build(
+        self,
+        desc: &Projection,
+        input: &[FieldType],
+        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
+    ) -> Option<Plan> {
+        #[cfg(test)]
+        crate::tiforth_construction_test::projection_build();
+        let result: Vec<_> = desc
+            .get_exprs()
+            .iter()
+            .map(|expr| match expr.get_tp() {
+                ExprType::ColumnRef => Some(input[column_slot(expr, input)?].clone()),
+                _ => Some(expr.get_field_type().clone()),
+            })
+            .collect::<Option<_>>()?;
+        let outputs: Vec<_> = self
+            .outputs
             .into_iter()
-            .unzip();
+            .enumerate()
+            .map(|(i, bound)| (format!("out_{i}"), bound))
+            .collect();
+        let logical = LogicalSchema::new(&self.fields).ok()?;
         let memory = quota.into().host();
         let output_nullable: Vec<_> = result
             .iter()
@@ -176,19 +253,16 @@ impl Plan {
             .collect();
         let pipe =
             ProjectionOperator::build_bound(&outputs, logical, memory, 0, &output_nullable).ok()?;
-        let arrow = fields
+        let arrow: Vec<_> = self
+            .slots
             .iter()
-            .map(|f| {
-                Some(Field::new(
-                    f.name,
-                    f.sql_type.arrow_data_type().ok()?,
-                    f.nullable,
-                ))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(Self {
+            .zip(&self.fields)
+            .zip(self.arrow_types)
+            .map(|((slot, f), data_type)| Field::new(format!("col_{slot}"), data_type, f.nullable))
+            .collect();
+        Some(Plan {
             input: Arc::new(Schema::new(arrow)),
-            slots,
+            slots: self.slots,
             result,
             pipe: super::BoundPipe::Projection(pipe),
             typed: None,

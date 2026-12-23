@@ -36,6 +36,7 @@ use super::*;
 use crate::{
     runner::routes::Routes,
     tiforth_projection::resolved::{Binding, BoundInputs, TypedInputs},
+    tiforth_resolved::RequestStatement,
     tiforth_stream::linear::{Builder, Feed},
     tiforth_wire::WriteBack,
 };
@@ -464,44 +465,51 @@ struct BlockingState {
 }
 
 impl BlockingPlan {
-    fn projection(
-        inputs: &BoundInputs,
-        memory: &HostMemory,
+    /// The named outputs of the input projections, `input_{i}` from
+    /// `offset`. The bound trees stay with the inputs: the aggregate's
+    /// decision reads their types and layouts.
+    fn outputs<'a>(
+        bound: impl Iterator<Item = &'a tiforth_expression::BoundExpression>,
         offset: usize,
-        order: tiforth_expression::OutputEffectOrder,
-    ) -> Result<(Projection<HashAggTypes>, Arc<Schema>)> {
-        let fields = BoundInputs::fields(&inputs.logical);
-        let outputs = inputs
-            .bound
-            .iter()
+    ) -> Vec<(String, tiforth_expression::BoundExpression)> {
+        bound
             .enumerate()
             .map(|(i, b)| (format!("input_{}", offset + i), b.clone()))
-            .collect::<Vec<_>>();
-        let projection: Projection<HashAggTypes> = Projection::build_bound_for_fragment(
-            &outputs,
+            .collect()
+    }
+
+    /// Build an input projection with its effect order. Its output schema
+    /// is read back from it ([`Projection::output_schema`]).
+    fn projection(
+        inputs: &BoundInputs,
+        outputs: &[(String, tiforth_expression::BoundExpression)],
+        memory: &HostMemory,
+        order: tiforth_expression::OutputEffectOrder,
+    ) -> Result<Projection<HashAggTypes>> {
+        #[cfg(test)]
+        crate::tiforth_construction_test::input_projection();
+        let fields = BoundInputs::fields(&inputs.logical);
+        Projection::build_bound_for_fragment_ordered(
+            outputs,
             inputs.logical_schema(&fields)?,
             memory.clone(),
             0,
+            order,
         )
         .map_err(diagnostic)?
-        .with_output_effect_order(order)
         .with_config(
             ExpressionConfig::default()
                 .context(inputs.statement())
                 .diagnostics(inputs.reporter()),
         )
-        .map_err(diagnostic)?;
-        let schema = Arc::new(
-            Projection::<HashAggTypes>::bound_output_schema(&outputs).map_err(diagnostic)?,
-        );
-        Ok((projection, schema))
+        .map_err(diagnostic)
     }
 
     pub(crate) fn bind_top_n(
         request: &tipb::TopN,
         native: &[FieldType],
         config: Arc<EvalConfig>,
-        settings: &StatementSettings,
+        statement: &RequestStatement,
         quota: crate::tiforth_memory::OperatorMemory,
         tasks: NonZeroUsize,
         id: &str,
@@ -537,7 +545,7 @@ impl BlockingPlan {
             &arguments.exprs,
             native,
             config.clone(),
-            settings,
+            statement,
             id,
             false,
         )? {
@@ -545,12 +553,13 @@ impl BlockingPlan {
             Binding::Native(code) => return Ok(Binding::Native(code)),
         };
         let memory = quota.host();
-        let (projection, schema) = Self::projection(
+        let projection = Self::projection(
             &inputs,
+            &Self::outputs(inputs.bound.iter(), 0),
             &memory,
-            0,
             tiforth_expression::OutputEffectOrder::RowMajor,
         )?;
+        let schema = projection.output_schema().clone();
         // Same RU estimate as BatchTopNExecutor::process_batch_input.
         let work_per_row = (keys.len() as u64).saturating_mul(u64::from(limit.max(2).ilog2()));
         let order = keys
@@ -623,7 +632,7 @@ impl BlockingPlan {
         output: Vec<FieldType>,
         native: &[FieldType],
         config: Arc<EvalConfig>,
-        settings: &StatementSettings,
+        statement: &RequestStatement,
         quota: crate::tiforth_memory::OperatorMemory,
         tasks: NonZeroUsize,
         id: &str,
@@ -631,27 +640,40 @@ impl BlockingPlan {
     ) -> Result<Binding<Self>> {
         exprs.keys.append(&mut exprs.arguments);
         let inputs =
-            match BoundInputs::bind(&exprs.keys, native, config.clone(), settings, id, false)? {
+            match BoundInputs::bind(&exprs.keys, native, config.clone(), statement, id, false)? {
                 Binding::Bound(inputs) => inputs,
                 Binding::Native(code) => return Ok(Binding::Native(code)),
             };
         let memory = quota.host();
         let mut pipes: Vec<broken_pipeline::SharedPipeOp<HashAggTypes>> = Vec::new();
         let mut tasks = tasks;
+        #[cfg(test)]
+        let legacy = crate::tiforth_construction_test::legacy();
+        #[cfg(not(test))]
+        let legacy = false;
+        let outputs = Self::outputs(inputs.bound.iter(), 0);
+        // An ordered aggregate runs on one task whatever its input
+        // projection needs, so it decides before the projection is built.
+        // A scalar aggregate's task count depends on the built program
+        // (`requires_ordered_lane`), so its projection is built first.
+        let decide_first = kind == AggregateKind::Ordered && !inputs.bound.is_empty() && !legacy;
         // COUNT(1) consumes just the row count. Preserve it even on a
         // batch with no physical arrays and no expressions to run.
         let schema = if inputs.bound.is_empty() {
             inputs.arrow.clone()
+        } else if decide_first {
+            Arc::new(Projection::<HashAggTypes>::bound_output_schema(&outputs).map_err(diagnostic)?)
         } else {
-            let (projection, schema) = Self::projection(
+            let projection = Self::projection(
                 &inputs,
+                &outputs,
                 &memory,
-                0,
                 tiforth_expression::OutputEffectOrder::OutputMajor,
             )?;
             if projection.requires_ordered_lane() {
                 tasks = NonZeroUsize::MIN;
             }
+            let schema = projection.output_schema().clone();
             pipes.push(Arc::new(projection));
             schema
         };
@@ -667,13 +689,6 @@ impl BlockingPlan {
         let logical = LogicalSchema::new(&fields)
             .and_then(|s| s.with_layouts(&layouts))
             .map_err(diagnostic)?;
-        let input = Arc::new(Input::new(
-            tasks,
-            budget,
-            false,
-            memory.clone(),
-            schema.clone(),
-        ));
         let (result, bound, declared_output) = if kind == AggregateKind::Ordered {
             let bound = OrderedAgg::bind(
                 schema.clone(),
@@ -683,7 +698,7 @@ impl BlockingPlan {
                     calls: plan.calls,
                     outputs: plan.outputs,
                 },
-                settings.time_zone,
+                statement.settings().time_zone,
                 NonZeroUsize::new(BATCH_MAX_SIZE).unwrap(),
             );
             let bound = match accept(kind, bound, id)? {
@@ -691,6 +706,17 @@ impl BlockingPlan {
                 Binding::Native(reason) => return Ok(Binding::Native(reason)),
             };
             let declared_output = host_output_schema(bound.output_schema(), &output)?;
+            if decide_first {
+                // Build the input projection the aggregate accepted. One
+                // task already runs it.
+                let projection = Self::projection(
+                    &inputs,
+                    &outputs,
+                    &memory,
+                    tiforth_expression::OutputEffectOrder::OutputMajor,
+                )?;
+                pipes.push(Arc::new(projection));
+            }
             (Output::Ordered, Bound::Ordered(bound), declared_output)
         } else {
             let calls = plan.calls.len();
@@ -718,6 +744,7 @@ impl BlockingPlan {
             let declared_output = host_output_schema(bound.output_schema(), &output)?;
             (Output::Scalar(calls), Bound::Scalar(bound), declared_output)
         };
+        let input = Arc::new(Input::new(tasks, budget, false, memory.clone(), schema));
         Ok(Binding::Bound(Self {
             bound,
             pipes,
@@ -741,7 +768,7 @@ impl BlockingPlan {
         request: &Aggregation,
         native: &[FieldType],
         config: Arc<EvalConfig>,
-        settings: &StatementSettings,
+        statement: &RequestStatement,
         quota: crate::tiforth_memory::OperatorMemory,
         tasks: NonZeroUsize,
         id: &str,
@@ -772,17 +799,18 @@ impl BlockingPlan {
         {
             return Ok(Binding::Native(kind.reason().into()));
         }
-        let (exprs, plan, output) = match descriptor(kind, id, request, native, settings)? {
-            Binding::Bound(descriptor) => descriptor,
-            Binding::Native(reason) => return Ok(Binding::Native(reason)),
-        };
+        let (exprs, plan, output) =
+            match descriptor(kind, id, request, native, statement.settings())? {
+                Binding::Bound(descriptor) => descriptor,
+                Binding::Native(reason) => return Ok(Binding::Native(reason)),
+            };
         if kind != AggregateKind::Hash {
             return Self::bind_runs(
-                kind, exprs, plan, output, native, config, settings, quota, tasks, id, budget,
+                kind, exprs, plan, output, native, config, statement, quota, tasks, id, budget,
             );
         }
         let bind =
-            |part: &[Expr]| BoundInputs::bind(part, native, config.clone(), settings, id, false);
+            |part: &[Expr]| BoundInputs::bind(part, native, config.clone(), statement, id, false);
         let keys = match bind(&exprs.keys)? {
             Binding::Bound(inputs) => inputs,
             Binding::Native(reason) => return Ok(Binding::Native(reason)),
@@ -796,33 +824,51 @@ impl BlockingPlan {
             }
         };
         let memory = quota.host();
-        let (key_projection, key_schema) = Self::projection(
-            &keys,
-            &memory,
+        // Keys, then arguments: the aggregate's input, named `input_{i}`.
+        let outputs = Self::outputs(
+            keys.bound
+                .iter()
+                .chain(arguments.iter().flat_map(|args| args.bound.iter())),
             0,
-            tiforth_expression::OutputEffectOrder::RowMajor,
-        )?;
-        let (arg_projection, schema) = if let Some(args) = &arguments {
-            let (projection, arg_schema) = Self::projection(
-                args,
+        );
+        let (key_outputs, arg_outputs) = outputs.split_at(keys.bound.len());
+        let build = || -> Result<_> {
+            let key_projection = Self::projection(
+                &keys,
+                key_outputs,
                 &memory,
-                keys.bound.len(),
                 tiforth_expression::OutputEffectOrder::RowMajor,
             )?;
-            let fields = key_schema
-                .fields()
-                .iter()
-                .chain(arg_schema.fields().iter())
-                .cloned()
-                .collect::<Vec<_>>();
-            (Some(projection), Arc::new(Schema::new(fields)))
-        } else {
-            (None, key_schema)
+            let arg_projection = arguments
+                .as_ref()
+                .map(|args| {
+                    Self::projection(
+                        args,
+                        arg_outputs,
+                        &memory,
+                        tiforth_expression::OutputEffectOrder::RowMajor,
+                    )
+                })
+                .transpose()?;
+            Ok((key_projection, arg_projection))
         };
-        let expressions = keys
-            .bound
-            .iter()
-            .chain(arguments.iter().flat_map(|args| args.bound.iter()));
+        #[cfg(test)]
+        let legacy = crate::tiforth_construction_test::legacy();
+        #[cfg(not(test))]
+        let legacy = false;
+        // The order before bind once built the projections before the
+        // aggregate decided; a declining aggregate discarded them.
+        let mut built = None;
+        if legacy {
+            built = Some(build()?);
+        }
+        // The aggregate's decision reads one schema of its whole input,
+        // made from the bound trees. The projections are built only once
+        // it accepts.
+        let schema = Arc::new(
+            Projection::<HashAggTypes>::bound_output_schema(&outputs).map_err(diagnostic)?,
+        );
+        let expressions = outputs.iter().map(|(_, b)| b);
         let logical = input_fields(&schema, expressions.clone());
         let layouts = expressions.map(|b| b.physical_layout()).collect::<Vec<_>>();
         let logical = LogicalSchema::new(&logical)
@@ -836,13 +882,17 @@ impl BlockingPlan {
             schema.clone(),
             logical,
             plan,
-            settings.time_zone,
+            statement.settings().time_zone,
             shape,
             NonZeroUsize::new(BATCH_MAX_SIZE).unwrap(),
         );
         let bound = match accept(kind, bound, id)? {
             Binding::Bound(bound) => bound,
             Binding::Native(reason) => return Ok(Binding::Native(reason)),
+        };
+        let (key_projection, arg_projection) = match built {
+            Some(built) => built,
+            None => build()?,
         };
         let declared_output = host_output_schema(bound.output_schema(), &output)?;
         let input = Arc::new(Input::new(tasks, budget, false, memory.clone(), schema));
@@ -1054,19 +1104,41 @@ impl BlockingState {
     }
 }
 
-fn with_field_nullability(schema: &Schema, nullable: impl Fn(usize) -> bool) -> Arc<Schema> {
+/// `schema` with each field's nullability set. The operator's own schema is
+/// returned when every field already matches, and each matching field is
+/// shared otherwise.
+fn with_field_nullability(
+    schema: &arrow_schema::SchemaRef,
+    nullable: impl Fn(usize) -> bool,
+) -> Arc<Schema> {
+    let fields = schema.fields();
+    if fields
+        .iter()
+        .enumerate()
+        .all(|(slot, field)| field.is_nullable() == nullable(slot))
+    {
+        return schema.clone();
+    }
     Arc::new(Schema::new_with_metadata(
-        schema
-            .fields()
+        fields
             .iter()
             .enumerate()
-            .map(|(slot, field)| field.as_ref().clone().with_nullable(nullable(slot)))
-            .collect::<Vec<_>>(),
+            .map(|(slot, field)| {
+                if field.is_nullable() == nullable(slot) {
+                    field.clone()
+                } else {
+                    Arc::new(field.as_ref().clone().with_nullable(nullable(slot)))
+                }
+            })
+            .collect::<Vec<arrow_schema::FieldRef>>(),
         schema.metadata().clone(),
     ))
 }
 
-fn host_output_schema(physical: &Schema, output: &[FieldType]) -> Result<Arc<Schema>> {
+fn host_output_schema(
+    physical: &arrow_schema::SchemaRef,
+    output: &[FieldType],
+) -> Result<Arc<Schema>> {
     if physical.fields().len() != output.len() {
         return Err(diagnostic("unexpected blocking result count"));
     }
@@ -1711,6 +1783,83 @@ fn only_signed_double_sums_bind_without_storage_rounding() {
     }
 }
 
+/// TK-4: a host declaration that matches the operator's schema is that
+/// schema; a differing field is the only one rebuilt.
+#[test]
+fn host_output_schema_shares_what_already_matches() {
+    let physical: arrow_schema::SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("key_0", DataType::Int64, true),
+        Field::new("aggregate_0", DataType::Int64, false),
+    ]));
+    let nullable = FieldType::from(FieldTypeTp::LongLong);
+    let mut not_null = nullable.clone();
+    not_null.set_flag(FieldTypeFlag::NOT_NULL.bits());
+    let same = host_output_schema(&physical, &[nullable.clone(), not_null]).unwrap();
+    assert!(Arc::ptr_eq(&same, &physical));
+    let relaxed = host_output_schema(&physical, &[nullable.clone(), nullable]).unwrap();
+    assert!(Arc::ptr_eq(
+        relaxed.fields().first().unwrap(),
+        physical.fields().first().unwrap()
+    ));
+    assert!(relaxed.field(1).is_nullable());
+    assert!(!physical.field(1).is_nullable());
+}
+
+/// HashAgg decides before its input projections are built: a HashAgg that
+/// refuses its shape (group progress over two input tasks) builds neither.
+/// The order before bind once built both and discarded them.
+#[test]
+fn a_refused_hash_aggregate_builds_no_input_projection() {
+    use tipb_helper::ExprDefBuilder;
+
+    let fields: [FieldType; 2] = [FieldTypeTp::LongLong.into(), FieldTypeTp::LongLong.into()];
+    let mut count = ExprDefBuilder::aggr_func(ExprType::Count, FieldTypeTp::LongLong)
+        .push_child(ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong))
+        .build();
+    count.set_agg_func_mode(AggFunctionMode::Partial1Mode);
+    // COUNT(col0) under GROUP BY col1: the argument is not a key, so the
+    // aggregate has both a key and an argument projection.
+    let mut request = Aggregation::default();
+    request
+        .mut_group_by()
+        .push(ExprDefBuilder::column_ref(1, FieldTypeTp::LongLong).build());
+    request.mut_agg_func().push(count);
+    let mut config = EvalConfig::default();
+    config.paging_size = Some(64);
+    let config = Arc::new(config);
+    let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+    let quota = Arc::new(MemoryQuota::new(1 << 20));
+    let bind = || {
+        BlockingPlan::bind_aggregate(
+            AggregateKind::Hash,
+            &request,
+            &fields,
+            config.clone(),
+            &RequestStatement::new(settings.clone()),
+            quota.clone().into(),
+            NonZeroUsize::new(2).unwrap(),
+            "refused-hash-agg",
+            Budget::default(),
+        )
+        .unwrap()
+    };
+    crate::tiforth_construction_test::take();
+    assert!(matches!(bind(), Binding::Native(_)));
+    assert_eq!(
+        crate::tiforth_construction_test::take().input_projections,
+        0
+    );
+    assert!(matches!(
+        crate::tiforth_construction_test::with_legacy(bind),
+        Binding::Native(_)
+    ));
+    assert_eq!(
+        crate::tiforth_construction_test::take().input_projections,
+        2
+    );
+    assert_eq!(quota.in_use(), 0);
+}
+
 #[test]
 fn top_n_collection_yields_between_output_pages_without_losing_rows() {
     use std::{future::Future, task::Context};
@@ -1756,7 +1905,7 @@ fn top_n_collection_yields_between_output_pages_without_losing_rows() {
         &top,
         src.schema(),
         config,
-        &settings,
+        &RequestStatement::new(settings),
         quota.clone().into(),
         NonZeroUsize::MIN,
         "yielding-top-n",
@@ -1765,6 +1914,16 @@ fn top_n_collection_yields_between_output_pages_without_losing_rows() {
     .unwrap()
     .into_option()
     .expect("TopN must bind");
+    // TK-4: the TopN input is the schema its projection reports, not a copy.
+    assert!(Arc::ptr_eq(
+        &plan.state.input.schema,
+        plan.state
+            .first
+            .projection
+            .as_ref()
+            .unwrap()
+            .output_schema()
+    ));
     let mut exec = plan.build(src, "yielding-top-n");
     for _ in 0..2 {
         let partial = block_on(exec.next_batch(width));

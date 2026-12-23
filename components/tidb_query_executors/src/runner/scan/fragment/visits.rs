@@ -20,7 +20,9 @@ impl Case {
     fn run(&self) -> (Vec<Datum>, Option<String>) {
         let fields = vec![field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::empty()); 2];
         let config = Arc::new(EvalConfig::default());
-        let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+        let settings = crate::tiforth_resolved::RequestStatement::new(
+            crate::tiforth_resolved::statement_settings(&config).unwrap(),
+        );
         let plus = |slot, n| {
             let mut expr = call(ScalarFuncSig::PlusInt, column(slot, &fields), literal(n));
             expr.mut_field_type().set_flen(20);
@@ -274,7 +276,9 @@ fn first_use_spans_all_arrow_parts_before_exposing_any_survivors() {
                 field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::empty()),
             ];
             let config = Arc::new(EvalConfig::default());
-            let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+            let settings = crate::tiforth_resolved::RequestStatement::new(
+                crate::tiforth_resolved::statement_settings(&config).unwrap(),
+            );
             let filter = selection(vec![
                 not_null(ScalarFuncSig::StringIsNull, 0, &fields),
                 call(ScalarFuncSig::GtInt, column(1, &fields), literal(0)),
@@ -397,7 +401,9 @@ fn receipt_follows_survivors_across_scan_parts() {
         let memory = OperatorMemory::from(quota.clone());
         {
             let config = Arc::new(EvalConfig::default());
-            let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+            let settings = crate::tiforth_resolved::RequestStatement::new(
+                crate::tiforth_resolved::statement_settings(&config).unwrap(),
+            );
             let columns = LazyBatchColumnVec::from(vec![
                     tidb_query_datatype::codec::batch::LazyBatchColumn::External(5);
                     2

@@ -271,6 +271,8 @@ impl BinaryLocate {
         mut desc: Projection,
         quota: impl Into<crate::tiforth_memory::OperatorMemory>,
     ) -> Result<Plan> {
+        #[cfg(test)]
+        crate::tiforth_construction_test::projection_build();
         let nullable = !self
             .field
             .as_accessor()

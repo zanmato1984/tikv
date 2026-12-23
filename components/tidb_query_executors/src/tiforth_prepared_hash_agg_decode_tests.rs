@@ -95,7 +95,9 @@ fn direct_group_key_and_avg_decode_preserve_native_work_order() {
         .unwrap();
         let input = source(key_error, argument_error);
         let quota = Arc::new(MemoryQuota::new(128 * 1024));
-        let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+        let settings = crate::tiforth_resolved::RequestStatement::new(
+            crate::tiforth_resolved::statement_settings(&config).unwrap(),
+        );
         let mut grouped = BlockingPlan::bind_aggregate(
             AggregateKind::Hash,
             &request,
@@ -142,7 +144,9 @@ fn direct_group_key_and_avg_decode_preserve_native_work_order() {
 #[test]
 fn scalar_and_stream_charge_on_the_native_side_of_decode() {
     let config = Arc::new(EvalConfig::default());
-    let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+    let settings = crate::tiforth_resolved::RequestStatement::new(
+        crate::tiforth_resolved::statement_settings(&config).unwrap(),
+    );
     for kind in [AggregateKind::Scalar, AggregateKind::Ordered] {
         for broken_key in [true, false] {
             let (_, _, mut request) = request();

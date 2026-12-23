@@ -475,6 +475,9 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
     } else {
         None
     };
+    // One statement context for every binding of the request, built when
+    // the first binding needs it.
+    let statement = statement.map(crate::tiforth_resolved::RequestStatement::new);
     // The route reason of a stage the refused zone kept native: K35, the
     // request's time zone has no TiForth representation (distinct from K15,
     // a catalog decline of one expression).
@@ -790,7 +793,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                                 crate::tiforth_bigint::check_integer_call(
                                     expr,
                                     observer_id,
-                                    statement,
+                                    statement.settings(),
                                 )?;
                             }
                         }
@@ -813,32 +816,20 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
             ExecType::TypeProjection => {
                 EXECUTOR_COUNT_METRICS.batch_projection.inc();
                 let mut reason = "switch_off".into();
+                // The descriptor is owned here: a decision borrows it, and
+                // a LOCATE build or the native executor takes it.
+                let mut desc = ed.take_projection();
 
                 let schema = stream
                     .as_ref()
                     .map_or_else(|| executor.schema(), |plan| plan.schema());
-                let plan = if let (Some(quota), Some(statement)) = (expression_quota, &statement) {
-                    if let Some(locate) = crate::tiforth_projection::BinaryLocate::inspect(
-                        ed.get_projection(),
+                // 1. Decide. Every binder runs its refusals; none builds.
+                let decision = if let (Some(_), Some(statement)) = (expression_quota, &statement) {
+                    crate::tiforth_projection::Decision::specialized(
+                        &desc,
                         schema,
-                        statement,
-                    ) {
-                        Some(locate.build(ed.take_projection(), quota.clone())?)
-                    } else if let Some(dual) = crate::tiforth_projection::bind_dual_locate(
-                        ed.get_projection(),
-                        schema,
-                        quota.clone(),
-                        statement,
-                    ) {
-                        Some(dual)
-                    } else {
-                        crate::tiforth_projection::Plan::bind(
-                            ed.get_projection(),
-                            schema,
-                            quota.clone(),
-                            statement,
-                        )
-                    }
+                        statement.settings(),
+                    )
                 } else {
                     None
                 };
@@ -852,9 +843,8 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                 if let Some(code) = refusal(observer_id) {
                     reason = code;
                 }
-                let plan = match (plan, expression_quota.zip(statement.as_ref())) {
-                    (None, Some((quota, settings))) => {
-                        let desc = ed.get_projection();
+                let decision = match (decision, expression_quota.zip(statement.as_ref())) {
+                    (None, Some((_, statement))) => {
                         let binding = if desc.has_child() || !desc.get_rpn_exprs().is_empty() {
                             Binding::Native("K28".into())
                         } else if crate::tiforth_projection::resolved::requires_native_typed_value(
@@ -864,27 +854,51 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                         ) {
                             Binding::Native("K12".into())
                         } else {
-                            crate::tiforth_projection::Plan::bind_for_runner(
-                                desc,
+                            match crate::tiforth_projection::Plan::check_for_runner(
+                                &desc,
                                 schema,
-                                quota.clone(),
                                 config.clone(),
-                                settings,
+                                statement,
                                 observer_id,
-                            )?
+                            )? {
+                                Binding::Bound(checked) => Binding::Bound(
+                                    crate::tiforth_projection::Decision::Resolved(checked),
+                                ),
+                                Binding::Native(code) => Binding::Native(code),
+                            }
                         };
                         match binding {
-                            Binding::Bound(plan) => Some(plan),
+                            Binding::Bound(decision) => Some(decision),
                             Binding::Native(code) => {
                                 reason = code;
                                 None
                             }
                         }
                     }
-                    (plan, _) => plan,
+                    (decision, _) => decision,
                 };
-                if let Some(plan) = plan {
+                // The order before bind once built the chosen route here,
+                // before the stream could alias its columns.
+                #[cfg(test)]
+                let (decision, prebuilt) = match (decision, expression_quota) {
+                    (Some(chosen), Some(quota)) if crate::tiforth_construction_test::legacy() => {
+                        let plan = chosen.build(&mut desc, schema, quota, observer_id)?;
+                        if plan.is_none() {
+                            reason = "K28".into();
+                        }
+                        (None, plan)
+                    }
+                    (decision, _) => (decision, None),
+                };
+                // 2. Route, then 3. build exactly the chosen route.
+                #[cfg(test)]
+                let routed = decision.is_some() || prebuilt.is_some();
+                #[cfg(not(test))]
+                let routed = decision.is_some();
+                let mut bound = false;
+                if routed {
                     let quota = expression_quota.expect("a bound projection has memory");
+                    let new = stream.is_none();
                     let builder = stream.get_or_insert_with(|| {
                         crate::tiforth_stream::linear::Builder::new(
                             executor.schema(),
@@ -893,18 +907,46 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                             tasks,
                         )
                     });
-                    if !builder.aliases(
-                        summary_slot_index,
-                        observer_id,
-                        ed.get_projection().get_exprs(),
-                    ) {
-                        builder.projection(
-                            summary_slot_index,
-                            observer_id,
-                            plan,
-                            ed.get_projection().get_exprs(),
-                        );
+                    if builder.aliases(summary_slot_index, observer_id, desc.get_exprs()) {
+                        bound = true;
+                    } else {
+                        #[cfg(test)]
+                        let plan = match prebuilt {
+                            Some(plan) => Some(plan),
+                            None => match decision {
+                                Some(chosen) => {
+                                    chosen.build(&mut desc, builder.schema(), quota, observer_id)?
+                                }
+                                None => None,
+                            },
+                        };
+                        #[cfg(not(test))]
+                        let plan = match decision {
+                            Some(chosen) => {
+                                chosen.build(&mut desc, builder.schema(), quota, observer_id)?
+                            }
+                            None => None,
+                        };
+                        debug_assert!(plan.is_some(), "a checked projection did not build");
+                        if let Some(plan) = plan {
+                            builder.projection(
+                                summary_slot_index,
+                                observer_id,
+                                plan,
+                                desc.get_exprs(),
+                            );
+                            bound = true;
+                        } else {
+                            // A checked integer plan that did not build: keep
+                            // the stage native, as a refused descriptor.
+                            reason = "K28".into();
+                            if new {
+                                stream = None;
+                            }
+                        }
                     }
+                }
+                if bound {
                     engine = Engine::Tiforth;
                     direct_stage = true;
                     executor
@@ -913,11 +955,11 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                         executor = plan.finish_dag(executor, chain.as_mut(), &routes)?;
                     }
                     if let (Some(_), Some(statement)) = (expression_quota, &statement) {
-                        for expr in ed.get_projection().get_exprs() {
+                        for expr in desc.get_exprs() {
                             crate::tiforth_bigint::check_integer_call(
                                 expr,
                                 observer_id,
-                                statement,
+                                statement.settings(),
                             )?;
                         }
                     }
@@ -930,7 +972,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                         BatchProjectionExecutor::new(
                             config.clone(),
                             executor,
-                            ed.take_projection().take_exprs().into(),
+                            desc.take_exprs().into(),
                         )?
                         .collect_summary(summary_slot_index),
                     )
@@ -1039,7 +1081,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                             stream
                                 .as_ref()
                                 .map_or_else(|| executor.schema(), |builder| builder.schema()),
-                            settings,
+                            settings.settings(),
                             ed.get_executor_id(),
                         )?
                         .map(|plan| (quota, plan))

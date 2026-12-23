@@ -1,6 +1,9 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::OnceLock;
+use std::{
+    cell::OnceCell,
+    sync::{Arc, OnceLock},
+};
 
 use arrow_schema::ArrowError;
 use protobuf::Message;
@@ -9,7 +12,7 @@ use tidb_query_datatype::expr::EvalConfig;
 use tiforth_functions::{
     cast::CivilTimeZone,
     scalar::{BoundCall, RegistryError, SessionCapabilities, UnsupportedCall},
-    statement::StatementSettings,
+    statement::{StatementContext, StatementSettings},
 };
 use tiforth_host_binding::{
     AggregateMode, ConstantKind, Decline, HostBinding, NodeKind, ScalarSig, WireCall,
@@ -152,6 +155,52 @@ pub(crate) fn settings_in_zone(
         max_allowed_packet: config.max_allowed_packet,
     };
     settings_from_dag_in_zone(&dag, zone)
+}
+
+/// The request's statement settings and, once a binder first needs it, the
+/// one validated context every program of the request shares. It lives on
+/// the stack of the request's executor tree build and in the programs it
+/// binds; nothing outlives the request.
+pub(crate) struct RequestStatement {
+    settings: StatementSettings,
+    context: OnceCell<std::result::Result<Arc<StatementContext>, String>>,
+}
+
+impl RequestStatement {
+    pub(crate) fn new(settings: StatementSettings) -> Self {
+        Self {
+            settings,
+            context: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn settings(&self) -> &StatementSettings {
+        &self.settings
+    }
+
+    /// The request's context, validated the first time a binder asks. Later
+    /// binders share it, or repeat the error the first one met: the
+    /// settings are the same, so a per-binder context would fail the same
+    /// way at the same step.
+    pub(crate) fn context(&self) -> tidb_query_common::Result<Arc<StatementContext>> {
+        #[cfg(test)]
+        if crate::tiforth_construction_test::legacy() {
+            crate::tiforth_construction_test::context();
+            return StatementContext::try_from(self.settings.clone())
+                .map(Arc::new)
+                .map_err(|error| crate::tiforth_projection::diagnostic(format!("{error:?}")));
+        }
+        self.context
+            .get_or_init(|| {
+                #[cfg(test)]
+                crate::tiforth_construction_test::context();
+                StatementContext::try_from(self.settings.clone())
+                    .map(Arc::new)
+                    .map_err(|error| format!("{error:?}"))
+            })
+            .clone()
+            .map_err(crate::tiforth_projection::diagnostic)
+    }
 }
 
 /// A manually built executor has a resolved EvalConfig and no wire DAG.

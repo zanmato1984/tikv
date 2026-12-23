@@ -344,7 +344,13 @@ fn invalid_second_condition_declines_the_complete_request() {
             NonZeroUsize::MIN,
         );
         let accepted = matches!(
-            candidate.selection(0, "", spec, config, &settings),
+            candidate.selection(
+                0,
+                "",
+                spec,
+                config,
+                &crate::tiforth_resolved::RequestStatement::new(settings),
+            ),
             Ok(Binding::Bound(()))
         );
         if !accepted {

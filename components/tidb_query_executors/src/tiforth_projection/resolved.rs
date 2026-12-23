@@ -12,7 +12,7 @@ use arrow_array::{
     UInt64Array,
 };
 use arrow_buffer::NullBuffer;
-use arrow_schema::{DataType, Schema};
+use arrow_schema::{DataType, Field, Schema};
 use codec::prelude::NumberDecoder;
 use tidb_query_common::{Result, error::Error};
 use tidb_query_datatype::{
@@ -57,8 +57,8 @@ use super::{BoundPipe, Plan, binary::BinaryInput, column_values, diagnostic};
 use crate::{
     tiforth_field::{TIKV_CARRIERS, wire},
     tiforth_resolved::{
-        LocalBindError, attempt, binding_error, decline_catalog_call, host_binding, node_kind,
-        record_decline, record_reason, unrenderable_call,
+        LocalBindError, RequestStatement, attempt, binding_error, decline_catalog_call,
+        host_binding, node_kind, record_decline, record_reason, unrenderable_call,
     },
 };
 
@@ -312,6 +312,81 @@ mod tests {
         assert_eq!(inputs.arrow.fields().len(), 1);
     }
 
+    /// TK-1: the bindings of one request share the context the first one
+    /// validated; the request builds one.
+    #[test]
+    fn bindings_of_one_request_share_its_statement_context() {
+        let config = Arc::new(EvalConfig::default());
+        let mut bigint = FieldType::from(FieldTypeTp::LongLong);
+        bigint.set_flen(20);
+        let plus = call(
+            ScalarFuncSig::PlusInt,
+            bigint.clone(),
+            vec![column(0, bigint.clone()), column(1, bigint.clone())],
+        );
+        let native = [bigint.clone(), bigint];
+        let statement = crate::tiforth_resolved::RequestStatement::new(
+            crate::tiforth_resolved::statement_settings(&config).unwrap(),
+        );
+        crate::tiforth_construction_test::take();
+        let bind = || {
+            super::BoundInputs::bind(
+                std::slice::from_ref(&plus),
+                &native,
+                config.clone(),
+                &statement,
+                "one-context",
+                false,
+            )
+            .unwrap()
+            .into_option()
+            .unwrap()
+        };
+        let (first, second) = (bind(), bind());
+        assert!(Arc::ptr_eq(
+            first.typed.statement_context(),
+            second.typed.statement_context()
+        ));
+        assert_eq!(crate::tiforth_construction_test::take().contexts, 1);
+    }
+
+    /// Names are made once, by the route that reads them: an admitted input
+    /// is unnamed, and finishing it names each column `col_{slot}_{i}`.
+    #[test]
+    fn admitted_inputs_are_named_when_finished() {
+        let config = Arc::new(EvalConfig::default());
+        let mut bigint = FieldType::from(FieldTypeTp::LongLong);
+        bigint.set_flen(20);
+        let plus = call(
+            ScalarFuncSig::PlusInt,
+            bigint.clone(),
+            vec![column(1, bigint.clone()), column(0, bigint.clone())],
+        );
+        let statement = crate::tiforth_resolved::RequestStatement::new(
+            crate::tiforth_resolved::statement_settings(&config).unwrap(),
+        );
+        let admitted = super::BoundInputs::admit(
+            std::slice::from_ref(&plus),
+            &[bigint.clone(), bigint],
+            config,
+            &statement,
+            "names",
+            false,
+        )
+        .unwrap()
+        .into_option()
+        .unwrap();
+        assert!(admitted.arrow.iter().all(|field| field.name().is_empty()));
+        let inputs = admitted.finish("names");
+        let names: Vec<_> = inputs
+            .arrow
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(names, ["col_0_0", "col_1_1"]);
+    }
+
     #[test]
     fn resolve_reference_from_child_and_omitted_string_collation_from_go() {
         let mut name = FieldType::from(FieldTypeTp::VarString);
@@ -332,11 +407,11 @@ mod tests {
             super::BoundInputs::new(&exprs, &child, config, &settings, "placeholder", false)
                 .unwrap()
                 .unwrap();
-        assert_eq!(bound.logical[0].1, field_type(&id).unwrap());
+        assert_eq!(bound.logical[0].0, field_type(&id).unwrap());
         name.set_collate(46);
-        assert_eq!(bound.logical[1].1, field_type(&name).unwrap());
+        assert_eq!(bound.logical[1].0, field_type(&name).unwrap());
         name.set_collate(-46);
-        assert_ne!(bound.logical[1].1, field_type(&name).unwrap());
+        assert_ne!(bound.logical[1].0, field_type(&name).unwrap());
         name.set_collate(-9999);
         assert!(field_type(&name).is_err());
     }
@@ -635,6 +710,8 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
     }
 
     fn on_attempt(&mut self, _: &'a Expr) {
+        #[cfg(test)]
+        crate::tiforth_construction_test::catalog_call();
         attempt(self.id);
     }
 
@@ -893,6 +970,12 @@ pub(crate) struct TypedInputs {
 }
 
 impl TypedInputs {
+    /// The request's context this program evaluates under.
+    #[cfg(test)]
+    pub(crate) fn statement_context(&self) -> &Arc<StatementContext> {
+        &self.statement
+    }
+
     pub(crate) fn take_error(&self) -> Option<Error> {
         self.conditions.lock().unwrap().error.take().map(Into::into)
     }
@@ -1214,7 +1297,24 @@ pub(crate) struct BoundInputs {
     pub(crate) typed: TypedInputs,
     pub(crate) arrow: Arc<Schema>,
     pub(crate) bound: Vec<BoundExpression>,
-    pub(crate) logical: Vec<(String, SqlType, bool)>,
+    /// Each imported column's SQL type and declared nullability. TiForth
+    /// reads no input name, so the logical fields are unnamed.
+    pub(crate) logical: Vec<(SqlType, bool)>,
+    layouts: Box<[PhysicalLayout]>,
+}
+
+/// The decision of [`BoundInputs::bind`]: every refusal has run and every
+/// expression is bound. Nothing a consumer reads only after the route is
+/// chosen (input names, the condition sink) is made yet.
+pub(crate) struct AdmittedInputs {
+    statement: Arc<StatementContext>,
+    slots: Vec<usize>,
+    native: Vec<FieldType>,
+    context: EvalContext,
+    /// The Arrow input fields, unnamed until [`Self::finish`].
+    arrow: Vec<Field>,
+    pub(crate) bound: Vec<BoundExpression>,
+    logical: Vec<(SqlType, bool)>,
     layouts: Box<[PhysicalLayout]>,
 }
 
@@ -1312,25 +1412,41 @@ impl BoundInputs {
         id: &str,
         predicate: bool,
     ) -> Result<Option<Self>> {
-        Self::bind(exprs, native, config, settings, id, predicate).map(Binding::into_option)
+        let statement = RequestStatement::new(settings.clone());
+        Self::bind(exprs, native, config, &statement, id, predicate).map(Binding::into_option)
     }
 
     pub(crate) fn bind(
         exprs: &[Expr],
         native: &[FieldType],
         config: Arc<EvalConfig>,
-        settings: &StatementSettings,
+        statement: &RequestStatement,
         id: &str,
         predicate: bool,
     ) -> Result<Binding<Self>> {
+        Ok(
+            match Self::admit(exprs, native, config, statement, id, predicate)? {
+                Binding::Bound(admitted) => Binding::Bound(admitted.finish(id)),
+                Binding::Native(reason) => Binding::Native(reason),
+            },
+        )
+    }
+
+    /// Every refusal of [`Self::bind`], in its order, and the bound
+    /// expressions. Names are not made here.
+    pub(crate) fn admit(
+        exprs: &[Expr],
+        native: &[FieldType],
+        config: Arc<EvalConfig>,
+        statement: &RequestStatement,
+        id: &str,
+        predicate: bool,
+    ) -> Result<Binding<AdmittedInputs>> {
         if let Some(decline) = uncarried(exprs, native) {
             record_decline(id, &decline);
             return Ok(Binding::Native("K11".into()));
         }
-        let statement = Arc::new(
-            StatementContext::try_from(settings.clone())
-                .map_err(|error| diagnostic(format!("{error:?}")))?,
-        );
+        let statement = statement.context()?;
         let mut columns = Vec::new();
         for expr in exprs {
             // Native RPN visits expressions in declaration order. Only
@@ -1352,14 +1468,7 @@ impl BoundInputs {
         let logical: Vec<_> = columns
             .iter()
             .zip(&fields)
-            .enumerate()
-            .map(|(i, ((slot, declared), field))| {
-                (
-                    format!("col_{slot}_{i}"),
-                    *declared,
-                    wire(field).declared_nullable(),
-                )
-            })
+            .map(|((_, declared), field)| (*declared, wire(field).declared_nullable()))
             .collect();
         let lf = Self::fields(&logical);
         // A TiKV executor's FieldType describes the SQL result. It does not
@@ -1415,37 +1524,25 @@ impl BoundInputs {
         let arrow = (0..lf.len())
             .map(|index| schema.arrow_field(index).map_err(diagnostic))
             .collect::<Result<Vec<_>>>()?;
-        let conditions = Arc::new(Mutex::new(Conditions {
-            warnings: config.empty_warnings(),
-            error: None,
-        }));
-        let typed = TypedInputs {
+        Ok(Binding::Bound(AdmittedInputs {
             statement,
-            columns: SourceColumns {
-                slots,
-                native: fields,
-                context: lowering.context,
-            },
-            conditions,
-            #[cfg(feature = "testexport")]
-            observer: crate::tiforth_projection_test::lookup(id),
-        };
-        Ok(Binding::Bound(Self {
-            typed,
-            arrow: Arc::new(Schema::new(arrow)),
+            slots,
+            native: fields,
+            context: lowering.context,
+            arrow,
             bound,
             logical,
             layouts,
         }))
     }
 
-    pub(crate) fn fields(logical: &[(String, SqlType, bool)]) -> Vec<LogicalField<'_>> {
+    pub(crate) fn fields(logical: &[(SqlType, bool)]) -> Vec<LogicalField<'static>> {
         logical
             .iter()
             .enumerate()
-            .map(|(i, (name, sql_type, nullable))| LogicalField {
+            .map(|(i, (sql_type, nullable))| LogicalField {
                 id: i as u64,
-                name,
+                name: "",
                 sql_type: *sql_type,
                 nullable: *nullable,
             })
@@ -1508,6 +1605,116 @@ impl BoundInputs {
     }
 }
 
+impl AdmittedInputs {
+    /// Build what only the chosen route reads: the Arrow input schema, whose
+    /// names are made here, and the program's own condition sink.
+    pub(crate) fn finish(self, _id: &str) -> BoundInputs {
+        let arrow: Vec<_> = self
+            .arrow
+            .into_iter()
+            .zip(&self.slots)
+            .enumerate()
+            .map(|(i, (field, slot))| field.with_name(format!("col_{slot}_{i}")))
+            .collect();
+        let conditions = Arc::new(Mutex::new(Conditions {
+            warnings: self.context.cfg.empty_warnings(),
+            error: None,
+        }));
+        let typed = TypedInputs {
+            statement: self.statement,
+            columns: SourceColumns {
+                slots: self.slots,
+                native: self.native,
+                context: self.context,
+            },
+            conditions,
+            #[cfg(feature = "testexport")]
+            observer: crate::tiforth_projection_test::lookup(_id),
+        };
+        BoundInputs {
+            typed,
+            arrow: Arc::new(Schema::new(arrow)),
+            bound: self.bound,
+            logical: self.logical,
+            layouts: self.layouts,
+        }
+    }
+}
+
+/// The decision of [`Plan::check_for_runner`]: the inputs are admitted, every
+/// result passed the writer's output check and the attempt is recorded.
+/// [`Self::build`] builds the projection.
+pub(crate) struct CheckedResolved {
+    inputs: AdmittedInputs,
+    result: Vec<FieldType>,
+}
+
+impl CheckedResolved {
+    /// Build the chosen route: the input schema and condition sink, then the
+    /// projection with its effect order, binding the admitted expressions
+    /// once.
+    pub(crate) fn build(
+        self,
+        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
+        id: &str,
+    ) -> Result<Plan> {
+        #[cfg(test)]
+        crate::tiforth_construction_test::projection_build();
+        #[cfg(test)]
+        let legacy = crate::tiforth_construction_test::legacy();
+        #[cfg(not(test))]
+        let legacy = false;
+        let Self { inputs, result } = self;
+        let mut inputs = inputs.finish(id);
+        // The program owns the bound trees; the old order cloned them.
+        let bound = if legacy {
+            inputs.bound.clone()
+        } else {
+            std::mem::take(&mut inputs.bound)
+        };
+        let outputs: Vec<_> = bound
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| (format!("out_{i}"), b))
+            .collect();
+        let lf = BoundInputs::fields(&inputs.logical);
+        let schema = inputs.logical_schema(&lf)?;
+        let memory = quota.into().host();
+        let output_nullable: Vec<_> = result
+            .iter()
+            .map(|field| wire(field).declared_nullable())
+            .collect();
+        let built = if legacy {
+            ProjectionOperator::build_bound(&outputs, schema, memory, 0, &output_nullable)
+                .map(|pipe| pipe.with_output_effect_order(OutputEffectOrder::RowMajor))
+        } else {
+            ProjectionOperator::build_bound_ordered(
+                &outputs,
+                schema,
+                memory,
+                0,
+                &output_nullable,
+                OutputEffectOrder::RowMajor,
+            )
+        };
+        let pipe = built
+            .map_err(diagnostic)?
+            .with_config(
+                ExpressionConfig::default()
+                    .context(inputs.statement())
+                    .diagnostics(inputs.reporter()),
+            )
+            .map_err(diagnostic)?;
+        Ok(Plan {
+            input: inputs.arrow,
+            slots: inputs.typed.slots().to_vec(),
+            result,
+            typed: Some(inputs.typed),
+            pipe: BoundPipe::Projection(pipe),
+        })
+    }
+}
+
 impl Plan {
     #[cfg(test)]
     pub(crate) fn bind_resolved(
@@ -1531,30 +1738,43 @@ impl Plan {
         settings: &StatementSettings,
         id: &str,
     ) -> Result<Option<Self>> {
-        Self::bind_for_runner(desc, native, quota, config, settings, id).map(Binding::into_option)
+        let statement = RequestStatement::new(settings.clone());
+        Self::bind_for_runner(desc, native, quota, config, &statement, id).map(Binding::into_option)
     }
 
+    /// [`Self::check_for_runner`], then [`CheckedResolved::build`]: the
+    /// runner decides the alias route between the two.
+    #[cfg(test)]
     pub(crate) fn bind_for_runner(
         desc: &Projection,
         native: &[FieldType],
         quota: impl Into<crate::tiforth_memory::OperatorMemory>,
         config: Arc<EvalConfig>,
-        settings: &StatementSettings,
+        statement: &RequestStatement,
         id: &str,
     ) -> Result<Binding<Self>> {
-        let inputs = match BoundInputs::bind(desc.get_exprs(), native, config, settings, id, false)?
-        {
-            Binding::Bound(inputs) => inputs,
-            Binding::Native(reason) => return Ok(Binding::Native(reason)),
-        };
-        let lf = BoundInputs::fields(&inputs.logical);
-        let schema = inputs.logical_schema(&lf)?;
-        let outputs: Vec<_> = inputs
-            .bound
-            .iter()
-            .enumerate()
-            .map(|(i, b)| (format!("out_{i}"), b.clone()))
-            .collect();
+        Ok(
+            match Self::check_for_runner(desc, native, config, statement, id)? {
+                Binding::Bound(checked) => Binding::Bound(checked.build(quota, id)?),
+                Binding::Native(reason) => Binding::Native(reason),
+            },
+        )
+    }
+
+    /// Every refusal of the runner's resolved projection in its order, with its
+    /// side effects (the recorded reason, the attempt). Builds nothing.
+    pub(crate) fn check_for_runner(
+        desc: &Projection,
+        native: &[FieldType],
+        config: Arc<EvalConfig>,
+        statement: &RequestStatement,
+        id: &str,
+    ) -> Result<Binding<CheckedResolved>> {
+        let inputs =
+            match BoundInputs::admit(desc.get_exprs(), native, config, statement, id, false)? {
+                Binding::Bound(inputs) => inputs,
+                Binding::Native(reason) => return Ok(Binding::Native(reason)),
+            };
         let result = desc
             .get_exprs()
             .iter()
@@ -1581,28 +1801,8 @@ impl Plan {
                 return Ok(Binding::Native("K11".into()));
             }
         }
-        let memory = quota.into().host();
         attempt(id);
-        let output_nullable: Vec<_> = result
-            .iter()
-            .map(|field| wire(field).declared_nullable())
-            .collect();
-        let pipe = ProjectionOperator::build_bound(&outputs, schema, memory, 0, &output_nullable)
-            .map_err(diagnostic)?
-            .with_output_effect_order(OutputEffectOrder::RowMajor)
-            .with_config(
-                ExpressionConfig::default()
-                    .context(inputs.statement())
-                    .diagnostics(inputs.reporter()),
-            )
-            .map_err(diagnostic)?;
-        Ok(Binding::Bound(Self {
-            input: inputs.arrow,
-            slots: inputs.typed.slots().to_vec(),
-            result,
-            typed: Some(inputs.typed),
-            pipe: BoundPipe::Projection(pipe),
-        }))
+        Ok(Binding::Bound(CheckedResolved { inputs, result }))
     }
 }
 

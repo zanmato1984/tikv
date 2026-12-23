@@ -34,7 +34,6 @@ use tidb_query_datatype::{
     codec::{batch::LazyBatchColumnVec, data_type::LogicalRows},
     expr::{EvalConfig, EvalWarnings},
 };
-use tiforth_functions::statement::StatementSettings;
 use tiforth_memory::{HostMemory, HostVec, ScalarLayout, SiteId};
 use tiforth_operator::{
     expression_program::ExpressionConfig,
@@ -54,6 +53,7 @@ use crate::{
         Plan, diagnostic, output_columns,
         resolved::{Binding, BoundInputs, SourceColumns, TypedInputs, input_context},
     },
+    tiforth_resolved::RequestStatement,
     tiforth_wire::WriteBack,
 };
 
@@ -626,38 +626,58 @@ impl Builder {
         id: &str,
         desc: &Selection,
         config: Arc<EvalConfig>,
-        settings: &StatementSettings,
+        statement: &RequestStatement,
     ) -> Result<Binding<()>> {
         let conditions = desc.get_conditions();
         fn work(expr: &Expr) -> u64 {
             1 + u64::from(expr.get_tp() == ExprType::ColumnRef)
                 + expr.get_children().iter().map(work).sum::<u64>()
         }
-        // Bind the entire descriptor before committing any of its pipes.
-        // A refusal must leave the preceding fragment untouched.
-        let mut plans = Vec::new();
-        for condition in conditions {
-            let inputs = match BoundInputs::bind(
-                std::slice::from_ref(condition),
-                &self.fields,
-                config.clone(),
-                settings,
-                id,
-                true,
-            )? {
-                Binding::Native(reason) => return Ok(Binding::Native(reason)),
-                Binding::Bound(inputs) => inputs,
-            };
+        let memory = self.memory.clone();
+        let tasks = self.tasks.get();
+        let build = |inputs: BoundInputs, condition: &Expr| -> Result<_> {
             let fields = BoundInputs::fields(&inputs.logical);
             let logical = inputs.logical_schema(&fields)?;
             let plan = SelectionPlan::compile_local(&inputs.bound, logical).map_err(diagnostic)?;
             let config = ExpressionConfig::default()
                 .context(inputs.statement())
                 .diagnostics(inputs.reporter());
-            let pipe = SelectionPipe::from_bound(plan, self.memory.clone(), self.tasks.get())
+            let pipe = SelectionPipe::from_bound(plan, memory.clone(), tasks)
                 .with_config(config)
                 .map_err(diagnostic)?;
-            plans.push((inputs, pipe, work(condition)));
+            Ok((inputs, pipe, work(condition)))
+        };
+        #[cfg(test)]
+        let legacy = crate::tiforth_construction_test::legacy();
+        #[cfg(not(test))]
+        let legacy = false;
+        // Admit the entire descriptor before building any of its pipes, and
+        // build them all before committing one. A refusal must leave the
+        // preceding fragment untouched.
+        let mut admitted = Vec::new();
+        let mut plans = Vec::new();
+        for condition in conditions {
+            let inputs = match BoundInputs::admit(
+                std::slice::from_ref(condition),
+                &self.fields,
+                config.clone(),
+                statement,
+                id,
+                true,
+            )? {
+                Binding::Native(reason) => return Ok(Binding::Native(reason)),
+                Binding::Bound(inputs) => inputs,
+            };
+            if legacy {
+                // The order before bind once built each condition's pipe
+                // before the next condition was admitted.
+                plans.push(build(inputs.finish(id), condition)?);
+            } else {
+                admitted.push((inputs, condition));
+            }
+        }
+        for (inputs, condition) in admitted {
+            plans.push(build(inputs.finish(id), condition)?);
         }
         if plans.is_empty() {
             return Ok(Binding::Native("K28".into()));
@@ -709,6 +729,8 @@ impl Builder {
     }
 
     pub(crate) fn projection(&mut self, slot: usize, id: &str, plan: Plan, exprs: &[Expr]) {
+        #[cfg(test)]
+        crate::tiforth_construction_test::projection_attached();
         let (input, slots, fields, pipe, typed) = plan.into_pipe(id, &mut self.tasks);
         // Specialized plans can lay out operands in call order or in a
         // compact schema. The native RPN instead visits expressions in
@@ -1181,13 +1203,14 @@ pub(crate) fn selection_for_test(
     tasks: NonZeroUsize,
 ) -> Result<Builder> {
     let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+    let statement = RequestStatement::new(settings);
     let mut builder = Builder::new(
         fields,
         config.clone(),
         crate::tiforth_memory::host_memory(quota),
         tasks,
     );
-    match builder.selection(0, id, desc, config, &settings)? {
+    match builder.selection(0, id, desc, config, &statement)? {
         Binding::Bound(()) => Ok(builder),
         Binding::Native(reason) => Err(diagnostic(reason)),
     }
