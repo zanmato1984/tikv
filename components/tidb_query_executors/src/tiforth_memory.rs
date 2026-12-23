@@ -110,6 +110,12 @@ pub(crate) fn host_memory(quota: Arc<MemoryQuota>) -> HostMemory {
     OperatorMemory::from(quota).host()
 }
 
+/// The allocator behind [`host_memory`], for a test host that wraps it.
+#[cfg(test)]
+pub(crate) fn host_allocator(quota: Arc<MemoryQuota>) -> Arc<dyn HostAllocator> {
+    OperatorMemory::from(quota).0
+}
+
 impl HostAllocator for CoprocessorMemory {
     fn allocate(
         self: Arc<Self>,

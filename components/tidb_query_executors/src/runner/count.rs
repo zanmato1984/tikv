@@ -249,16 +249,23 @@ pub(super) fn run() -> Vec<Value> {
     assert!(observation.take().is_none());
     assert_eq!(quota.in_use(), 0);
     let denied = observation.denial().unwrap();
-    // HostWordIndex grows its u64 key buffer by doubling. With the
-    // direct scan's staging and decoded page still live, the 32 KiB
-    // budget admits 128 keys and rejects the next allocation (256).
+    // The 513 keys arrive in one scan page of BATCH_MAX_SIZE rows. The
+    // direct scan stages the BIGINT key column at its first cell: one tag
+    // byte and one 8-byte word per row, 9 KiB, with every v1 datum (2 or 3
+    // bytes) held in its word. That staging and the decoded page stay live
+    // while the hash aggregation admits the page's groups. A new group
+    // (`Lane::consume_rows`) first pushes its key into HostWordIndex's u64
+    // buffer (0xa622), then appends a COUNT state and then a representative
+    // slot (GROUP_VALUES, 0xa624); each buffer doubles. At the 129th group
+    // the 32 KiB budget admits the key buffer's and the COUNT states' growth
+    // to 256, and refuses the representatives' growth from 128 to 256 slots
+    // of 16 bytes (an `Arc` and a row index). When the staging also held the
+    // datums' 1 536 bytes (tags, ends and bytes per cell), the key buffer's
+    // growth was the refused allocation.
     // Multiple tasks build separate partial tables.
     if crate::runner::harness_task_count().get() == 1 {
-        assert_eq!(
-            denied.site,
-            ::tiforth_memory::SiteId::engine(::tiforth_memory::EngineSpace::Core, 0xa622)
-        );
-        let next_charge = 256 * size_of::<u64>() + tiforth_functions::gather::OVERHEAD;
+        assert_eq!(denied.site, tiforth_operator::hash_agg::GROUP_VALUES_SITE);
+        let next_charge = 256 * 16 + tiforth_functions::gather::OVERHEAD;
         assert_eq!(denied.layout.charge(), next_charge);
     }
     assert_eq!(denied.attempts, 1);

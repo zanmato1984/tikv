@@ -13,7 +13,9 @@
 //!   word (the integer handle, a table or partition id, the commit ts). This is
 //!   storage read, as native's raw fill, and it raises the errors native's fill
 //!   raises: the width of a row v2 integer, date or time payload, a missing NOT
-//!   NULL value, a corrupt key.
+//!   NULL value, a corrupt key. The check of a row v2 integer, date or time
+//!   payload decodes it, and that value is what is staged: nothing decodes the
+//!   payload again ([`Staged`] describes the layouts).
 //! - Phase B starts at a bound expression's first use of a slot. [`Demand`]
 //!   marks its live physical rows and decodes only those cells. Later
 //!   references share the resulting Arrow arrays. The batch records one inbound
@@ -48,6 +50,7 @@ use std::sync::{Arc, Mutex};
 
 use arrow_array::ArrayRef;
 use arrow_schema::{DataType, Field, FieldRef, Fields, TimeUnit};
+use codec::number::MAX_VARINT64_LENGTH;
 pub(crate) use gather::gather;
 use smallvec::SmallVec;
 use tidb_query_common::{Result, error::Error};
@@ -61,7 +64,7 @@ use tidb_query_datatype::{
     },
     expr::EvalContext,
 };
-use tiforth_memory::{HostMemory, HostVec, MemoryError, SiteId};
+use tiforth_memory::{HostMemory, HostVec, HostVecGrowth, MemoryError, SiteId};
 use tiforth_types::{
     DecimalIntermediate, DecimalIntermediateLayout, IntegerStorage, binary_json::JsonEncoding,
 };
@@ -466,26 +469,52 @@ impl V2Check {
         }
     }
 
+    /// Whether the slot stages each cell as one 64-bit word.
+    fn is_word(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Check a row v2 payload and return the 64-bit word it holds (an
+    /// unsigned word reinterpreted), the value native's `write_v2_as_datum`
+    /// writes. `None` for a slot without a check, which stages the payload.
     #[inline]
-    fn validate(self, payload: &[u8]) -> Result<()> {
-        match self {
-            Self::None => {}
-            Self::Signed => {
-                decode_v2_i64(payload)?;
-            }
-            Self::Unsigned => {
-                decode_v2_u64(payload)?;
-            }
+    fn word(self, payload: &[u8]) -> Result<Option<i64>> {
+        #[cfg(test)]
+        if self.is_word() {
+            tests::V2_DECODES.with(|n| n.set(n.get() + 1));
         }
-        Ok(())
+        Ok(match self {
+            Self::None => None,
+            Self::Signed => Some(decode_v2_i64(payload)?),
+            Self::Unsigned => Some(decode_v2_u64(payload)? as i64),
+        })
     }
 }
 
+/// A row v2 payload, as stored (variable layout).
 const V2: u8 = 0;
+/// A datum: in the variable layout's bytes, or in the word layout's arena.
 const DATUM: u8 = 1;
 const DEFAULT: u8 = 2;
 const NULL: u8 = 3;
 const INT: u8 = 4;
+/// Word layout: the validated word of a row v2 payload. Bits 4-5 hold the
+/// log2 of the payload's width, which the `in` receipt counts.
+const WORD: u8 = 5;
+/// Word layout: a datum of at most [`INLINE_MAX`] bytes, stored as is in the
+/// cell's word. Bits 4-6 hold its length.
+const INLINE: u8 = 6;
+/// The kind of a cell's tag. The bits above it qualify `WORD` and `INLINE`
+/// cells; `Demand::activate` borrows bit 7.
+const KIND: u8 = 0x0f;
+/// The longest datum a word holds as is.
+const INLINE_MAX: usize = 7;
+/// Native's estimate of the datum bytes of a raw column's cell
+/// (`LazyBatchColumn::raw_with_capacity`).
+const CELL_ESTIMATE: usize = MAX_VARINT64_LENGTH + 1;
+/// The length bits of an arena reference whose datum is preceded by its
+/// 8-byte little-endian length.
+const LONG: u64 = 0xffff;
 
 /// One staged cell as the native column would hold it.
 #[derive(Clone, Copy)]
@@ -497,35 +526,82 @@ pub(crate) enum Source<'a> {
     Null,
     /// A decoded integer word.
     Int(i64),
+    /// The validated 64-bit word of a row v2 integer, date or time payload
+    /// (an unsigned word reinterpreted). Kept apart from `Int`, which a
+    /// date or time slot rejects.
+    Word(i64),
 }
 
 /// The stored cells of one claimed column of a page (phase A), admitted at
-/// [`STAGING`].
+/// [`STAGING`]. Two layouts:
+///
+/// - The word layout, for a slot whose row v2 payload phase A checks (the
+///   integer types, DATE, DATETIME, TIMESTAMP and TIME): each cell is a tag and
+///   one 64-bit word. The word holds a row v2 payload's validated value, an
+///   integer word, or a datum of at most [`INLINE_MAX`] bytes as is. A longer
+///   datum goes to the arena, and the word holds its place there.
+/// - The variable layout, for every other slot: a tag, the end of the cell and
+///   the stored bytes.
+///
+/// A page's first cell admits every buffer of the layout for the page's
+/// rows in one all-or-nothing reservation: the tags and words, or the tags,
+/// ends and native's estimate of the bytes ([`CELL_ESTIMATE`] per row).
+/// The arena is admitted once, at the first cell of the page that needs it,
+/// at the same estimate. A cell never admits, except variable bytes or an
+/// arena beyond the estimate, which grow by doubling as native's raw
+/// column's data does.
 pub(crate) struct Staged {
     tags: HostVec<u8>,
-    /// The end of each cell in `bytes`.
+    /// Variable layout: the end of each cell in `bytes`.
     ends: HostVec<u64>,
+    /// Word layout: each cell's word, little-endian.
+    words: HostVec<[u8; 8]>,
+    /// Variable layout: the stored bytes of the cells. Word layout: the
+    /// arena of the datums a word cannot hold.
     bytes: HostVec<u8>,
     /// The column's default value datum, for its `DEFAULT` cells.
     default: Vec<u8>,
     /// The rows of the page, reserved at its first cell.
     rows: usize,
+    /// The word layout, not the variable one.
+    word: bool,
+    memory: HostMemory,
+}
+
+fn install<T>(vec: &mut HostVec<T>, growth: Option<HostVecGrowth>) {
+    if let Some(growth) = growth {
+        vec.commit_growth(growth);
+    }
+}
+
+fn estimate(rows: usize) -> Result<usize> {
+    rows.checked_mul(CELL_ESTIMATE)
+        .ok_or_else(|| memory_error(MemoryError::InvalidLayout))
 }
 
 impl Staged {
-    fn new(memory: &HostMemory) -> Self {
+    fn new(memory: &HostMemory, word: bool) -> Self {
         Self {
             tags: HostVec::new(memory.clone(), STAGING, 0),
             ends: HostVec::new(memory.clone(), STAGING, 0),
+            words: HostVec::new(memory.clone(), STAGING, 0),
             bytes: HostVec::new(memory.clone(), STAGING, 0),
             default: Vec::new(),
             rows: 0,
+            word,
+            memory: memory.clone(),
         }
+    }
+
+    /// An empty column of the same layout.
+    fn fresh(&self) -> Self {
+        Self::new(&self.memory, self.word)
     }
 
     fn begin(&mut self, rows: usize) {
         self.tags.truncate(0);
         self.ends.truncate(0);
+        self.words.truncate(0);
         self.bytes.truncate(0);
         self.rows = rows;
     }
@@ -535,12 +611,51 @@ impl Staged {
         self.tags.len()
     }
 
+    /// Admit the page's buffers at its first cell, all or nothing: a refused
+    /// buffer drops the others' growth, and every buffer keeps its backing.
     #[inline]
-    fn push(&mut self, tag: u8, data: &[u8]) -> Result<()> {
+    fn begin_cell(&mut self) -> Result<()> {
         if self.tags.is_empty() {
-            self.tags.try_reserve(self.rows).map_err(memory_error)?;
-            self.ends.try_reserve(self.rows).map_err(memory_error)?;
+            self.reserve_page()?;
         }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn reserve_page(&mut self) -> Result<()> {
+        let rows = self.rows;
+        let memory = &self.memory;
+        let tags = self
+            .tags
+            .try_stage_reserve(rows, memory)
+            .map_err(memory_error)?;
+        if self.word {
+            let words = self
+                .words
+                .try_stage_reserve(rows, memory)
+                .map_err(memory_error)?;
+            install(&mut self.tags, tags);
+            install(&mut self.words, words);
+        } else {
+            let ends = self
+                .ends
+                .try_stage_reserve(rows, memory)
+                .map_err(memory_error)?;
+            let bytes = self
+                .bytes
+                .try_stage_reserve(estimate(rows)?, memory)
+                .map_err(memory_error)?;
+            install(&mut self.tags, tags);
+            install(&mut self.ends, ends);
+            install(&mut self.bytes, bytes);
+        }
+        Ok(())
+    }
+
+    /// A cell of the variable layout.
+    #[inline]
+    fn push_bytes(&mut self, tag: u8, data: &[u8]) -> Result<()> {
+        self.begin_cell()?;
         self.bytes
             .try_extend_from_slice(data)
             .map_err(memory_error)?;
@@ -550,15 +665,103 @@ impl Staged {
         self.tags.try_push(tag).map_err(memory_error)
     }
 
+    /// A cell of the word layout, once the page is admitted.
+    #[inline]
+    fn push_word(&mut self, tag: u8, word: [u8; 8]) -> Result<()> {
+        self.words.try_push(word).map_err(memory_error)?;
+        self.tags.try_push(tag).map_err(memory_error)
+    }
+
+    /// A row v2 payload, with the word its check returned.
+    #[inline]
+    fn push_v2(&mut self, word: Option<i64>, payload: &[u8]) -> Result<()> {
+        debug_assert_eq!(word.is_some(), self.word);
+        match word {
+            Some(word) => {
+                self.begin_cell()?;
+                // A checked payload is 1, 2, 4 or 8 bytes wide.
+                let width = (payload.len().trailing_zeros() as u8) << 4;
+                self.push_word(WORD | width, word.to_le_bytes())
+            }
+            None => self.push_bytes(V2, payload),
+        }
+    }
+
+    #[inline]
+    fn push_datum(&mut self, datum: &[u8]) -> Result<()> {
+        if !self.word {
+            return self.push_bytes(DATUM, datum);
+        }
+        self.begin_cell()?;
+        if datum.len() <= INLINE_MAX {
+            let mut word = [0; 8];
+            word[..datum.len()].copy_from_slice(datum);
+            return self.push_word(INLINE | ((datum.len() as u8) << 4), word);
+        }
+        self.push_arena(datum)
+    }
+
+    /// A datum of the word layout longer than a word holds.
+    fn push_arena(&mut self, datum: &[u8]) -> Result<()> {
+        if self.bytes.is_empty() {
+            self.bytes
+                .try_reserve(estimate(self.rows)?)
+                .map_err(memory_error)?;
+        }
+        let start = self.bytes.len() as u64;
+        let reference = if (datum.len() as u64) < LONG {
+            (start << 16) | datum.len() as u64
+        } else {
+            self.bytes
+                .try_extend_from_slice(&(datum.len() as u64).to_le_bytes())
+                .map_err(memory_error)?;
+            (start << 16) | LONG
+        };
+        self.bytes
+            .try_extend_from_slice(datum)
+            .map_err(memory_error)?;
+        self.push_word(DATUM, reference.to_le_bytes())
+    }
+
+    /// A cell without stored bytes: NULL, or the column's default.
+    #[inline]
+    fn push_empty(&mut self, tag: u8) -> Result<()> {
+        if !self.word {
+            return self.push_bytes(tag, &[]);
+        }
+        self.begin_cell()?;
+        self.push_word(tag, [0; 8])
+    }
+
+    #[inline]
+    fn push_int(&mut self, word: i64) -> Result<()> {
+        if !self.word {
+            return self.push_bytes(INT, &word.to_le_bytes());
+        }
+        self.begin_cell()?;
+        self.push_word(INT, word.to_le_bytes())
+    }
+
+    fn has_default(&self) -> bool {
+        self.tags.iter().any(|&tag| tag & KIND == DEFAULT)
+    }
+
     fn pop(&mut self) {
-        if self.tags.pop().is_some() {
+        let Some(tag) = self.tags.pop() else { return };
+        if self.word {
+            let word = self.words.pop();
+            if let (DATUM, Some(word)) = (tag & KIND, word) {
+                self.bytes
+                    .truncate((u64::from_le_bytes(word) >> 16) as usize);
+            }
+        } else {
             self.ends.pop();
             let end = self.ends.last().map_or(0, |&end| end as usize);
             self.bytes.truncate(end);
         }
     }
 
-    /// The byte range of cell `row` in the staged bytes.
+    /// The byte range of cell `row` in the staged bytes (variable layout).
     #[inline]
     fn span(&self, row: usize) -> (usize, usize) {
         let start = if row == 0 {
@@ -569,15 +772,47 @@ impl Staged {
         (start, self.ends[row] as usize)
     }
 
+    /// The byte range in the arena of the datum a word refers to.
+    fn arena_span(&self, word: [u8; 8]) -> (usize, usize) {
+        let reference = u64::from_le_bytes(word);
+        let start = (reference >> 16) as usize;
+        match reference & LONG {
+            LONG => {
+                let len = self
+                    .bytes
+                    .get(start..start + 8)
+                    .and_then(|len| len.try_into().ok())
+                    .map_or(0, u64::from_le_bytes) as usize;
+                (start + 8, start + 8 + len)
+            }
+            len => (start, start + len as usize),
+        }
+    }
+
     fn bytes(&self, start: usize, end: usize) -> &[u8] {
         &self.bytes[start..end]
     }
 
     #[inline]
     pub(crate) fn source(&self, row: usize) -> Source<'_> {
+        let tag = self.tags[row];
+        if self.word {
+            let word = &self.words[row];
+            return match tag & KIND {
+                WORD => Source::Word(i64::from_le_bytes(*word)),
+                INT => Source::Int(i64::from_le_bytes(*word)),
+                INLINE => Source::Datum(&word[..usize::from((tag >> 4) & 7)]),
+                DATUM => {
+                    let (start, end) = self.arena_span(*word);
+                    Source::Datum(&self.bytes[start..end])
+                }
+                DEFAULT => Source::Datum(&self.default),
+                _ => Source::Null,
+            };
+        }
         let (start, end) = self.span(row);
         let bytes = &self.bytes[start..end];
-        match self.tags[row] {
+        match tag & KIND {
             V2 => Source::V2(bytes),
             DATUM => Source::Datum(bytes),
             DEFAULT => Source::Datum(&self.default),
@@ -586,10 +821,33 @@ impl Staged {
         }
     }
 
+    /// The bytes storage held for cell `row`, as the `in` receipt counts
+    /// them: a row v2 payload's width, 8 for an integer word, a datum's
+    /// length, and nothing for NULL and the default.
+    #[cfg(any(test, feature = "testexport"))]
+    fn stored_len(&self, row: usize) -> usize {
+        if !self.word {
+            let (start, end) = self.span(row);
+            return end - start;
+        }
+        let tag = self.tags[row];
+        match tag & KIND {
+            WORD => 1 << ((tag >> 4) & 3),
+            INT => 8,
+            INLINE => usize::from((tag >> 4) & 7),
+            DATUM => {
+                let (start, end) = self.arena_span(self.words[row]);
+                end - start
+            }
+            _ => 0,
+        }
+    }
+
     /// Append the datum native's raw column holds for cell `row`, as its
     /// TypeDefault encoder writes it: a row v2 payload through
-    /// `write_v2_as_datum`, a datum as stored, NULL as `NIL_FLAG`, and an
-    /// integer word as a decoded integer column writes it.
+    /// `write_v2_as_datum` (from its validated word through
+    /// `write_v2_word_as_datum`), a datum as stored, NULL as `NIL_FLAG`, and
+    /// an integer word as a decoded integer column writes it.
     pub(crate) fn write_datum(
         &self,
         row: usize,
@@ -598,6 +856,7 @@ impl Staged {
     ) -> Result<()> {
         match self.source(row) {
             Source::V2(payload) => out.write_v2_as_datum(payload, native)?,
+            Source::Word(word) => out.write_v2_word_as_datum(word, native)?,
             Source::Datum(datum) => out.extend_from_slice(datum),
             Source::Null => out.extend_from_slice(datum::DATUM_DATA_NULL),
             Source::Int(word) => {
@@ -685,7 +944,7 @@ impl ArrowSink for ScanSink {
                     .map(|target| {
                         target.as_ref().map(|target| Slot {
                             target: target.clone(),
-                            staged: Staged::new(memory),
+                            staged: Staged::new(memory, target.check.is_word()),
                         })
                     })
                     .collect(),
@@ -701,54 +960,56 @@ impl ArrowSink for ScanSink {
     #[inline]
     fn push_v2(&mut self, slot: usize, payload: &[u8]) -> Result<()> {
         let slot = self.slot(slot)?;
-        slot.target.check.validate(payload)?;
-        slot.staged.push(V2, payload)
+        let word = slot.target.check.word(payload)?;
+        slot.staged.push_v2(word, payload)
     }
 
     #[inline]
     fn push_datum(&mut self, slot: usize, datum: &[u8]) -> Result<()> {
-        self.slot(slot)?.staged.push(DATUM, datum)
+        self.slot(slot)?.staged.push_datum(datum)
     }
 
     #[inline]
     fn push_default(&mut self, slot: usize, datum: &[u8]) -> Result<()> {
         let staged = &mut self.slot(slot)?.staged;
         if staged.default.as_slice() == datum {
-            return staged.push(DEFAULT, &[]);
+            return staged.push_empty(DEFAULT);
         }
         // A scan's column has one default. A different one, while cells of
         // this page still read the old, keeps its own bytes.
-        if staged.tags.contains(&DEFAULT) {
-            return staged.push(DATUM, datum);
+        if staged.has_default() {
+            return staged.push_datum(datum);
         }
         staged.default = datum.to_vec();
-        staged.push(DEFAULT, &[])
+        staged.push_empty(DEFAULT)
     }
 
     #[inline]
     fn push_null(&mut self, slot: usize) -> Result<()> {
-        self.slot(slot)?.staged.push(NULL, &[])
+        self.slot(slot)?.staged.push_empty(NULL)
     }
 
     #[inline]
     fn push_int(&mut self, slot: usize, word: i64) -> Result<()> {
-        self.slot(slot)?.staged.push(INT, &word.to_le_bytes())
+        self.slot(slot)?.staged.push_int(word)
     }
 
     fn last_datum(&self, slot: usize) -> Option<&[u8]> {
         let staged = &self.slots.as_ref()?.get(slot)?.as_ref()?.staged;
         let row = staged.len().checked_sub(1)?;
         match staged.source(row) {
-            Source::Datum(datum) if staged.tags[row] == DATUM => Some(datum),
+            Source::Datum(datum) if matches!(staged.tags[row] & KIND, DATUM | INLINE) => {
+                Some(datum)
+            }
             _ => None,
         }
     }
 
     fn restore_last(&mut self, slot: usize, payload: &[u8]) -> Result<()> {
         let slot = self.slot(slot)?;
-        slot.target.check.validate(payload)?;
+        let word = slot.target.check.word(payload)?;
         slot.staged.pop();
-        slot.staged.push(V2, payload)
+        slot.staged.push_v2(word, payload)
     }
 
     fn fill_placeholders(&self, columns: &mut LazyBatchColumnVec, rows: usize) {
@@ -767,10 +1028,10 @@ impl ArrowSink for ScanSink {
         let stored: Vec<_> = pending
             .iter_mut()
             .map(|slot| match slot {
-                Some(slot) if slot.target.decode.is_none() => Some(Arc::new(std::mem::replace(
-                    &mut slot.staged,
-                    Staged::new(&self.memory),
-                ))),
+                Some(slot) if slot.target.decode.is_none() => {
+                    let fresh = slot.staged.fresh();
+                    Some(Arc::new(std::mem::replace(&mut slot.staged, fresh)))
+                }
                 _ => None,
             })
             .collect();
@@ -870,7 +1131,7 @@ impl Demand {
             return Err(other_err!("TiForth scan: incomplete column {}", index));
         }
         // Reuse the admitted tag buffer for the bitmap. The high bit is
-        // free in all five staging tags. Visits can repeat or run backwards.
+        // free in every staging tag. Visits can repeat or run backwards.
         const LIVE: u8 = 0x80;
         for &row in active {
             if row >= rows {
@@ -887,8 +1148,7 @@ impl Demand {
                 slot.staged.tags[row] &= !LIVE;
                 #[cfg(any(test, feature = "testexport"))]
                 {
-                    let (start, end) = slot.staged.span(row);
-                    bytes += (end - start) as u64;
+                    bytes += slot.staged.stored_len(row) as u64;
                 }
                 #[cfg(test)]
                 if self.capture.is_some() {

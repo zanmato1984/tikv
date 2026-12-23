@@ -1,14 +1,14 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 //! Read native unary batches at the TiKV runner's encoder boundary.
-use ::tiforth_memory::ScalarLayout;
+use ::tiforth_memory::{BitmapLayout, ScalarLayout};
 use tikv_util::memory::OwnedAllocated;
 
 use super::*;
 
 /// The scan decodes the LOCATE inputs (`tiforth_scan`): a quota that
-/// admits less than two input copies refuses one of the scan's blocks, and
-/// every admitted block comes back.
+/// admits the scan's staging and the needle's blocks refuses the haystack's
+/// first block, and every admitted block comes back.
 #[test]
 fn dual_locate_refunds_first_input_when_second_is_denied() {
     const ORIGIN_CANARY: usize = 501;
@@ -22,27 +22,69 @@ fn dual_locate_refunds_first_input_when_second_is_denied() {
     root.set_executor_id(name.into());
     let scanned = case.scan_rows();
     assert_eq!(scanned, input["rows"]);
+    // The request pulls one page of all rows, so the scan stages pages of
+    // that capacity.
+    let rows = case.input.len();
 
-    let [needle, haystack] = [0, 1].map(|slot| {
-        let offsets = (case.input.len() + 1) * size_of::<i32>();
-        let mut payload = 0;
-        let mut has_null = false;
-        for row in &case.input {
-            match &row[slot] {
-                Datum::Bytes(bytes) => payload += bytes.len(),
-                Datum::Null => has_null = true,
-                other => panic!("expected VARBINARY input, got {other:?}"),
-            }
-        }
-        let validity = if has_null {
-            case.input.len().div_ceil(8)
-        } else {
-            0
-        };
-        ScalarLayout::<u8>::try_new(offsets + payload + validity, 0)
+    // Phase A admits each claimed column at its first cell
+    // (`tiforth_scan::Staged::reserve_page`): tags (1 B) and words (8 B) per
+    // row for the MEDIUMINT start, whose v1 datums fit in the word; tags,
+    // ends (8 B) and the 11 B estimate per row for each VARBINARY.
+    let words: Vec<bool> = scan_fields(&case.dag)
+        .iter()
+        .map(|f| {
+            [
+                FieldTypeTp::Tiny,
+                FieldTypeTp::Short,
+                FieldTypeTp::Int24,
+                FieldTypeTp::Long,
+                FieldTypeTp::LongLong,
+                FieldTypeTp::Date,
+                FieldTypeTp::DateTime,
+                FieldTypeTp::Timestamp,
+                FieldTypeTp::Duration,
+            ]
+            .iter()
+            .any(|&tp| f.get_tp() == tp as i32)
+        })
+        .collect();
+    assert_eq!(words, [false, false, true]);
+    let staging: usize = words
+        .iter()
+        .map(|&word| if word { 9 * rows } else { 20 * rows })
+        .sum();
+    // Phase B builds a bound VARBINARY input as offsets, then validity when
+    // a cell is NULL, then payload (`tiforth_scan::decode::VarColumn::build`),
+    // each its own Arrow-aligned block.
+    let offsets = ScalarLayout::<i32>::try_new(rows + 1, 0)
+        .unwrap()
+        .retained_layout();
+    // The needle (slot 0) is the first input LOCATE imports. It has a NULL,
+    // so it takes all three blocks before the haystack's offsets.
+    let has_null = |slot: usize| {
+        case.input
+            .iter()
+            .any(|row| matches!(row[slot], Datum::Null))
+    };
+    assert!(has_null(0) && !has_null(1));
+    let payload: usize = case
+        .input
+        .iter()
+        .map(|row| match &row[0] {
+            Datum::Bytes(bytes) => bytes.len(),
+            Datum::Null => 0,
+            other => panic!("expected VARBINARY input, got {other:?}"),
+        })
+        .sum();
+    let needle = offsets.charge()
+        + BitmapLayout::try_new(rows, 0)
             .unwrap()
             .retained_layout()
-    });
+            .charge()
+        + ScalarLayout::<u8>::try_new(payload, 0)
+            .unwrap()
+            .retained_layout()
+            .charge();
 
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let unrelated = Arc::new(MemoryQuota::new(1024));
@@ -57,7 +99,9 @@ fn dual_locate_refunds_first_input_when_second_is_denied() {
     assert!(native["error"].is_null());
     assert_eq!(quota.in_use(), ORIGIN_CANARY);
 
-    let cap = ORIGIN_CANARY + needle.charge() + haystack.charge() - 1;
+    // Room for the staging and the whole needle, but not for the haystack's
+    // offsets: the second input's first block is refused.
+    let cap = ORIGIN_CANARY + staging + needle + offsets.charge() - 1;
     quota.set_capacity(cap);
     let (denial, error, before_close) = {
         let watch = observe(name);
@@ -92,8 +136,20 @@ fn dual_locate_refunds_first_input_when_second_is_denied() {
 
         let denial = memory.denial().expect("a scan block rejected by TiKV");
         assert_eq!(denial.site, crate::tiforth_scan::OFFSETS);
+        assert_eq!(denial.layout, offsets);
         assert_eq!(denial.attempts, 1);
-        assert!(denial.in_use >= ORIGIN_CANARY);
+        // The staging and the first input were admitted before the refusal.
+        assert_eq!(
+            memory.grants(crate::tiforth_scan::STAGING),
+            words
+                .iter()
+                .map(|&word| if word { 2 } else { 3 })
+                .sum::<usize>()
+        );
+        assert_eq!(memory.grants(crate::tiforth_scan::OFFSETS), 1);
+        assert_eq!(memory.grants(crate::tiforth_scan::VALIDITY), 1);
+        assert_eq!(memory.grants(crate::tiforth_scan::PAYLOAD), 1);
+        assert!(denial.in_use >= ORIGIN_CANARY + staging + needle);
         assert!(denial.in_use <= cap);
         assert!(denial.in_use + denial.layout.charge() > cap);
 
@@ -140,7 +196,7 @@ fn dual_locate_refunds_first_input_when_second_is_denied() {
         "{}",
         json!({
             "case": case.id, "scanned": scanned, "dag_hex": native["dag_hex"],
-            "cap": cap, "first_input_charge": needle.charge(), "second_input_charge": denial.layout.charge(),
+            "cap": cap, "staging_charge": staging, "first_input_charge": needle, "second_input_charge": denial.layout.charge(),
             "denied_site": [denial.site.version(), denial.site.site()], "denial_attempts": denial.attempts, "at_denial": denial.in_use,
             "origin_before_close": before_close, "unrelated_canary": OTHER_CANARY, "error": error,
             "native_rows": native["rows"], "recovered_rows": recovered["rows"],

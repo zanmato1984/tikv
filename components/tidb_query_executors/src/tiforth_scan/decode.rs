@@ -5,6 +5,8 @@
 //! Each cell goes through the decoder native's consumers use on the datum
 //! the native column holds: `decode_*_datum` for a datum, and for a row v2
 //! payload the payload reader that datum reaches after `write_v2_as_datum`.
+//! A row v2 integer, date or time payload arrives as the word phase A
+//! decoded when it checked the payload; it is not decoded again.
 //! The decoded value is then laid out as the stage-side import laid it out
 //! (`tiforth_projection::resolved::TypedInputs::arrays`).
 
@@ -31,7 +33,6 @@ use tidb_query_datatype::{
             decode_vector_float32_datum,
         },
         mysql::{Decimal, Duration, JsonDecoder, VectorFloat32Decoder, VectorFloat32Encoder},
-        row::v2::{decode_v2_i64, decode_v2_int_word, decode_v2_u64},
     },
     expr::EvalContext,
 };
@@ -87,6 +88,14 @@ pub(crate) const OTHER_CLASS: u8 = 0xff;
 fn not_stored(native: &FieldType) -> Error {
     other_err!(
         "TiForth scan: field type {} holds no integer word",
+        native.get_tp()
+    )
+}
+
+/// A word slot stages a row v2 payload as its validated word.
+fn unstaged(native: &FieldType) -> Error {
+    other_err!(
+        "TiForth scan: a row v2 payload of field type {} was not staged as its word",
         native.get_tp()
     )
 }
@@ -159,15 +168,16 @@ pub(super) fn column(
                 .map_err(memory_error)?;
             let fixed = fixed::<u64>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
                 let time = match staged.source(row) {
-                    Source::V2(payload) => {
+                    Source::Word(word) => {
                         // Native writes UINT_FLAG and the packed word, then
                         // reads it back with the field's type and fsp.
-                        let packed = decode_v2_u64(payload)?.to_be_bytes();
+                        let packed = (word as u64).to_be_bytes();
                         let mut payload: &[u8] = &packed;
                         Some(payload.read_datum_payload_datetime_int(ctx, native)?)
                     }
                     Source::Datum(datum) => decode_date_time_datum(datum, native, ctx)?,
                     Source::Null => None,
+                    Source::V2(_) => return Err(unstaged(native)),
                     Source::Int(_) => return Err(not_stored(native)),
                 };
                 let Some(time) = time else { return Ok(None) };
@@ -189,10 +199,9 @@ pub(super) fn column(
             let fsp = native.as_accessor().decimal() as i8;
             let fixed = fixed::<i64>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
                 let duration = match staged.source(row) {
-                    Source::V2(payload) => {
+                    Source::Word(nanos) => {
                         // Native writes DURATION_FLAG and the nanoseconds,
                         // then reads them with the field's fsp.
-                        let nanos = decode_v2_i64(payload)?;
                         Some(Duration::from_nanos(nanos, fsp).map_err(|_| {
                             datatype_codec::Error::InvalidDataType(
                                 "Failed to decode datum payload as duration".to_owned(),
@@ -201,6 +210,7 @@ pub(super) fn column(
                     }
                     Source::Datum(datum) => decode_duration_datum(datum, native)?,
                     Source::Null => None,
+                    Source::V2(_) => return Err(unstaged(native)),
                     Source::Int(_) => return Err(not_stored(native)),
                 };
                 Ok(duration.map(|duration| duration.to_nanos()))
@@ -314,14 +324,14 @@ fn ints<T: IntegerWord>(
 ) -> Result<(Pending, Option<(usize, Error)>)> {
     let fixed = fixed::<T::Native>(limit, INT_VALUES, INT_VALIDITY, memory, |row| {
         let word = match staged.source(row) {
-            // `write_v2_as_datum` and `decode_int_datum` in one step.
-            Source::V2(payload) => match decode_v2_int_word(payload, native) {
-                Some(word) => Some(word?),
-                None => return Err(not_stored(native)),
-            },
+            // `write_v2_as_datum` and `decode_int_datum` in one step: the
+            // word, sign-extended or reinterpreted as the declaration's
+            // signedness reads its payload (`decode_v2_int_word`).
+            Source::Word(word) => Some(word),
             Source::Datum(datum) => decode_int_datum(datum)?,
             Source::Null => None,
             Source::Int(word) => Some(word),
+            Source::V2(_) => return Err(unstaged(native)),
         };
         match (word, range) {
             // Never narrow a word the declaration cannot hold.
@@ -347,7 +357,7 @@ fn real(native: &FieldType, source: Source<'_>) -> Result<Option<Real>> {
         }
         Source::Datum(datum) => decode_real_datum(datum, native)?,
         Source::Null => None,
-        Source::Int(_) => return Err(not_stored(native)),
+        Source::Int(_) | Source::Word(_) => return Err(not_stored(native)),
     })
 }
 
@@ -360,7 +370,7 @@ fn decimal(native: &FieldType, source: Source<'_>) -> Result<Option<Decimal>> {
         }
         Source::Datum(datum) => decode_decimal_datum(datum)?,
         Source::Null => None,
-        Source::Int(_) => return Err(not_stored(native)),
+        Source::Int(_) | Source::Word(_) => return Err(not_stored(native)),
     })
 }
 
@@ -468,7 +478,7 @@ fn cell(
 ) -> Result<VarCell> {
     Ok(match (kind, source) {
         (_, Source::Null) => VarCell::Null,
-        (_, Source::Int(_)) => return Err(not_stored(native)),
+        (_, Source::Int(_) | Source::Word(_)) => return Err(not_stored(native)),
         // Compact bytes of the payload, read back whole.
         (VarKind::Bytes, Source::V2(payload)) => VarCell::Staged {
             code: None,
@@ -557,7 +567,7 @@ fn class(source: Source<'_>) -> u8 {
         Source::Datum([datum::COMPACT_BYTES_FLAG, body @ ..]) if compact(body) => {
             datum::COMPACT_BYTES_FLAG
         }
-        Source::Datum(_) | Source::Int(_) => OTHER_CLASS,
+        Source::Datum(_) | Source::Int(_) | Source::Word(_) => OTHER_CLASS,
     }
 }
 

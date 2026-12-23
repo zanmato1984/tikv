@@ -1020,3 +1020,194 @@ fn integer_selection_does_not_bind_an_unused_zone() {
         assert_eq!(routes[1]["engine"], "tiforth");
     }
 }
+
+/// F3's page of `C` rows: the runner's first scan batch.
+const C: usize = 32;
+
+/// A handle, a BIGINT, a DATETIME and a short VARCHAR. Odd rows are v1, so
+/// each page holds 9-byte DATETIME datums (its arena) and small BIGINT
+/// datums (held in their words); no VARCHAR cell exceeds 11 bytes.
+fn staging_fields() -> Vec<FieldType> {
+    let none = FieldTypeFlag::empty();
+    let pk = FieldTypeFlag::from_bits_truncate(2) | FieldTypeFlag::NOT_NULL;
+    vec![
+        field(FieldTypeTp::LongLong, 20, 0, pk),
+        field(FieldTypeTp::LongLong, 20, 0, none),
+        field(FieldTypeTp::DateTime, 26, 6, none),
+        field(FieldTypeTp::VarChar, 20, 0, none),
+    ]
+}
+
+fn staging_value(i: i64, slot: usize) -> Datum {
+    match slot {
+        HANDLE => Datum::I64(handle(i)),
+        1 => Datum::I64(i * 37 - 500),
+        2 => Datum::Time(
+            Time::parse_datetime(
+                &mut EvalContext::default(),
+                &format!("2023-03-{:02} 10:{:02}:00.5", 1 + i % 28, i % 60),
+                6,
+                true,
+            )
+            .unwrap(),
+        ),
+        _ => Datum::Bytes(format!("s{i}").into_bytes()),
+    }
+}
+
+/// `rows` rows of `fields`, odd rows v1 and even rows v2. Row `corrupt`
+/// holds a three-byte payload in its column 1, a TINYINT.
+fn staging_entries(
+    fields: &[FieldType],
+    rows: i64,
+    corrupt: Option<i64>,
+    value: impl Fn(i64, usize) -> Datum,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut ctx = EvalContext::default();
+    (0..rows)
+        .map(|i| {
+            let slots: Vec<usize> = (1..fields.len()).collect();
+            let row = if Some(i) == corrupt {
+                vec![
+                    0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, 0x01, 0x02, 0x03,
+                ]
+            } else if i % 2 == 1 {
+                let ids: Vec<i64> = slots.iter().map(|&slot| slot as i64 + 1).collect();
+                let values = slots.iter().map(|&slot| value(i, slot)).collect();
+                table::encode_row(&mut ctx, values, &ids).unwrap()
+            } else {
+                let columns = slots
+                    .iter()
+                    .map(|&slot| {
+                        let value = scalar(value(i, slot));
+                        Column::new_with_ft(slot as i64 + 1, fields[slot].clone(), value)
+                    })
+                    .collect();
+                let mut row = vec![];
+                row.write_row(&mut ctx, columns).unwrap();
+                row
+            };
+            (table::encode_row_key(TABLE, handle(i)), row)
+        })
+        .collect()
+}
+
+/// A Selection at the root over every slot: slot 1 is decoded, the others
+/// are only encoded.
+fn staging_request(fields: &[FieldType]) -> DagRequest {
+    dag(
+        vec![
+            scan(fields),
+            selection(vec![not_null(ScalarFuncSig::IntIsNull, 1, fields)]),
+        ],
+        (0..fields.len() as u32).collect(),
+        EncodeType::TypeChunk,
+    )
+}
+
+/// TR-1: each claimed column of a page takes its admissions once: tags and
+/// words for a word column (the handle, the BIGINT, the DATETIME, whose v1
+/// datums add the arena), tags, ends and bytes for the VARCHAR. A page with
+/// no rows admits nothing; each page whose capacity grows admits again.
+#[test]
+fn scan_pages_admit_each_column_once() {
+    let fields = staging_fields();
+    let request = staging_request(&fields);
+    let per_page = 2 * 3 + 1 + 3;
+    // 32 rows fill the first batch; the next, empty, page admits nothing.
+    let entries = staging_entries(&fields, C as i64, None, staging_value);
+    let outcome = both(&request, &entries, table_range(), None);
+    assert_eq!(outcome.grants.grants(STAGING), per_page);
+    // 64 rows: pages of 32 and 64 rows' capacity.
+    let entries = staging_entries(&fields, 2 * C as i64, None, staging_value);
+    let outcome = both(&request, &entries, table_range(), None);
+    assert_eq!(outcome.grants.grants(STAGING), 2 * per_page);
+}
+
+/// TR-2: a refused staging admission is one of a page's reservations: its
+/// tags, its words or ends, or its arena or bytes at 11 bytes a row, never
+/// a growth step. The request fails with 8001 and every grant comes back.
+#[test]
+fn scan_quota_refusals_are_page_reservations() {
+    let fields = staging_fields();
+    let request = staging_request(&fields);
+    let entries = staging_entries(&fields, C as i64, None, staging_value);
+    let mut sizes = std::collections::BTreeSet::new();
+    for capacity in (0..=16 << 10).step_by(4) {
+        let quota = Arc::new(MemoryQuota::new(capacity));
+        let grants = observe_first_page(&quota);
+        let pages = pages(
+            &request,
+            &entries,
+            table_range(),
+            None,
+            Some(quota.clone()),
+            None,
+        );
+        assert_eq!(quota.in_use(), 0, "{capacity}");
+        let Some(error) = pages.last().unwrap().error.clone() else {
+            continue;
+        };
+        assert!(error.starts_with("8001: "), "{capacity}: {error}");
+        let denial = grants.denial().expect("a refusal");
+        if denial.site == STAGING {
+            let size = denial.layout.layout().size();
+            assert!([C, 8 * C, 11 * C].contains(&size), "{capacity}: {size}");
+            sizes.insert(size);
+        }
+    }
+    assert_eq!(sizes.into_iter().collect::<Vec<_>>(), [C, 8 * C, 11 * C]);
+}
+
+/// TR-3 (F3's precedence): a page whose TINYINT payload at row 5 has an
+/// invalid width. A quota that admits the page's reservations reports the
+/// scan's error, as native does; one that refuses them refuses at the
+/// page's first cell, before row 5, and reports 8001. No refusal is a
+/// growth step between them.
+#[test]
+fn page_reservation_refusal_precedes_a_later_scan_error() {
+    const WIDTH: &str = "Failed to decode row v2 data as i64";
+    let pk = FieldTypeFlag::from_bits_truncate(2) | FieldTypeFlag::NOT_NULL;
+    let fields = vec![
+        field(FieldTypeTp::LongLong, 20, 0, pk),
+        field(FieldTypeTp::Tiny, 4, 0, FieldTypeFlag::empty()),
+    ];
+    let request = staging_request(&fields);
+    let entries = staging_entries(&fields, C as i64, Some(5), |i, slot| match slot {
+        HANDLE => Datum::I64(handle(i)),
+        _ => Datum::I64(i % 100),
+    });
+    let native = pages(&request, &entries, table_range(), None, None, None);
+    let quota = Some(Arc::new(MemoryQuota::new(64 << 20)));
+    let tiforth = pages(&request, &entries, table_range(), None, quota, None);
+    assert_eq!(tiforth, native);
+    let error = native.last().unwrap().error.clone().unwrap();
+    assert!(error.contains(WIDTH), "{error}");
+    let (mut refused, mut scanned) = (false, false);
+    for capacity in (0..=32 << 10).step_by(8) {
+        let quota = Arc::new(MemoryQuota::new(capacity));
+        let grants = observe_first_page(&quota);
+        let pages = pages(
+            &request,
+            &entries,
+            table_range(),
+            None,
+            Some(quota.clone()),
+            None,
+        );
+        assert_eq!(quota.in_use(), 0, "{capacity}");
+        let error = pages.last().unwrap().error.clone().expect("row 5 fails");
+        if error.contains(WIDTH) {
+            scanned = true;
+            continue;
+        }
+        assert!(error.starts_with("8001: "), "{capacity}: {error}");
+        let denial = grants.denial().expect("a refusal");
+        if denial.site == STAGING {
+            let size = denial.layout.layout().size();
+            assert!([C, 8 * C].contains(&size), "{capacity}: {size}");
+            refused = true;
+        }
+    }
+    assert!(refused && scanned);
+}

@@ -7,9 +7,13 @@
 //! stage-side import of a column reference (`TypedInputs::arrays`) over a
 //! raw TiKV column. A decode error is the import's.
 
-use std::str::FromStr;
+use std::{
+    str::FromStr,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
-use arrow_array::{Array, BinaryArray};
+use ::tiforth_memory::{HostAllocator, HostBlock, RetainedLayout};
+use arrow_array::{Array, BinaryArray, Int64Array};
 use tidb_query_datatype::{
     FieldTypeFlag,
     codec::{
@@ -27,6 +31,15 @@ use tipb::{Expr, ExprType};
 
 use super::*;
 use crate::tiforth_direct::Claims;
+
+thread_local! {
+    /// The row v2 words this thread's checks decoded (`V2Check::word`).
+    pub(super) static V2_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn decodes() -> usize {
+    V2_DECODES.with(|n| n.get())
+}
 
 #[derive(Clone, Debug)]
 enum Cell {
@@ -141,17 +154,7 @@ fn scanned(
         root: false,
     });
     let mut sink = handle.sink(memory, None).with_part_limit(part_limit);
-    sink.begin_page(cells.len());
-    for cell in cells {
-        let pushed = match cell {
-            Cell::V2(payload) => sink.push_v2(0, payload),
-            Cell::Datum(datum) => sink.push_datum(0, datum),
-            Cell::Default(datum) => sink.push_default(0, datum),
-            Cell::Null => sink.push_null(0),
-            Cell::Int(word) => sink.push_int(0, *word),
-        };
-        pushed.map_err(|e| e.to_string())?;
-    }
+    stage(&mut sink, cells.len(), cells).map_err(|(_, error)| error)?;
     let mut ctx = EvalContext::new(config.clone());
     // Inspect the codec prefix directly. A bound reader rejects this
     // entire input batch if any requested value fails to decode.
@@ -181,6 +184,31 @@ fn scanned(
     );
     let failure = failure.map(|(row, error)| (row, error.to_string()));
     Ok((page, failure))
+}
+
+/// Stage one cell into slot 0.
+fn push(sink: &mut ScanSink, cell: &Cell) -> Result<()> {
+    match cell {
+        Cell::V2(payload) => sink.push_v2(0, payload),
+        Cell::Datum(datum) => sink.push_datum(0, datum),
+        Cell::Default(datum) => sink.push_default(0, datum),
+        Cell::Null => sink.push_null(0),
+        Cell::Int(word) => sink.push_int(0, *word),
+    }
+}
+
+/// Stage `cells` as a page of `capacity` rows. A failure is the push that
+/// failed and its error.
+fn stage(
+    sink: &mut ScanSink,
+    capacity: usize,
+    cells: &[Cell],
+) -> std::result::Result<(), (usize, String)> {
+    sink.begin_page(capacity);
+    for (index, cell) in cells.iter().enumerate() {
+        push(sink, cell).map_err(|e| (index, e.to_string()))?;
+    }
+    Ok(())
 }
 
 fn all(rows: usize) -> Vec<usize> {
@@ -752,8 +780,8 @@ fn quota_denial_fails_the_page() {
         .map(|i| v2(&mut ctx, &native, Some(format!("row {i}").into_bytes())))
         .collect();
     let field = imported(&native, &[], &config).1;
-    // Staging alone needs more than the largest: 64 one-byte tags and 64
-    // eight-byte ends, each in its own aligned block.
+    // Staging alone needs more than the largest: the page's 64 one-byte
+    // tags, 64 eight-byte ends and 64 times 11 bytes, reserved together.
     for capacity in [0, 64, 512, 1024] {
         let quota = Arc::new(MemoryQuota::new(capacity));
         let memory = crate::tiforth_memory::host_memory(quota.clone());
@@ -1016,4 +1044,772 @@ fn external_slots_reject_native_decoding_and_both_response_encodings() {
         assert!(error.to_string().contains("externally owned scan column"));
     }
     assert!(bytes.is_empty());
+}
+
+// F3: staging admits each column once per page and decodes each row v2 word
+// once.
+
+/// A host over a request quota that records the site and size of each grant
+/// and the quota's peak charge. Outside a poll every charge reaches the
+/// quota exactly, so `in_use` is the live charge.
+struct CountingHost {
+    inner: Arc<dyn HostAllocator>,
+    quota: Arc<MemoryQuota>,
+    grants: Mutex<Vec<(SiteId, usize)>>,
+    peak: AtomicUsize,
+}
+
+impl HostAllocator for CountingHost {
+    fn allocate(
+        self: Arc<Self>,
+        layout: RetainedLayout,
+        site: SiteId,
+    ) -> std::result::Result<HostBlock, MemoryError> {
+        let block = self.inner.clone().allocate(layout, site)?;
+        self.grants
+            .lock()
+            .unwrap()
+            .push((site, layout.layout().size()));
+        self.peak.fetch_max(self.quota.in_use(), Ordering::SeqCst);
+        Ok(block)
+    }
+}
+
+impl CountingHost {
+    fn new(capacity: usize) -> (Arc<Self>, HostMemory) {
+        let quota = Arc::new(MemoryQuota::new(capacity));
+        let host = Arc::new(Self {
+            inner: crate::tiforth_memory::host_allocator(quota.clone()),
+            quota,
+            grants: Mutex::default(),
+            peak: AtomicUsize::new(0),
+        });
+        (host.clone(), HostMemory::new(host))
+    }
+
+    /// The size of each STAGING grant so far, in order.
+    fn staging(&self) -> Vec<usize> {
+        self.grants
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(site, _)| *site == STAGING)
+            .map(|&(_, size)| size)
+            .collect()
+    }
+
+    fn in_use(&self) -> usize {
+        self.quota.in_use()
+    }
+
+    fn peak(&self) -> usize {
+        self.peak.load(Ordering::SeqCst)
+    }
+}
+
+/// A sink whose only slot is `target`.
+fn sink_of(target: ScanTarget, memory: HostMemory) -> (DirectColumns, ScanSink) {
+    let handle = DirectColumns::default();
+    handle.enable(Claims {
+        targets: vec![Some(target)],
+        root: false,
+    });
+    let sink = handle.sink(memory, None);
+    (handle, sink)
+}
+
+fn staged_of(sink: &ScanSink) -> &Staged {
+    &sink.slots.as_ref().unwrap()[0].as_ref().unwrap().staged
+}
+
+/// Publish the page and drop it: its slots go back to the sink.
+fn recycle(handle: &DirectColumns, sink: &mut ScanSink, rows: usize, ctx: &mut EvalContext) {
+    assert!(sink.publish(rows, ctx).is_none());
+    drop(handle.take(rows).unwrap().unwrap());
+}
+
+/// `rows` cells of a word column from every source but a datum: row v2
+/// payloads of each width, NULL, the default and integer words.
+fn word_cells(ctx: &mut EvalContext, rows: usize) -> Vec<Cell> {
+    let default = datum::encode_value(ctx, &[Datum::I64(-7)]).unwrap();
+    (0..rows)
+        .map(|i| match i % 7 {
+            0 => Cell::Null,
+            1 => Cell::Default(default.clone()),
+            2 => Cell::Int(i as i64 * 1_000_003),
+            k => Cell::V2(
+                (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes()[..1 << (k - 3)]
+                    .to_vec(),
+            ),
+        })
+        .collect()
+}
+
+/// `rows` v1 value datums a word holds (4 bytes or less).
+fn small_datums(ctx: &mut EvalContext, rows: usize) -> Vec<Cell> {
+    let cells: Vec<Cell> = (0..rows)
+        .map(|i| value(ctx, Datum::I64(i as i64 * 37 - 9000)))
+        .collect();
+    assert!(
+        cells
+            .iter()
+            .all(|cell| matches!(cell, Cell::Datum(d) if d.len() <= INLINE_MAX))
+    );
+    cells
+}
+
+/// Where `Vec::with_capacity(capacity)` fed the cells' stored bytes in
+/// order reallocates: the cell and the new capacity.
+fn vec_growths(cells: &[Cell], capacity: usize) -> Vec<(usize, usize)> {
+    let mut bytes = Vec::<u8>::with_capacity(capacity);
+    let mut growths = vec![];
+    for (index, cell) in cells.iter().enumerate() {
+        let (Cell::V2(data) | Cell::Datum(data)) = cell else {
+            continue;
+        };
+        let before = bytes.capacity();
+        bytes.extend_from_slice(data);
+        if bytes.capacity() != before {
+            growths.push((index, bytes.capacity()));
+        }
+    }
+    growths
+}
+
+fn bigint() -> FieldType {
+    field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::empty())
+}
+
+fn decoded(native: &FieldType, config: &Arc<EvalConfig>) -> ScanTarget {
+    ScanTarget::decode(native, imported(native, &[], config).1).unwrap()
+}
+
+/// TS-1: a page admits each claimed column's buffers once, at its first
+/// cell: the tags and words of a word column, the tags, ends and native's
+/// estimate of the bytes of a variable one. A later page of no more rows
+/// admits nothing; a larger one admits its buffers once more. A word
+/// column's arena is admitted once, at the first datum a word cannot hold;
+/// variable bytes grow only where a `Vec` of native's estimate would.
+#[test]
+fn a_page_admits_each_column_once() {
+    const C: usize = 1024;
+    let config = config();
+    let mut ctx = EvalContext::new(config.clone());
+    let unsigned = field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::UNSIGNED);
+    for native in [bigint(), unsigned] {
+        let (host, memory) = CountingHost::new(usize::MAX / 2);
+        let (handle, mut sink) = sink_of(decoded(&native, &config), memory);
+        let cells = word_cells(&mut ctx, C);
+        stage(&mut sink, C, &cells).unwrap();
+        assert_eq!(host.staging(), [C, 8 * C]);
+        recycle(&handle, &mut sink, C, &mut ctx);
+        stage(&mut sink, C, &cells).unwrap();
+        assert_eq!(host.staging(), [C, 8 * C]);
+        recycle(&handle, &mut sink, C, &mut ctx);
+        let cells = word_cells(&mut ctx, 2 * C);
+        stage(&mut sink, 2 * C, &cells).unwrap();
+        assert_eq!(host.staging(), [C, 8 * C, 2 * C, 16 * C]);
+        assert_eq!(staged_of(&sink).ends.capacity(), 0);
+    }
+
+    // v1 datums a word holds: two admissions, and no arena.
+    let (host, memory) = CountingHost::new(usize::MAX / 2);
+    let (_handle, mut sink) = sink_of(decoded(&bigint(), &config), memory);
+    stage(&mut sink, C, &small_datums(&mut ctx, C)).unwrap();
+    assert_eq!(host.staging(), [C, 8 * C]);
+    assert_eq!(staged_of(&sink).bytes.capacity(), 0);
+
+    // A 9-byte datum (an INT-flag key, a v1 DATETIME) adds the arena once,
+    // however many the page holds.
+    let datetime = field(FieldTypeTp::DateTime, 26, 6, FieldTypeFlag::empty());
+    let time = Time::parse_datetime(&mut ctx, "2023-02-28 12:34:56.123456", 6, true).unwrap();
+    for (native, long) in [
+        (bigint(), key(&mut ctx, Datum::I64(-3))),
+        (datetime, value(&mut ctx, Datum::Time(time))),
+    ] {
+        assert!(matches!(&long, Cell::Datum(d) if d.len() == 9));
+        for every in [false, true] {
+            let (host, memory) = CountingHost::new(usize::MAX / 2);
+            let (_handle, mut sink) = sink_of(decoded(&native, &config), memory);
+            let mut cells = word_cells(&mut ctx, C);
+            for (row, cell) in cells.iter_mut().enumerate() {
+                if every || row == 100 {
+                    *cell = long.clone();
+                }
+            }
+            stage(&mut sink, C, &cells).unwrap();
+            assert_eq!(host.staging(), [C, 8 * C, 11 * C], "{every}");
+        }
+    }
+
+    // A variable column: tags, ends and 11 bytes a row; growth only where
+    // native's data `Vec` of that estimate grows.
+    let varchar = field(FieldTypeTp::VarChar, 64, 0, FieldTypeFlag::empty());
+    for len in [11, 40] {
+        let (host, memory) = CountingHost::new(usize::MAX / 2);
+        let (_handle, mut sink) = sink_of(decoded(&varchar, &config), memory);
+        let cells: Vec<Cell> = (0..C)
+            .map(|i| Cell::V2(vec![b'a' + (i % 26) as u8; len]))
+            .collect();
+        stage(&mut sink, C, &cells).unwrap();
+        let mut expected = vec![C, 8 * C, 11 * C];
+        expected.extend(
+            vec_growths(&cells, 11 * C)
+                .into_iter()
+                .map(|(_, size)| size),
+        );
+        assert_eq!(host.staging(), expected, "{len}");
+        assert_eq!(expected.len() > 3, len > 11);
+    }
+}
+
+/// TS-2: a row v2 word is decoded once, at its phase-A check. The decoded
+/// column and the encoder read the staged word.
+#[test]
+fn each_row_v2_word_is_decoded_once() {
+    const N: usize = 64;
+    let config = config();
+    let mut ctx = EvalContext::new(config.clone());
+    let none = FieldTypeFlag::empty();
+    let mut cases = vec![];
+    let native = bigint();
+    let cells = (0..N as i64)
+        .map(|i| {
+            v2(
+                &mut ctx,
+                &native,
+                ScalarValue::Int(Some(i * 1_000_000_007 - 5)),
+            )
+        })
+        .collect::<Vec<_>>();
+    cases.push((native, cells));
+    let native = field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::UNSIGNED);
+    let cells = (0..N as i64)
+        .map(|i| v2(&mut ctx, &native, ScalarValue::Int(Some(-(i << 40)))))
+        .collect::<Vec<_>>();
+    cases.push((native, cells));
+    let native = field(FieldTypeTp::Tiny, 4, 0, none);
+    let cells = (0..N as i64)
+        .map(|i| v2(&mut ctx, &native, ScalarValue::Int(Some(i % 256 - 128))))
+        .collect::<Vec<_>>();
+    cases.push((native, cells));
+    let native = field(FieldTypeTp::DateTime, 26, 6, none);
+    let cells = (0..N)
+        .map(|i| {
+            let text = format!("2023-02-{:02} 12:{:02}:56.123456", 1 + i % 28, i % 60);
+            let time = Time::parse_datetime(&mut ctx, &text, 6, true).unwrap();
+            v2(&mut ctx, &native, Some(time))
+        })
+        .collect::<Vec<_>>();
+    cases.push((native, cells));
+    let native = field(FieldTypeTp::Duration, 12, 2, none);
+    let cells = (0..N as i64)
+        .map(|i| {
+            let duration = Duration::from_millis(i * 1_000_010 - 5_000_000, 2).unwrap();
+            v2(&mut ctx, &native, Some(duration))
+        })
+        .collect::<Vec<_>>();
+    cases.push((native, cells));
+    for (native, cells) in cases {
+        let name = format!("{:?}", native.get_tp());
+        // A decoded slot: stage, then decode every row.
+        V2_DECODES.with(|n| n.set(0));
+        let (handle, mut sink) = sink_of(decoded(&native, &config), memory());
+        stage(&mut sink, N, &cells).unwrap();
+        for row in 0..N {
+            assert!(
+                matches!(staged_of(&sink).source(row), Source::Word(_)),
+                "{name}"
+            );
+        }
+        assert!(sink.publish(N, &mut ctx).is_none());
+        let mut page = handle.take(N).unwrap().unwrap();
+        page.activate(0, &all(N), &mut ctx).unwrap();
+        assert_eq!(decodes(), N, "{name}");
+        let (today, _) = imported(&native, &cells, &config);
+        assert_eq!(
+            page.column(0).unwrap().as_ref(),
+            today.unwrap().as_ref(),
+            "{name}"
+        );
+        // A slot only the encoder reads writes native's datums from them.
+        V2_DECODES.with(|n| n.set(0));
+        let (handle, mut sink) = sink_of(ScanTarget::stored(&native).unwrap(), memory());
+        stage(&mut sink, N, &cells).unwrap();
+        assert!(sink.publish(N, &mut ctx).is_none());
+        let page = handle.take(N).unwrap().unwrap();
+        let (stored, base) = page.stored(0).unwrap();
+        for (row, cell) in cells.iter().enumerate() {
+            let mut datum = Vec::new();
+            stored.write_datum(base + row, &native, &mut datum).unwrap();
+            assert_eq!(datum, native_datum(&native, cell), "{name} row {row}");
+        }
+        assert_eq!(decodes(), N, "{name}");
+    }
+}
+
+/// TS-3: a word page charges exactly its tags and words, 9 bytes a row, from
+/// its first cell to its last, with no transient: for row v2 words,
+/// integer words, NULLs and defaults, and for v1 datums a word holds.
+#[test]
+fn a_word_page_charges_nine_bytes_per_row() {
+    const C: usize = 1024;
+    let config = config();
+    let mut ctx = EvalContext::new(config.clone());
+    for cells in [word_cells(&mut ctx, C), small_datums(&mut ctx, C)] {
+        let (host, memory) = CountingHost::new(usize::MAX / 2);
+        let (_handle, mut sink) = sink_of(decoded(&bigint(), &config), memory);
+        sink.begin_page(C);
+        for (row, cell) in cells.iter().enumerate() {
+            push(&mut sink, cell).unwrap();
+            assert_eq!(host.in_use(), 9 * C, "row {row}");
+        }
+        assert_eq!(host.peak(), 9 * C);
+    }
+}
+
+/// The outcome of a page staged and decoded under a quota.
+#[derive(Debug, PartialEq)]
+enum Staging {
+    Done,
+    /// A phase-B refusal.
+    Decode(String),
+    /// A phase-A refusal: the push, its error, and what the quota still
+    /// held at that moment.
+    Stage {
+        push: usize,
+        error: String,
+        held: usize,
+    },
+}
+
+/// Stage `cells` as one page and decode it under a quota of `capacity`.
+/// Every grant comes back.
+fn under_quota(
+    target: &ScanTarget,
+    cells: &[Cell],
+    config: &Arc<EvalConfig>,
+    capacity: usize,
+) -> Staging {
+    let quota = Arc::new(MemoryQuota::new(capacity));
+    let outcome = {
+        let memory = crate::tiforth_memory::host_memory(quota.clone());
+        let (_handle, mut sink) = sink_of(target.clone(), memory);
+        match stage(&mut sink, cells.len(), cells) {
+            Err((push, error)) => Staging::Stage {
+                push,
+                error,
+                held: quota.in_use(),
+            },
+            Ok(()) => {
+                let mut ctx = EvalContext::new(config.clone());
+                let slot = sink.slots.as_ref().unwrap()[0].as_ref().unwrap();
+                match convert(slot, cells.len(), &mut ctx, &sink.memory, PART_LIMIT) {
+                    Ok((_, None)) => Staging::Done,
+                    Ok((_, Some((_, error)))) | Err(error) => Staging::Decode(error.to_string()),
+                }
+            }
+        }
+    };
+    assert_eq!(quota.in_use(), 0, "{capacity}");
+    outcome
+}
+
+/// The quota a page needs to stage and decode.
+fn need(target: &ScanTarget, cells: &[Cell], config: &Arc<EvalConfig>) -> usize {
+    let (host, memory) = CountingHost::new(usize::MAX / 2);
+    {
+        let (_handle, mut sink) = sink_of(target.clone(), memory);
+        stage(&mut sink, cells.len(), cells).unwrap();
+        let mut ctx = EvalContext::new(config.clone());
+        let slot = sink.slots.as_ref().unwrap()[0].as_ref().unwrap();
+        let (_, failure) = convert(slot, cells.len(), &mut ctx, &sink.memory, PART_LIMIT).unwrap();
+        assert!(failure.is_none());
+    }
+    host.peak()
+}
+
+/// TS-4: a staging refusal happens where the page reserves, all or nothing:
+/// at a word page's first cell, at its first arena datum, at a variable
+/// page's first cell when its cells are at most native's 11-byte estimate,
+/// and otherwise exactly where a `Vec` of that estimate would grow. Every
+/// refusal fails with the allocator's error, and every grant comes back.
+#[test]
+fn staging_refusals_land_where_the_page_reserves() {
+    const C: usize = 64;
+    let config = config();
+    let mut ctx = EvalContext::new(config.clone());
+    let check = |outcome: &Staging, capacity: usize| match outcome {
+        Staging::Stage { error, .. } | Staging::Decode(error) => {
+            assert!(error.contains("Denied"), "{capacity}: {error}")
+        }
+        Staging::Done => {}
+    };
+
+    // A word page of every source a word holds.
+    let target = decoded(&bigint(), &config);
+    let mut cells = word_cells(&mut ctx, C);
+    for row in (5..C).step_by(9) {
+        cells[row] = value(&mut ctx, Datum::I64(row as i64 - 30));
+    }
+    let full = need(&target, &cells, &config);
+    for capacity in 0..=full {
+        let outcome = under_quota(&target, &cells, &config, capacity);
+        check(&outcome, capacity);
+        match outcome {
+            Staging::Stage { push, held, .. } => {
+                assert!(capacity < 9 * C, "{capacity}");
+                assert_eq!((push, held), (0, 0), "{capacity}");
+            }
+            _ => assert!(capacity >= 9 * C, "{capacity}"),
+        }
+    }
+    assert_eq!(under_quota(&target, &cells, &config, full), Staging::Done);
+
+    // The same page with a 9-byte key datum at row 5: its arena is
+    // reserved there.
+    cells[5] = key(&mut ctx, Datum::I64(-3));
+    let full = need(&target, &cells, &config);
+    for capacity in 0..=full {
+        let outcome = under_quota(&target, &cells, &config, capacity);
+        check(&outcome, capacity);
+        match outcome {
+            Staging::Stage { push, held, .. } if capacity < 9 * C => {
+                assert_eq!((push, held), (0, 0), "{capacity}")
+            }
+            Staging::Stage { push, held, .. } => {
+                assert!(capacity < 20 * C, "{capacity}");
+                assert_eq!((push, held), (5, 9 * C), "{capacity}");
+            }
+            _ => assert!(capacity >= 20 * C, "{capacity}"),
+        }
+    }
+
+    // A variable page whose cells are at most 11 bytes: refused at its
+    // first cell only.
+    let varchar = field(FieldTypeTp::VarChar, 20, 0, FieldTypeFlag::empty());
+    let target = decoded(&varchar, &config);
+    let cells: Vec<Cell> = (0..C)
+        .map(|i| match i % 5 {
+            0 => Cell::Null,
+            1 => value(&mut ctx, Datum::Bytes(format!("d{i}").into_bytes())),
+            _ => v2(&mut ctx, &varchar, Some(format!("row {i}").into_bytes())),
+        })
+        .collect();
+    assert!(cells.iter().all(|cell| match cell {
+        Cell::V2(data) | Cell::Datum(data) => data.len() <= 11,
+        _ => true,
+    }));
+    let full = need(&target, &cells, &config);
+    for capacity in 0..=full {
+        let outcome = under_quota(&target, &cells, &config, capacity);
+        check(&outcome, capacity);
+        match outcome {
+            Staging::Stage { push, held, .. } => {
+                assert!(capacity < 20 * C, "{capacity}");
+                assert_eq!((push, held), (0, 0), "{capacity}");
+            }
+            _ => assert!(capacity >= 20 * C, "{capacity}"),
+        }
+    }
+
+    // Cells beyond the estimate: the bytes grow, and a refusal lands
+    // exactly where `Vec::with_capacity(11 * C)` fed the same bytes grows.
+    let cells: Vec<Cell> = (0..C)
+        .map(|i| Cell::V2(vec![b'a' + (i % 26) as u8; 40]))
+        .collect();
+    let growths: Vec<usize> = vec_growths(&cells, 11 * C)
+        .into_iter()
+        .map(|(row, _)| row)
+        .collect();
+    assert!(!growths.is_empty());
+    match under_quota(&target, &cells, &config, 20 * C) {
+        Staging::Stage { push, error, held } => {
+            assert!(error.contains("Denied"), "{error}");
+            assert_eq!((push, held), (growths[0], 20 * C));
+        }
+        outcome => panic!("{outcome:?}"),
+    }
+    let full = need(&target, &cells, &config);
+    for capacity in 20 * C..=full {
+        let outcome = under_quota(&target, &cells, &config, capacity);
+        check(&outcome, capacity);
+        if let Staging::Stage { push, .. } = outcome {
+            assert!(growths.contains(&push), "{capacity}: {push}");
+        }
+    }
+}
+
+/// TS-5: the `in` receipt still counts the bytes storage held for each live
+/// cell of a word column: a row v2 payload's width, 8 for an integer word,
+/// a datum's length, and nothing for NULL and the default.
+#[test]
+fn receipts_count_the_stored_bytes_of_word_cells() {
+    let config = config();
+    let mut ctx = EvalContext::new(config.clone());
+    let datetime = field(FieldTypeTp::DateTime, 26, 6, FieldTypeFlag::empty());
+    let duration = field(FieldTypeTp::Duration, 12, 2, FieldTypeFlag::empty());
+    let time = Time::parse_datetime(&mut ctx, "2023-02-28 12:34:56.123456", 6, true).unwrap();
+    let nanos = Duration::parse(&mut ctx, "12:34:56.78", 2).unwrap();
+    let mut words: Vec<Cell> = [1, 2, 4, 8]
+        .into_iter()
+        .map(|width| Cell::V2(0x0102_0304_0506_0708_u64.to_le_bytes()[..width].to_vec()))
+        .collect();
+    words.extend([
+        Cell::Int(7),
+        Cell::Null,
+        Cell::Default(datum::encode_value(&mut ctx, &[Datum::I64(-7)]).unwrap()),
+        value(&mut ctx, Datum::I64(300)),
+        key(&mut ctx, Datum::I64(-300)),
+    ]);
+    let cases = [
+        (bigint(), words),
+        (
+            datetime.clone(),
+            vec![
+                v2(&mut ctx, &datetime, Some(time)),
+                value(&mut ctx, Datum::Time(time)),
+                key(&mut ctx, Datum::Time(time)),
+                Cell::Null,
+            ],
+        ),
+        (
+            duration.clone(),
+            vec![
+                v2(&mut ctx, &duration, Some(nanos)),
+                value(&mut ctx, Datum::Dur(nanos)),
+                key(&mut ctx, Datum::Dur(nanos)),
+                Cell::Null,
+            ],
+        ),
+    ];
+    for (native, cells) in cases {
+        let rows = cells.len();
+        let handle = DirectColumns::default();
+        handle.enable(Claims {
+            targets: vec![Some(decoded(&native, &config))],
+            root: false,
+        });
+        let capture = RouteCapture::new("scan".into(), "word receipt".into());
+        let mut sink = handle.sink(memory(), Some(capture.clone()));
+        stage(&mut sink, rows, &cells).unwrap();
+        assert!(sink.publish(rows, &mut ctx).is_none());
+        let mut page = handle.take(rows).unwrap().unwrap();
+        page.activate(0, &all(rows), &mut ctx).unwrap();
+        drop(page);
+        let stored: usize = cells
+            .iter()
+            .map(|cell| match cell {
+                Cell::V2(data) | Cell::Datum(data) => data.len(),
+                Cell::Int(_) => 8,
+                Cell::Null | Cell::Default(_) => 0,
+            })
+            .sum();
+        let receipts = capture.take_boundary();
+        assert_eq!(receipts.len(), 1, "{:?}", native.get_tp());
+        assert_eq!(receipts[0].bytes, stored as u64, "{:?}", native.get_tp());
+    }
+}
+
+/// A page of a date or time column mixes every source: row v2 words, v1
+/// and key datums (in the arena), the default, a conflicting default and
+/// NULL. The decode equals today's import.
+#[test]
+fn word_pages_mix_every_source() {
+    let config = config();
+    let mut ctx = EvalContext::new(config.clone());
+    let none = FieldTypeFlag::empty();
+    let date = |ctx: &mut EvalContext, text| Datum::Time(Time::parse_date(ctx, text).unwrap());
+    let datetime = |ctx: &mut EvalContext, text, fsp| {
+        Datum::Time(Time::parse_datetime(ctx, text, fsp, true).unwrap())
+    };
+    let timestamp = |ctx: &mut EvalContext, text, fsp| {
+        Datum::Time(Time::parse_timestamp(ctx, text, fsp, true).unwrap())
+    };
+    let cases = [
+        (
+            field(FieldTypeTp::Date, 10, 0, none),
+            date(&mut ctx, "2023-02-28"),
+            date(&mut ctx, "1999-12-31"),
+        ),
+        (
+            field(FieldTypeTp::DateTime, 26, 6, none),
+            datetime(&mut ctx, "2023-02-28 12:34:56.123456", 6),
+            datetime(&mut ctx, "1999-12-31 23:59:59.999999", 6),
+        ),
+        (
+            field(FieldTypeTp::Timestamp, 23, 3, none),
+            timestamp(&mut ctx, "2023-03-12 02:30:00.125", 3),
+            timestamp(&mut ctx, "1970-01-02 00:00:00.000", 3),
+        ),
+        (
+            field(FieldTypeTp::Duration, 12, 2, none),
+            Datum::Dur(Duration::parse(&mut ctx, "-12:34:56.78", 2).unwrap()),
+            Datum::Dur(Duration::parse(&mut ctx, "838:59:58.99", 2).unwrap()),
+        ),
+    ];
+    for (native, a, b) in cases {
+        let scalar = |datum: &Datum| match datum {
+            Datum::Time(time) => ScalarValue::DateTime(Some(*time)),
+            Datum::Dur(duration) => ScalarValue::Duration(Some(*duration)),
+            _ => unreachable!(),
+        };
+        let default_a = datum::encode_value(&mut ctx, std::slice::from_ref(&a)).unwrap();
+        let default_b = datum::encode_value(&mut ctx, std::slice::from_ref(&b)).unwrap();
+        let cells = vec![
+            Cell::Null,
+            v2(&mut ctx, &native, scalar(&a)),
+            value(&mut ctx, a.clone()),
+            key(&mut ctx, a.clone()),
+            Cell::Default(default_a.clone()),
+            // A different default while the page holds the first.
+            Cell::Default(default_b),
+            v2(&mut ctx, &native, scalar(&b)),
+            Cell::Default(default_a),
+            value(&mut ctx, b.clone()),
+            Cell::Default(datum::DATUM_DATA_NULL.to_vec()),
+        ];
+        same(&format!("{:?}", native.get_tp()), &native, cells, &config);
+    }
+}
+
+/// An index key datum of a word slot awaiting its restored value: the
+/// datum, in the arena or in its word, is replaced by the restored payload's
+/// word, and the arena is reused from the replaced datum's start.
+#[test]
+fn restore_replaces_a_datum_of_a_word_slot() {
+    let config = config();
+    let mut ctx = EvalContext::new(config.clone());
+    let native = bigint();
+    let (handle, mut sink) = sink_of(decoded(&native, &config), memory());
+    let Cell::Datum(long) = key(&mut ctx, Datum::I64(-9)) else {
+        unreachable!()
+    };
+    let Cell::Datum(short) = value(&mut ctx, Datum::I64(11)) else {
+        unreachable!()
+    };
+    assert_eq!((long.len(), short.len() <= INLINE_MAX), (9, true));
+    sink.begin_page(4);
+    sink.push_datum(0, &long).unwrap();
+    assert_eq!(sink.last_datum(0), Some(&long[..]));
+    // An invalid restored payload fails as native's write and keeps the
+    // cell.
+    let native_error = Vec::<u8>::new()
+        .write_v2_as_datum(&[1, 2, 3], &native)
+        .map_err(|e| Error::from(e).to_string())
+        .unwrap_err();
+    let error = sink.restore_last(0, &[1, 2, 3]).unwrap_err().to_string();
+    assert_eq!(error, native_error);
+    assert_eq!(sink.last_datum(0), Some(&long[..]));
+    sink.restore_last(0, &[5]).unwrap();
+    assert_eq!(sink.last_datum(0), None);
+    assert!(staged_of(&sink).bytes.is_empty());
+    sink.push_datum(0, &short).unwrap();
+    assert_eq!(sink.last_datum(0), Some(&short[..]));
+    sink.restore_last(0, &(-2_i16).to_le_bytes()).unwrap();
+    sink.push_datum(0, &long).unwrap();
+    sink.push_null(0).unwrap();
+    assert_eq!(staged_of(&sink).bytes.len(), 9);
+    assert!(sink.publish(4, &mut ctx).is_none());
+    let mut page = handle.take(4).unwrap().unwrap();
+    page.activate(0, &all(4), &mut ctx).unwrap();
+    let ints = page.column(0).unwrap();
+    let ints = ints.as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!(
+        ints.iter().collect::<Vec<_>>(),
+        [Some(5), Some(-2), Some(-9), None]
+    );
+}
+
+/// Datums of 6 and 7 bytes are held in their word, of 8 and 9 bytes in the
+/// arena. On both sides of that boundary the values, the errors and their
+/// rows, and the encoder's datums are today's.
+#[test]
+fn datums_across_the_word_boundary() {
+    let config = config();
+    let mut ctx = EvalContext::new(config.clone());
+    for unsigned in [false, true] {
+        let flags = if unsigned {
+            FieldTypeFlag::UNSIGNED
+        } else {
+            FieldTypeFlag::empty()
+        };
+        let native = field(FieldTypeTp::LongLong, 20, 0, flags);
+        let typed = |v: i64| {
+            if unsigned {
+                Datum::U64(v as u64)
+            } else {
+                Datum::I64(-v)
+            }
+        };
+        // The first power of two whose v1 datum has each length.
+        let datums: Vec<Vec<u8>> = (6..=9)
+            .map(|len| {
+                (0..63)
+                    .map(|shift| datum::encode_value(&mut ctx, &[typed(1 << shift)]).unwrap())
+                    .find(|datum| datum.len() == len)
+                    .unwrap()
+            })
+            .collect();
+        let mut cells: Vec<Cell> = datums.iter().cloned().map(Cell::Datum).collect();
+        cells.extend([
+            Cell::Default(datums[0].clone()),
+            // Different defaults while the page holds the first: datums.
+            Cell::Default(datums[3].clone()),
+            Cell::Default(datums[1].clone()),
+            key(&mut ctx, typed(1 << 62)),
+        ]);
+        let name = format!("unsigned {unsigned}");
+        let (_handle, mut sink) = sink_of(decoded(&native, &config), memory());
+        stage(&mut sink, cells.len(), &cells).unwrap();
+        let staged = staged_of(&sink);
+        let kinds: Vec<u8> = (0..cells.len())
+            .map(|row| staged.tags[row] & KIND)
+            .collect();
+        assert_eq!(
+            kinds,
+            [INLINE, INLINE, DATUM, DATUM, DEFAULT, DATUM, INLINE, DATUM],
+            "{name}"
+        );
+        assert_eq!(staged.bytes.len(), 8 + 9 + 9 + 9, "{name}");
+        same(&name, &native, cells.clone(), &config);
+
+        let (handle, mut sink) = sink_of(ScanTarget::stored(&native).unwrap(), memory());
+        stage(&mut sink, cells.len(), &cells).unwrap();
+        assert!(sink.publish(cells.len(), &mut ctx).is_none());
+        let page = handle.take(cells.len()).unwrap().unwrap();
+        let (stored, base) = page.stored(0).unwrap();
+        for (row, cell) in cells.iter().enumerate() {
+            let mut datum = Vec::new();
+            stored.write_datum(base + row, &native, &mut datum).unwrap();
+            assert_eq!(datum, native_datum(&native, cell), "{name} row {row}");
+        }
+
+        // A corrupt datum of each length after a good one: a bytes datum,
+        // and an unterminated varint.
+        for len in 6..=9 {
+            for corrupt in [
+                datum::encode_value(&mut ctx, &[Datum::Bytes(vec![b'x'; len - 2])]).unwrap(),
+                [vec![datum::VAR_INT_FLAG], vec![0x80; len - 1]].concat(),
+            ] {
+                assert_eq!(corrupt.len(), len);
+                let cells = vec![Cell::Datum(datums[0].clone()), Cell::Datum(corrupt)];
+                same(
+                    &format!("{name} corrupt {len}"),
+                    &native,
+                    cells.clone(),
+                    &config,
+                );
+                let (_, failure) = scanned(
+                    decoded(&native, &config),
+                    &cells,
+                    &config,
+                    PART_LIMIT,
+                    memory(),
+                )
+                .unwrap();
+                assert_eq!(failure.map(|(row, _)| row), Some(1), "{name} {len}");
+            }
+        }
+    }
 }
