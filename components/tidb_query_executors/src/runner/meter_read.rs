@@ -67,7 +67,7 @@ fn pages(
         json!({"id":e.get_executor_id(),"native":trace.native,"opens":trace.opens,"finishes":trace.finishes,
                "pages":trace.pages,"source_pages":trace.source_pages,"pipe_inputs":trace.pipe_inputs,
                "continuations":trace.continuations,"resumes":trace.resumes,
-               "source_terminal":trace.source_terminal})
+               "source_terminal":trace.source_terminal,"failure":trace.failure})
     }).collect();
     let fields: Vec<_> = watches
         .last()

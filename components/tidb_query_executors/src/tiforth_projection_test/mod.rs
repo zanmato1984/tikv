@@ -16,6 +16,11 @@ use tipb::FieldType;
 pub struct Trace {
     pub native: usize,
     pub(crate) source_terminal: bool,
+    /// How this executor's feed ended in an error: "own" when its own input
+    /// read, pipe or typed inputs returned it, "input" when the child below
+    /// its fused fragment did. None if it did not fail. Only a stream stage
+    /// records it.
+    pub(crate) failure: Option<&'static str>,
     pub bind_attempts: usize,
     /// Calls to TiForth Projection inside a HashAgg, before evaluation.
     pub grouped_inputs: Vec<(&'static str, usize)>,

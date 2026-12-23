@@ -329,6 +329,23 @@ impl PipeOperator<TiForthTypes> for Stage {
     }
 
     fn pipe(&self, ctx: &Context, task: usize, input: Option<Batch>) -> Output {
+        let output = self.pipe_input(ctx, task, input);
+        // The error came from this executor's own work: reading or
+        // decoding its input page, a split part, or its pipe. meter_read
+        // reports it as the stage's failure, so the checker can name the
+        // operator that refused without reading the error text.
+        #[cfg(feature = "testexport")]
+        if output.is_err() {
+            if let Some(observer) = &self.observer {
+                observer.lock().unwrap().failure.get_or_insert("own");
+            }
+        }
+        output
+    }
+}
+
+impl Stage {
+    fn pipe_input(&self, ctx: &Context, task: usize, input: Option<Batch>) -> Output {
         let selection = matches!(self.kind, Kind::Selection { .. });
         let mut original = None;
         let mut split = None;
@@ -1017,12 +1034,21 @@ impl<Src: BatchExecutor> Stream<Src> {
             for typed in &node.typed {
                 typed.take_warnings(&mut child.warnings);
                 if let Some(error) = typed.take_error() {
+                    #[cfg(feature = "testexport")]
+                    if let Some(observer) = &node.observer {
+                        observer.lock().unwrap().failure.get_or_insert("own");
+                    }
                     failure = Some(error);
                 }
             }
             #[cfg(feature = "testexport")]
             if let Some(observer) = &node.observer {
                 let mut trace = observer.lock().unwrap();
+                // The child below the fragment (the scan) returned the
+                // error, so no stage's own work did.
+                if child_failed {
+                    trace.failure.get_or_insert("input");
+                }
                 trace.finishes += usize::from(
                     delivery.finished
                         && !child_failed
