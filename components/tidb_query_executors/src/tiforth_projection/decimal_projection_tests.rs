@@ -750,15 +750,25 @@ fn wire_literals_match_native_working_words_and_binary_json() {
     assert_eq!(original.logical_rows, delegated.logical_rows);
     assert_eq!(original.warnings.warning_cnt, 0);
     assert_eq!(delegated.warnings.warning_cnt, 0);
+    // Go evaluates a literal with fewer fractional digits than its
+    // declaration at the declared scale (`go_decimal_constant`); TiKV's native
+    // evaluator keeps the wire scale (#refine:#231). The padded literals fit
+    // (5,4), so they come back through the fitted writer with one integer
+    // word, as any fitted DECIMAL does. A wider wire scale is kept by both.
     for (index, (encoded, negative, scale, fraction)) in wire.into_iter().enumerate() {
-        let image = (
+        let native = (
             negative,
             0,
             scale,
             scale,
             [fraction, 0, 0, 0, 0, 0, 0, 0, 0],
         );
-        for batch in [&original, &delegated] {
+        let go = if scale < 4 {
+            (negative, 1, 4, 4, [0, fraction, 0, 0, 0, 0, 0, 0, 0])
+        } else {
+            native
+        };
+        for (batch, image) in [(&original, native), (&delegated, go)] {
             assert_eq!(
                 decimals(batch, index)
                     .iter()
@@ -767,7 +777,7 @@ fn wire_literals_match_native_working_words_and_binary_json() {
                 [image; 2]
             );
         }
-        println!("DECIMAL literal {encoded:02x?} declaration=(5,4) raw={image:?}");
+        println!("DECIMAL literal {encoded:02x?} declaration=(5,4) native={native:?} go={go:?}");
     }
     for (index, expected) in [
         (3, Some(json_bytes.as_slice())),
@@ -795,10 +805,14 @@ fn wire_literals_match_native_working_words_and_binary_json() {
     let watch = observer.trace.lock().unwrap();
     assert_eq!(watch.opens, ["projection"]);
     assert_eq!(watch.native, 0);
-    assert!(
-        watch.arrow_types[..3]
-            .iter()
-            .all(|ty| *ty == arrow_schema::DataType::FixedSizeBinary(40))
+    // The wider literal keeps its working words; the padded ones fit (5,4).
+    assert_eq!(
+        watch.arrow_types[..3],
+        [
+            arrow_schema::DataType::FixedSizeBinary(40),
+            arrow_schema::DataType::Decimal128(5, 4),
+            arrow_schema::DataType::Decimal128(5, 4),
+        ]
     );
     assert_eq!(quota.in_use(), 0);
 }
@@ -1251,12 +1265,31 @@ fn decimal_comparison_binds_working_columns_and_fitted_or_working_literals() {
         literal.bound[0].physical_layout(),
         tiforth_types::PhysicalLayout::Default
     );
-    // Go PbConverter keeps the literal's actual scale even when its field
-    // declaration has been aligned with the comparison column.
-    let mut shorter_wire = constant.clone();
-    shorter_wire.set_val(vec![3, 2, 0x89, 0x63]);
+    // Go 455ad14a sends a folded LEAST(1, 2.5) as `1` at scale 0 under its
+    // DECIMAL(4,1) declaration (the pushed DAG in `GO_LEAST_PRODUCT`) and
+    // evaluates it as 1.0: Go pads a literal to its declared scale
+    // (`Constant.adjustDecimal`), so it binds fitted.
+    let go_literal = go_product(GO_LEAST_PRODUCT).get_children()[1].clone();
+    assert_eq!(go_literal.get_val(), [1, 0, 0x81]);
+    let padded = BoundInputs::new(
+        &[go_literal.clone()],
+        &columns,
+        config.clone(),
+        &statement,
+        "padded-comparison-literal",
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        padded.bound[0].physical_layout(),
+        tiforth_types::PhysicalLayout::Default
+    );
+    // Go keeps more fractional digits than declared, so that literal binds at
+    // its working scale.
+    let wider_wire = decimal_literal("0.123456", &amount, false);
     let working = BoundInputs::new(
-        &[shorter_wire.clone()],
+        &[wider_wire.clone()],
         &columns,
         config.clone(),
         &statement,
@@ -1280,7 +1313,12 @@ fn decimal_comparison_binds_working_columns_and_fitted_or_working_literals() {
         ScalarFuncSig::GeDecimal,
         ScalarFuncSig::NullEqDecimal,
     ] {
-        for right in [slot(1, &amount), constant.clone(), shorter_wire.clone()] {
+        for right in [
+            slot(1, &amount),
+            constant.clone(),
+            go_literal.clone(),
+            wider_wire.clone(),
+        ] {
             let comparison = call(sig, &boolean, vec![slot(0, &amount), right]);
             for selection in [false, true] {
                 assert!(
@@ -1519,6 +1557,95 @@ fn working_decimal_case_keeps_implicit_byte_truth_in_a_later_condition() {
     // This synthetic wire plan exercises the adapter's implicit conversion.
     // The native CASE compiler accepts only integer-typed conditions.
     assert!(BatchProjectionExecutor::new(config.clone(), source(1), vec![choose]).is_err());
+}
+
+/// Go 455ad14a's pushed `d * LEAST(1, 2.5)`: MultiplyDecimal over column 1
+/// (DECIMAL(10,2)) and the folded literal `1` at scale 0 declared
+/// DECIMAL(4,1), result DECIMAL(14,3). Taken from the coprocessor DAG Go sent
+/// for `select id from t where cast(d * least(1, 2.5) as char) = '1.250'`.
+const GO_LEAST_PRODUCT: &str = "08904e1a3108c9011208800000000000000120002a1e08f6011000180a200228\
+    c1ffffffffffffffff01320662696e617279400038001a2c0866120301008120002a1f08f601108101180420\
+    0128c1ffffffffffffffff01320662696e6172794000380020d1012a1f08f601108001180e200328c1ffffff\
+    ffffffffff01320662696e61727940003800";
+
+/// Go 455ad14a's pushed `d * COALESCE(1.5, 2.25)`: the folded literal `1.5` at
+/// scale 1 declared DECIMAL(5,2), result DECIMAL(15,4). From the DAG Go sent
+/// for `cast(d * coalesce(1.5, 2.25) as char) like '%.____'`.
+const GO_COALESCE_PRODUCT: &str = "08904e1a3108c9011208800000000000000120002a1e08f6011000180a2002\
+    28c1ffffffffffffffff01320662696e617279400038001a2d086612040201810520002a1f08f60110810118\
+    05200228c1ffffffffffffffff01320662696e6172794000380020d1012a1f08f601108001180f200428c1ff\
+    ffffffffffffff01320662696e61727940003800";
+
+fn go_product(hex: &str) -> Expr {
+    let hex: String = hex.split_whitespace().collect();
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    protobuf::parse_from_bytes(&bytes).unwrap()
+}
+
+#[test]
+fn short_decimal_literals_evaluate_at_their_declared_scale_as_in_go() {
+    let config = Arc::new(EvalConfig::new());
+    let fields = vec![field(FieldTypeTp::Long, 11, 0), decimal(10, 2)];
+    let amounts = [
+        Some("1.25"),
+        Some("-3.33"),
+        Some("0.00"),
+        Some("12345678.99"),
+        None,
+        Some("0.05"),
+    ];
+    let source = || {
+        input(
+            fields.clone(),
+            vec![
+                VectorValue::Int((1..=6).map(Some).collect::<Vec<_>>().into()),
+                vector(&amounts),
+            ],
+            6,
+            &config,
+        )
+    };
+    let text = |batch: &BatchExecuteResult| -> Vec<Option<String>> {
+        decimals(batch, 0)
+            .iter()
+            .map(|value| value.map(|value| value.to_string()))
+            .collect()
+    };
+    let expected = |values: [&str; 5]| -> Vec<Option<String>> {
+        let [a, b, c, d, e] = values.map(|value| Some(value.to_owned()));
+        vec![a, b, c, d, None, e]
+    };
+    // Go 455ad14a returns the declared scale on its root (vectorized and row)
+    // and coprocessor evaluators.
+    for (tag, hex, go, native) in [
+        (
+            "go-least-product",
+            GO_LEAST_PRODUCT,
+            ["1.250", "-3.330", "0.000", "12345678.990", "0.050"],
+            ["1.25", "-3.33", "0.00", "12345678.99", "0.05"],
+        ),
+        (
+            "go-coalesce-product",
+            GO_COALESCE_PRODUCT,
+            ["1.8750", "-4.9950", "0.0000", "18518518.4850", "0.0750"],
+            ["1.875", "-4.995", "0.000", "18518518.485", "0.075"],
+        ),
+    ] {
+        let product = go_product(hex);
+        let mut desc = Projection::default();
+        desc.set_exprs(vec![product.clone()].into());
+        let enabled = run_decimal_projection(&desc, &fields, &config, source(), tag, 6);
+        assert_eq!(text(&enabled), expected(go), "{tag}");
+        // TiKV's native evaluator reads the literal at its wire scale; the
+        // difference from Go is recorded, not followed (#refine:#231).
+        let mut native_projection =
+            BatchProjectionExecutor::new(config.clone(), source(), vec![product]).unwrap();
+        let original = block_on(native_projection.next_batch(6));
+        assert_eq!(text(&original), expected(native), "{tag}");
+    }
 }
 
 fn decimal_literal(text: &str, field: &FieldType, fitted_operand: bool) -> Expr {

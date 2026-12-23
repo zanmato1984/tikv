@@ -22,8 +22,8 @@ use tidb_query_datatype::{
         data_type::{ChunkRef, LogicalRows, VectorValue},
         datum_codec::decode_int_datum,
         mysql::{
-            DecimalDecoder, Duration, MAX_FSP, Time, TimeType, VectorFloat32Decoder, check_fsp,
-            json::JsonDecoder,
+            Decimal, DecimalDecoder, Duration, MAX_FSP, Time, TimeType, VectorFloat32Decoder,
+            check_fsp, json::JsonDecoder,
         },
     },
     expr::{Error as CodecError, EvalConfig, EvalContext, EvalWarnings},
@@ -698,7 +698,8 @@ fn leaf(
         | ExprType::MysqlDuration
         | ExprType::TiDbVectorFloat32 => typed_literal(expr, context),
         ExprType::MysqlDecimal => {
-            let decimal = v.read_decimal().map_err(diagnostic)?;
+            let decimal = go_decimal_constant(v.read_decimal().map_err(diagnostic)?, expr)
+                .ok_or_else(|| diagnostic("DECIMAL literal cannot reach its declared scale"))?;
             let SqlKind::Decimal { precision, scale } = ty.kind else {
                 return Err(diagnostic("DECIMAL literal lacks a DECIMAL declaration"));
             };
@@ -1366,6 +1367,14 @@ fn needs_native_values(
         ) {
             return typed_literal(expr, context).is_err();
         }
+        // A DECIMAL literal that cannot be carried to its declared scale
+        // (`go_decimal_constant`) stays native.
+        if expr.get_tp() == ExprType::MysqlDecimal {
+            return expr
+                .get_val()
+                .read_decimal()
+                .is_ok_and(|decimal| go_decimal_constant(decimal, expr).is_none());
+        }
         if expr.get_tp() == ExprType::ColumnRef {
             return expr
                 .get_val()
@@ -1381,6 +1390,23 @@ fn needs_native_values(
         (expr.get_tp() == ExprType::ScalarFunc && unsigned_json_cast(expr))
             || needs_native_values(expr.get_children(), native, context)
     })
+}
+
+/// The value Go evaluates for a DECIMAL literal. Go's `Constant.adjustDecimal`
+/// (pkg/expression/constant.go, 455ad14a) rounds a value with fewer fractional
+/// digits than the constant's declared scale up to that scale each time the
+/// constant is evaluated; a larger scale is kept. Go sends the literal at its
+/// own scale (`convertDecimal` keeps the wire value), and its coprocessor
+/// evaluator pads it the same way, so `1` declared DECIMAL(4,1) is `1.0`.
+/// TiKV's native evaluator reads the wire scale; that difference is recorded,
+/// not followed (#refine:#231). `None` is a padded value past 65 digits, which
+/// stays native.
+fn go_decimal_constant(decimal: Decimal, expr: &Expr) -> Option<Decimal> {
+    let declared = expr.get_field_type().as_accessor().decimal();
+    if declared <= isize::from(decimal.frac_cnt()) {
+        return Some(decimal);
+    }
+    column_values::padded(&decimal, u8::try_from(declared).ok()?)
 }
 
 /// A temporal precision that the shared rules or TiKV's DATE reader reject.

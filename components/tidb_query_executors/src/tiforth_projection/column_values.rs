@@ -168,6 +168,12 @@ pub(super) fn fitted_coefficient(value: &Decimal, precision: u8, scale: u8) -> O
     (value.tiforth_words() == restored.tiforth_words()).then_some(fitted)
 }
 
+/// `value` padded to `scale` fractional digits, as Go pads a shorter DECIMAL
+/// constant; the words are the fitted writer's. `None` past 65 digits.
+pub(super) fn padded(value: &Decimal, scale: u8) -> Option<Decimal> {
+    from_coefficient(coefficient(value, 65, scale).ok()?, scale).ok()
+}
+
 // The validity follows the stored NULLs whatever the declaration; see
 // docs/requirements.md#declared-not-null-at-host-receipt.
 pub(super) fn read_decimal_intermediate(
