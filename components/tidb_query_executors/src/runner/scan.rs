@@ -1159,55 +1159,110 @@ fn scan_quota_refusals_are_page_reservations() {
     assert_eq!(sizes.into_iter().collect::<Vec<_>>(), [C, 8 * C, 11 * C]);
 }
 
-/// TR-3 (F3's precedence): a page whose TINYINT payload at row 5 has an
-/// invalid width. A quota that admits the page's reservations reports the
-/// scan's error, as native does; one that refuses them refuses at the
-/// page's first cell, before row 5, and reports 8001. No refusal is a
-/// growth step between them.
+/// TR-3 (F3's precedence, both ways): row 5's TINYINT payload has an
+/// invalid width, an error of phase A. Before it, each claimed column takes
+/// its page reservation, and a quota that refuses one reports 8001 instead.
+/// F3 reserves each column at its first cell (9C for a word column, and 11C
+/// more at its first datum of 8 bytes or more); its parent (dc3b642) reserved
+/// tags and ends there and grew each column's bytes cell by cell. So which
+/// error a quota reports changes in both directions, and each direction is
+/// pinned at one quota below. The quota sweep checks that every outcome is
+/// one of the two, that every STAGING refusal is a page reservation, and
+/// where F3's outcome switches.
 #[test]
 fn page_reservation_refusal_precedes_a_later_scan_error() {
     const WIDTH: &str = "Failed to decode row v2 data as i64";
     let pk = FieldTypeFlag::from_bits_truncate(2) | FieldTypeFlag::NOT_NULL;
-    let fields = vec![
-        field(FieldTypeTp::LongLong, 20, 0, pk),
-        field(FieldTypeTp::Tiny, 4, 0, FieldTypeFlag::empty()),
-    ];
-    let request = staging_request(&fields);
-    let entries = staging_entries(&fields, C as i64, Some(5), |i, slot| match slot {
+    let handle_field = field(FieldTypeTp::LongLong, 20, 0, pk);
+    let tiny = field(FieldTypeTp::Tiny, 4, 0, FieldTypeFlag::empty());
+    let datetime = field(FieldTypeTp::DateTime, 26, 6, FieldTypeFlag::empty());
+    let value = |i: i64, slot: usize| match slot {
         HANDLE => Datum::I64(handle(i)),
-        _ => Datum::I64(i % 100),
-    });
-    let native = pages(&request, &entries, table_range(), None, None, None);
-    let quota = Some(Arc::new(MemoryQuota::new(64 << 20)));
-    let tiforth = pages(&request, &entries, table_range(), None, quota, None);
-    assert_eq!(tiforth, native);
-    let error = native.last().unwrap().error.clone().unwrap();
-    assert!(error.contains(WIDTH), "{error}");
-    let (mut refused, mut scanned) = (false, false);
-    for capacity in (0..=32 << 10).step_by(8) {
-        let quota = Arc::new(MemoryQuota::new(capacity));
-        let grants = observe_first_page(&quota);
-        let pages = pages(
-            &request,
-            &entries,
-            table_range(),
+        1 => Datum::I64(i % 100),
+        _ => staging_value(i, 2),
+    };
+    // Each row pushes its value columns, then the handle; row 5 fails at
+    // its TINYINT. Rows 0-4 alternate v2 (TINYINT payload 1 B, DATETIME
+    // payload 8 B) and v1 (VAR_INT datum 2 B, VAR_UINT DATETIME datum 10 B);
+    // the handle is an 8-byte integer word.
+    //
+    // Before row 5 the request also holds, after the staging, the decoded
+    // TINYINT (INT_VALUES, 64 B) and the selection's two boolean blocks
+    // (2 x 64 B): AFTER_STAGING = 192 B. The parent's switch points below were
+    // measured by running these fixtures on the parent tree (dc3b642).
+    //
+    // 1. Handle and TINYINT. F3 stages 2 x 9C = 576 B, all at row 0, so it reports
+    //    the width error from 576 + 192 = 768 B. The parent grew each column's
+    //    bytes cell by cell and reports it only from 844 B. At 800 F3 reports the
+    //    width error, where the parent was refused (8001).
+    // 2. Handle, TINYINT and DATETIME. F3 stages 3 x 9C = 864 B at row 0 and the
+    //    DATETIME's arena, 11C = 352 B, at its first v1 datum (row 1), so it
+    //    reports the width error from 1 216 + 192 = 1 408 B. The parent reports it
+    //    from 1 204 B. At 1 208 F3 refuses the arena (8001 at STAGING, 11C) before
+    //    row 5, where the parent reached row 5 and reported the width error.
+    const AFTER_STAGING: usize = 3 * 64;
+    for (fields, f3_needs, pinned, refused) in [
+        (
+            vec![handle_field.clone(), tiny.clone()],
+            2 * 9 * C + AFTER_STAGING,
+            800,
             None,
-            Some(quota.clone()),
-            None,
-        );
-        assert_eq!(quota.in_use(), 0, "{capacity}");
-        let error = pages.last().unwrap().error.clone().expect("row 5 fails");
-        if error.contains(WIDTH) {
-            scanned = true;
-            continue;
+        ),
+        (
+            vec![handle_field, tiny, datetime],
+            3 * 9 * C + 11 * C + AFTER_STAGING,
+            1208,
+            Some(11 * C),
+        ),
+    ] {
+        let request = staging_request(&fields);
+        let entries = staging_entries(&fields, C as i64, Some(5), value);
+        let native = pages(&request, &entries, table_range(), None, None, None);
+        let quota = Some(Arc::new(MemoryQuota::new(64 << 20)));
+        let tiforth = pages(&request, &entries, table_range(), None, quota, None);
+        assert_eq!(tiforth, native);
+        let error = native.last().unwrap().error.clone().unwrap();
+        assert!(error.contains(WIDTH), "{error}");
+        // The scan's error, or the refusal's site and size.
+        let outcome = |capacity: usize| {
+            let quota = Arc::new(MemoryQuota::new(capacity));
+            let grants = observe_first_page(&quota);
+            let pages = pages(
+                &request,
+                &entries,
+                table_range(),
+                None,
+                Some(quota.clone()),
+                None,
+            );
+            assert_eq!(quota.in_use(), 0, "{capacity}");
+            let error = pages.last().unwrap().error.clone().expect("row 5 fails");
+            if error.contains(WIDTH) {
+                return None;
+            }
+            assert!(error.starts_with("8001: "), "{capacity}: {error}");
+            let denial = grants.denial().expect("a refusal");
+            Some((denial.site, denial.layout.layout().size()))
+        };
+        let mut first_scanned = None;
+        for capacity in (0..=4 << 10).step_by(8) {
+            match outcome(capacity) {
+                None => {
+                    first_scanned.get_or_insert(capacity);
+                }
+                Some((site, size)) => {
+                    // A quota that admits the page keeps admitting it.
+                    assert_eq!(first_scanned, None, "{capacity}");
+                    if site == STAGING {
+                        assert!([C, 8 * C, 11 * C].contains(&size), "{capacity}: {size}");
+                    }
+                }
+            }
         }
-        assert!(error.starts_with("8001: "), "{capacity}: {error}");
-        let denial = grants.denial().expect("a refusal");
-        if denial.site == STAGING {
-            let size = denial.layout.layout().size();
-            assert!([C, 8 * C].contains(&size), "{capacity}: {size}");
-            refused = true;
+        assert_eq!(first_scanned, Some(f3_needs));
+        match refused {
+            None => assert_eq!(outcome(pinned), None),
+            Some(size) => assert_eq!(outcome(pinned), Some((STAGING, size))),
         }
     }
-    assert!(refused && scanned);
 }

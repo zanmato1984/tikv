@@ -64,7 +64,7 @@ use tidb_query_datatype::{
     },
     expr::EvalContext,
 };
-use tiforth_memory::{HostMemory, HostVec, HostVecGrowth, MemoryError, SiteId};
+use tiforth_memory::{HostMemory, HostVec, MemoryError, SiteId};
 use tiforth_types::{
     DecimalIntermediate, DecimalIntermediateLayout, IntegerStorage, binary_json::JsonEncoding,
 };
@@ -344,6 +344,13 @@ impl ScanTarget {
             decode: None,
         })
     }
+
+    /// Whether the slot stages each cell as one 64-bit word (the word
+    /// layout, 9 bytes a row) rather than variable cells (20 bytes a row).
+    #[cfg(all(test, feature = "testexport"))]
+    pub(crate) fn stages_words(&self) -> bool {
+        self.check.is_word()
+    }
 }
 
 impl Kind {
@@ -568,9 +575,24 @@ pub(crate) struct Staged {
     memory: HostMemory,
 }
 
-fn install<T>(vec: &mut HostVec<T>, growth: Option<HostVecGrowth>) {
-    if let Some(growth) = growth {
-        vec.commit_growth(growth);
+/// A backing of exactly `len` values for the empty buffer `vec`, admitted
+/// through `memory`, when its own holds fewer: a page reserves what its
+/// capacity needs, not a doubling of an earlier page's backing. The
+/// current backing stays in place until [`install`].
+fn exact<T>(vec: &HostVec<T>, len: usize, memory: &HostMemory) -> Result<Option<HostVec<T>>> {
+    debug_assert!(vec.is_empty());
+    if vec.capacity() >= len {
+        return Ok(None);
+    }
+    let mut fresh = HostVec::new(memory.clone(), STAGING, 0);
+    fresh.try_reserve_exact(len).map_err(memory_error)?;
+    Ok(Some(fresh))
+}
+
+/// Replace `vec` by its admitted backing, releasing the old one.
+fn install<T>(vec: &mut HostVec<T>, fresh: Option<HostVec<T>>) {
+    if let Some(fresh) = fresh {
+        *vec = fresh;
     }
 }
 
@@ -612,7 +634,9 @@ impl Staged {
     }
 
     /// Admit the page's buffers at its first cell, all or nothing: a refused
-    /// buffer drops the others' growth, and every buffer keeps its backing.
+    /// buffer drops the others' new backings, and every buffer keeps its
+    /// own. Each buffer holds exactly the page's capacity, unless its
+    /// backing from an earlier page already holds more.
     #[inline]
     fn begin_cell(&mut self) -> Result<()> {
         if self.tags.is_empty() {
@@ -625,26 +649,14 @@ impl Staged {
     fn reserve_page(&mut self) -> Result<()> {
         let rows = self.rows;
         let memory = &self.memory;
-        let tags = self
-            .tags
-            .try_stage_reserve(rows, memory)
-            .map_err(memory_error)?;
+        let tags = exact(&self.tags, rows, memory)?;
         if self.word {
-            let words = self
-                .words
-                .try_stage_reserve(rows, memory)
-                .map_err(memory_error)?;
+            let words = exact(&self.words, rows, memory)?;
             install(&mut self.tags, tags);
             install(&mut self.words, words);
         } else {
-            let ends = self
-                .ends
-                .try_stage_reserve(rows, memory)
-                .map_err(memory_error)?;
-            let bytes = self
-                .bytes
-                .try_stage_reserve(estimate(rows)?, memory)
-                .map_err(memory_error)?;
+            let ends = exact(&self.ends, rows, memory)?;
+            let bytes = exact(&self.bytes, estimate(rows)?, memory)?;
             install(&mut self.tags, tags);
             install(&mut self.ends, ends);
             install(&mut self.bytes, bytes);
@@ -705,7 +717,7 @@ impl Staged {
     fn push_arena(&mut self, datum: &[u8]) -> Result<()> {
         if self.bytes.is_empty() {
             self.bytes
-                .try_reserve(estimate(self.rows)?)
+                .try_reserve_exact(estimate(self.rows)?)
                 .map_err(memory_error)?;
         }
         let start = self.bytes.len() as u64;

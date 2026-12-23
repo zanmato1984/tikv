@@ -262,6 +262,17 @@ pub(super) fn run() -> Vec<Value> {
     // of 16 bytes (an `Arc` and a row index). When the staging also held the
     // datums' 1 536 bytes (tags, ends and bytes per cell), the key buffer's
     // growth was the refused allocation.
+    //
+    // The pin holds in a narrow window. Let H be the quota left before the
+    // 129th group. The key buffer grows (2 080 B, then its old 1 056 B
+    // backing is released), the COUNT states grow alike, and the
+    // representatives' 4 128 B is refused: 3 104 <= H < 6 176. The parent's
+    // refusal of the key buffer with 1 536 B more staging live gave
+    // H - 1 536 < 2 080, so H < 3 616: H is within 512 B of the lower edge.
+    // An increase of at most 512 B in what is live before the 129th group
+    // (the decoded page, the staging, the operator's state) moves the
+    // refusal to the COUNT states (0xa626); a decrease of more than 2 560 B
+    // moves it past the representatives.
     // Multiple tasks build separate partial tables.
     if crate::runner::harness_task_count().get() == 1 {
         assert_eq!(denied.site, tiforth_operator::hash_agg::GROUP_VALUES_SITE);

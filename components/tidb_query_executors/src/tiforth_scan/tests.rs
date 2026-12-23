@@ -1265,6 +1265,12 @@ fn a_page_admits_each_column_once() {
 
 /// TS-2: a row v2 word is decoded once, at its phase-A check. The decoded
 /// column and the encoder read the staged word.
+///
+/// The counter guards phase A only. A word slot no longer stores the
+/// payload, so phase B has nothing it could decode again (a `Source::V2` of
+/// a word type is the internal `unstaged` error), and this test's ablation
+/// (`A6-double-decode`, a second check in `push_v2`) is a token one: it
+/// shows the counter counts, not that a second decode is otherwise possible.
 #[test]
 fn each_row_v2_word_is_decoded_once() {
     const N: usize = 64;
@@ -1810,6 +1816,103 @@ fn datums_across_the_word_boundary() {
                 .unwrap();
                 assert_eq!(failure.map(|(row, _)| row), Some(1), "{name} {len}");
             }
+        }
+    }
+}
+
+/// A page reserves exactly its capacity: a slot whose backing from an
+/// earlier page is smaller admits buffers of the new capacity, not a
+/// doubling of the old (64 then 68 rows admit 68 rows' buffers, not 128). A
+/// smaller page admits nothing and keeps the larger backing.
+#[test]
+fn a_larger_page_reserves_exactly_its_capacity() {
+    let config = config();
+    let mut ctx = EvalContext::new(config.clone());
+    let varchar = field(FieldTypeTp::VarChar, 64, 0, FieldTypeFlag::empty());
+    let long = key(&mut ctx, Datum::I64(-3));
+    // Tags, words and the arena of a word page; tags, ends and bytes of a
+    // variable page: 1, 8 and 11 bytes a row each.
+    let admitted = |pages: &[usize]| -> Vec<usize> {
+        pages
+            .iter()
+            .flat_map(|&rows| [rows, 8 * rows, 11 * rows])
+            .collect()
+    };
+    for (native, word) in [(bigint(), true), (varchar, false)] {
+        let (host, memory) = CountingHost::new(usize::MAX / 2);
+        let (handle, mut sink) = sink_of(decoded(&native, &config), memory);
+        for (rows, pages, capacity) in [
+            (64, vec![64], 64),
+            (68, vec![64, 68], 68),
+            (32, vec![64, 68], 68),
+            (68, vec![64, 68], 68),
+        ] {
+            let cells: Vec<Cell> = if word {
+                let mut cells = word_cells(&mut ctx, rows);
+                cells[1] = long.clone();
+                cells
+            } else {
+                (0..rows)
+                    .map(|i| Cell::V2(vec![b'a' + (i % 26) as u8; 5]))
+                    .collect()
+            };
+            stage(&mut sink, rows, &cells).unwrap();
+            assert_eq!(host.staging(), admitted(&pages), "{word} {rows}");
+            assert_eq!(staged_of(&sink).tags.capacity(), capacity, "{word} {rows}");
+            recycle(&handle, &mut sink, rows, &mut ctx);
+        }
+    }
+}
+
+/// A datum of 0xffff bytes or more is referenced through an 8-byte length
+/// before it in the arena. Only a corrupt cell is that long in a word
+/// column: it reads back whole, fails at its row with native's error, and
+/// the encoder writes it verbatim.
+#[test]
+fn a_datum_past_the_short_reference() {
+    let config = config();
+    let mut ctx = EvalContext::new(config.clone());
+    let native = bigint();
+    let small = value(&mut ctx, Datum::I64(5));
+    for len in [0xffff, 70_000] {
+        // COMPACT_BYTES, a 3-byte varint length, and the bytes.
+        let long = datum::encode_value(&mut ctx, &[Datum::Bytes(vec![b'x'; len - 4])]).unwrap();
+        assert_eq!(long.len(), len);
+        let cells = vec![small.clone(), Cell::Datum(long.clone()), small.clone()];
+        let name = format!("datum of {len} bytes");
+
+        let (_handle, mut sink) = sink_of(decoded(&native, &config), memory());
+        stage(&mut sink, cells.len(), &cells).unwrap();
+        let staged = staged_of(&sink);
+        let kinds: Vec<u8> = (0..cells.len())
+            .map(|row| staged.tags[row] & KIND)
+            .collect();
+        assert_eq!(kinds, [INLINE, DATUM, INLINE], "{name}");
+        assert_eq!(u64::from_le_bytes(staged.words[1]) & LONG, LONG, "{name}");
+        assert_eq!(staged.bytes.len(), 8 + len, "{name}");
+        assert!(matches!(staged.source(1), Source::Datum(d) if d == long.as_slice()));
+        assert_eq!(staged.stored_len(1), len, "{name}");
+
+        same(&name, &native, cells.clone(), &config);
+        let (_, failure) = scanned(
+            decoded(&native, &config),
+            &cells,
+            &config,
+            PART_LIMIT,
+            memory(),
+        )
+        .unwrap();
+        assert_eq!(failure.map(|(row, _)| row), Some(1), "{name}");
+
+        let (handle, mut sink) = sink_of(ScanTarget::stored(&native).unwrap(), memory());
+        stage(&mut sink, cells.len(), &cells).unwrap();
+        assert!(sink.publish(cells.len(), &mut ctx).is_none());
+        let page = handle.take(cells.len()).unwrap().unwrap();
+        let (stored, base) = page.stored(0).unwrap();
+        for (row, cell) in cells.iter().enumerate() {
+            let mut datum = Vec::new();
+            stored.write_datum(base + row, &native, &mut datum).unwrap();
+            assert_eq!(datum, native_datum(&native, cell), "{name} row {row}");
         }
     }
 }

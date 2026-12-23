@@ -30,22 +30,13 @@ fn dual_locate_refunds_first_input_when_second_is_denied() {
     // (`tiforth_scan::Staged::reserve_page`): tags (1 B) and words (8 B) per
     // row for the MEDIUMINT start, whose v1 datums fit in the word; tags,
     // ends (8 B) and the 11 B estimate per row for each VARBINARY.
+    // The scan's own choice of layout for each column.
     let words: Vec<bool> = scan_fields(&case.dag)
         .iter()
         .map(|f| {
-            [
-                FieldTypeTp::Tiny,
-                FieldTypeTp::Short,
-                FieldTypeTp::Int24,
-                FieldTypeTp::Long,
-                FieldTypeTp::LongLong,
-                FieldTypeTp::Date,
-                FieldTypeTp::DateTime,
-                FieldTypeTp::Timestamp,
-                FieldTypeTp::Duration,
-            ]
-            .iter()
-            .any(|&tp| f.get_tp() == tp as i32)
+            crate::tiforth_scan::ScanTarget::stored(f)
+                .expect("a claimed scan column")
+                .stages_words()
         })
         .collect();
     assert_eq!(words, [false, false, true]);
