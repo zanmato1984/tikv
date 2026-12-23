@@ -267,6 +267,41 @@ pub trait JsonDecoder: NumberDecoder {
         };
         Ok(Json::new(tp, Vec::from(value)))
     }
+
+    /// Borrow one native frame for the Arrow scan and JSON literals. Keep
+    /// the framing, read order and errors identical to `read_json`.
+    fn read_json_ref(&mut self) -> Result<JsonRef<'_>> {
+        if self.bytes().is_empty() {
+            // The native diagnostic includes the source location of box_err!.
+            return Err(self.read_json().expect_err("empty JSON has no type byte"));
+        }
+        let tp: JsonType = self.read_u8()?.try_into()?;
+        let value = match tp {
+            JsonType::Object | JsonType::Array => {
+                let value = self.bytes();
+                let data_size = NumberCodec::decode_u32_le(&value[ELEMENT_COUNT_LEN..]) as usize;
+                self.read_bytes(data_size)?
+            }
+            JsonType::String => {
+                let value = self.bytes();
+                let (str_len, len_len) = NumberCodec::try_decode_var_u64(value)?;
+                self.read_bytes(str_len as usize + len_len)?
+            }
+            JsonType::I64 | JsonType::U64 | JsonType::Double => self.read_bytes(NUMBER_LEN)?,
+            JsonType::Literal => self.read_bytes(LITERAL_LEN)?,
+            JsonType::Opaque => {
+                let value = self.bytes();
+                // the first byte of opaque stores the MySQL type code
+                let (opaque_bytes_len, len_len) = NumberCodec::try_decode_var_u64(&value[1..])?;
+                self.read_bytes(opaque_bytes_len as usize + len_len + 1)?
+            }
+            JsonType::Date | JsonType::Datetime | JsonType::Timestamp => {
+                self.read_bytes(TIME_LEN)?
+            }
+            JsonType::Time => self.read_bytes(DURATION_LEN)?,
+        };
+        Ok(JsonRef::new(tp, value))
+    }
 }
 
 impl<T: BufferReader> JsonDecoder for T {}
