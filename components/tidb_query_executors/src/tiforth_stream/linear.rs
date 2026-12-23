@@ -994,6 +994,25 @@ impl<Src: BatchExecutor> Stream<Src> {
         self.imports = Some(loaded.inputs);
         let physical = loaded.physical;
         let direct = loaded.direct;
+        // The nodes are in visit order, scan side first. A stage whose feed
+        // ends in an error has not finished, as a native executor that
+        // returns the error: the child's failure (which also ends the feed
+        // above, as `last`), the scan's or the fragment's ends every stage,
+        // and a typed error ends its node and the nodes above it. The nodes
+        // below returned their last batch before it, so they finished. A
+        // LIMIT that discards the child's error below does not change how
+        // the child ended. A NOT NULL receipt, checked on the fragment's
+        // output after every filter, has no owner node either: as the
+        // fragment's failure, it ends every stage.
+        #[cfg(feature = "testexport")]
+        let child_failed = child.is_drained.is_err();
+        #[cfg(feature = "testexport")]
+        let receipt_failed = loaded.receipts.as_ref().is_some_and(|receipts| {
+            delivery
+                .pages
+                .iter()
+                .any(|page| receipts.iter().any(|input| input.check(page).is_err()))
+        });
         for node in &self.nodes {
             for typed in &node.typed {
                 typed.take_warnings(&mut child.warnings);
@@ -1001,17 +1020,17 @@ impl<Src: BatchExecutor> Stream<Src> {
                     failure = Some(error);
                 }
             }
-        }
-        // A stage whose feed ends in an error has not finished, as a native
-        // executor that returns the error: the scan's failure, the
-        // fragment's, or a typed one from any node. A LIMIT that discards
-        // the child's error below does not change how the child ended.
-        #[cfg(feature = "testexport")]
-        {
-            let failed = loaded.failure.is_some() || delivery.error.is_some() || failure.is_some();
-            for observer in self.nodes.iter().filter_map(|node| node.observer.as_ref()) {
+            #[cfg(feature = "testexport")]
+            if let Some(observer) = &node.observer {
                 let mut trace = observer.lock().unwrap();
-                trace.finishes += usize::from(delivery.finished && !failed);
+                trace.finishes += usize::from(
+                    delivery.finished
+                        && !child_failed
+                        && !receipt_failed
+                        && loaded.failure.is_none()
+                        && delivery.error.is_none()
+                        && failure.is_none(),
+                );
                 trace.resumes += usize::from(delivery.resumed);
             }
         }
@@ -1046,16 +1065,17 @@ impl<Src: BatchExecutor> Stream<Src> {
                 if !end.pages.is_empty() {
                     return Err(diagnostic("unexpected output after satisfied LIMIT"));
                 }
-                // Not finished if the end feed left a typed error, which
-                // the result's finish then returns.
+                // As above: a typed error the end feed left, which the
+                // result's finish then returns, ends its node and the nodes
+                // above it.
                 #[cfg(feature = "testexport")]
                 {
-                    let failed = self
-                        .nodes
-                        .iter()
-                        .any(|node| node.typed.iter().any(|typed| typed.has_error()));
-                    for watch in self.nodes.iter().filter_map(|node| node.observer.as_ref()) {
-                        watch.lock().unwrap().finishes += usize::from(end.finished && !failed);
+                    let mut failed = false;
+                    for node in &self.nodes {
+                        failed |= node.typed.iter().any(|typed| typed.has_error());
+                        if let Some(watch) = &node.observer {
+                            watch.lock().unwrap().finishes += usize::from(end.finished && !failed);
+                        }
                     }
                 }
             }

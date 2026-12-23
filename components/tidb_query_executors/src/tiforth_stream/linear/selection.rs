@@ -616,8 +616,10 @@ fn one_task_resumes_for_real_pages_and_continues_the_same_second_input() {
         // A page's survivors leave in one offer (#187): no continuation.
         assert_eq!(trace.continuations, 0);
         assert_eq!(trace.resumes, 1);
-        // An upstream failure is terminal after the prefix is delivered.
-        assert_eq!(trace.finishes, 1);
+        // An upstream failure is terminal after the prefix is delivered,
+        // and, as a native Selection that returns it, the stage has not
+        // finished.
+        assert_eq!(trace.finishes, usize::from(!child_failed));
         assert_eq!(quota.in_use(), 0);
     }
 }

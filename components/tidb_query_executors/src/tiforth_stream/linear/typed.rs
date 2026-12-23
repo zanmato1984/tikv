@@ -98,6 +98,147 @@ fn typed_nonnull_surviving_null_is_rejected_at_receipt() {
     assert!(error.contains("NullabilityViolation"), "{error}");
 }
 
+// Two Selections over one last page; the upper one's condition overflows
+// on every row. Natively the lower Selection returned the page and
+// finished. Here both nodes are stages of one fused fragment, which
+// finishes or fails as a whole (`Fragment::feed`), so neither finishes. The
+// meter_read checker accepts either count for an upstream stage.
+#[cfg(feature = "testexport")]
+#[test]
+fn an_error_in_a_fused_fragment_ends_every_stage() {
+    let column = || Expr::column_ref(0, FieldTypeTp::LongLong);
+    let lower = Expr::scalar_func(ScalarFuncSig::GtInt, FieldTypeTp::LongLong)
+        .push_child(column())
+        .push_child(Expr::constant_int(0))
+        .build();
+    let upper = Expr::scalar_func(ScalarFuncSig::GtInt, FieldTypeTp::LongLong)
+        .push_child(
+            Expr::scalar_func(ScalarFuncSig::PlusInt, FieldTypeTp::LongLong)
+                .push_child(column())
+                .push_child(Expr::constant_int(i64::MAX)),
+        )
+        .push_child(Expr::constant_int(0))
+        .build();
+    let source = MockExecutor::new(
+        vec![FieldTypeTp::LongLong.into()],
+        vec![BatchExecuteResult {
+            physical_columns: LazyBatchColumnVec::from(vec![VectorValue::Int(
+                vec![Some(5); 3].into(),
+            )]),
+            logical_rows: vec![0, 1, 2],
+            warnings: EvalConfig::default().new_eval_warnings(),
+            is_drained: Ok(BatchExecIsDrain::Drain),
+        }],
+    );
+    let (error, below, above) = two_selections("finish-fused", source, lower, upper);
+    assert!(error.contains("BIGINT value is out of range"), "{error}");
+    assert_eq!(below, (1, 0));
+    assert_eq!(above, (1, 0));
+}
+
+// The upper Selection lets a physical NULL through its NOT NULL operands.
+// The receipt rejects it on the fragment's output, after every filter, and
+// belongs to no node: as the fragment's own failure, it ends every stage.
+#[cfg(feature = "testexport")]
+#[test]
+fn a_receipt_failure_ends_every_stage() {
+    use tidb_query_datatype::{FieldTypeFlag, codec::data_type::Real};
+
+    let mut double: FieldType = FieldTypeTp::Double.into();
+    double.set_flag(FieldTypeFlag::NOT_NULL.bits());
+    let operand = |slot| {
+        let mut column = Expr::column_ref(slot, FieldTypeTp::Double).build();
+        column
+            .mut_field_type()
+            .set_flag(FieldTypeFlag::NOT_NULL.bits());
+        column
+    };
+    let lower = Expr::scalar_func(ScalarFuncSig::GtInt, FieldTypeTp::LongLong)
+        .push_child(Expr::column_ref(2, FieldTypeTp::LongLong))
+        .push_child(Expr::constant_int(0))
+        .build();
+    let mut upper = Expr::scalar_func(ScalarFuncSig::NullEqReal, FieldTypeTp::LongLong).build();
+    upper.mut_children().push(operand(0));
+    upper.mut_children().push(operand(1));
+    let real = |values: &[Option<f64>]| {
+        let values: Vec<_> = values
+            .iter()
+            .map(|value| value.map(|value| Real::new(value).unwrap()))
+            .collect();
+        VectorValue::Real(values.into())
+    };
+    let source = MockExecutor::new(
+        vec![double.clone(), double, FieldTypeTp::LongLong.into()],
+        vec![BatchExecuteResult {
+            physical_columns: LazyBatchColumnVec::from(vec![
+                real(&[Some(1.0), None, Some(3.0)]),
+                real(&[Some(1.0), None, Some(2.0)]),
+                VectorValue::Int(vec![Some(5); 3].into()),
+            ]),
+            logical_rows: vec![0, 1, 2],
+            warnings: EvalConfig::default().new_eval_warnings(),
+            is_drained: Ok(BatchExecIsDrain::Drain),
+        }],
+    );
+    let (error, below, above) = two_selections("finish-receipt", source, lower, upper);
+    assert!(error.contains("NullabilityViolation"), "{error}");
+    assert_eq!(below, (1, 0));
+    assert_eq!(above, (1, 0));
+}
+
+/// Run `lower` then `upper` as two Selection nodes over `source`'s one page
+/// and return the error with each node's (pipe inputs, finishes).
+#[cfg(feature = "testexport")]
+fn two_selections(
+    id: &str,
+    source: MockExecutor,
+    lower: tipb::Expr,
+    upper: tipb::Expr,
+) -> (String, (usize, usize), (usize, usize)) {
+    use crate::tiforth_projection_test::observe;
+
+    let config = Arc::new(EvalConfig::default());
+    let quota = Arc::new(MemoryQuota::new(64 << 20));
+    let statement =
+        RequestStatement::new(crate::tiforth_resolved::statement_settings(&config).unwrap());
+    let ids = [format!("{id}-below"), format!("{id}-above")];
+    let observed = ids.each_ref().map(|id| observe(id));
+    let mut builder = Builder::new(
+        source.schema(),
+        config.clone(),
+        crate::tiforth_memory::host_memory(quota.clone()),
+        NonZeroUsize::MIN,
+    );
+    for (slot, (id, condition)) in ids.iter().zip([lower, upper]).enumerate() {
+        let mut desc = Selection::default();
+        desc.set_conditions(vec![condition].into());
+        assert!(matches!(
+            builder
+                .selection(slot, id, &desc, config.clone(), &statement)
+                .unwrap(),
+            Binding::Bound(())
+        ));
+    }
+    let mut selected = builder
+        .finish(
+            source,
+            None,
+            &crate::runner::routes::Routes::new(true, None),
+        )
+        .expect("valid pipeline");
+    let error = block_on(selected.next_batch(32))
+        .is_drained
+        .unwrap_err()
+        .to_string();
+    drop(selected);
+    assert_eq!(quota.in_use(), 0);
+    let [below, above] = observed.map(|o| {
+        let trace = o.trace.lock().unwrap();
+        (trace.pipe_inputs, trace.finishes)
+    });
+    (error, below, above)
+}
+
 // A and C carry only valid values. B contains a physical NULL in a
 // filtered row under each NOT NULL declaration. Each page keeps its own
 // Arrow schema through Selection and the receipt of its final survivors.
