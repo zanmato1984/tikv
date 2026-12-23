@@ -1805,6 +1805,105 @@ fn host_output_schema_shares_what_already_matches() {
     assert!(!physical.field(1).is_nullable());
 }
 
+/// TK-4: TopN and a scalar aggregate take their input schema from the
+/// projection they build (`Projection::output_schema`). Before bind once they
+/// rebuilt it with `Projection::bound_output_schema(&outputs)`. Both
+/// schemas must be equal. `Schema`'s `==` compares the schema metadata and,
+/// for every field, its name, data type, nullability and metadata.
+#[test]
+fn read_back_input_schemas_equal_the_bound_output_schema() {
+    use tipb::ScalarFuncSig;
+    use tipb_helper::ExprDefBuilder;
+
+    let nullable = FieldType::from(FieldTypeTp::LongLong);
+    let mut not_null = nullable.clone();
+    not_null.set_flag(FieldTypeFlag::NOT_NULL.bits());
+    let native = [nullable, not_null];
+    // A column reference as `bind_top_n` makes one for its payload.
+    let column = |slot: usize| {
+        let mut expr = ExprDefBuilder::column_ref(slot, FieldTypeTp::LongLong).build();
+        expr.set_field_type(native[slot].clone());
+        expr
+    };
+    // A computed input next to the plain column reads.
+    let sum = ExprDefBuilder::scalar_func(ScalarFuncSig::PlusInt, FieldTypeTp::LongLong)
+        .push_child(column(0))
+        .push_child(column(1))
+        .build();
+    let config = Arc::new(EvalConfig::default());
+    let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+    let statement = RequestStatement::new(settings);
+    let quota = Arc::new(MemoryQuota::new(32 << 20));
+    let bound_output_schema = |exprs: &[Expr], id: &str| {
+        let inputs = BoundInputs::bind(exprs, &native, config.clone(), &statement, id, false)
+            .unwrap()
+            .into_option()
+            .expect("the inputs must bind");
+        Projection::<HashAggTypes>::bound_output_schema(&BlockingPlan::outputs(
+            inputs.bound.iter(),
+            0,
+        ))
+        .unwrap()
+    };
+
+    // TopN over [col0, col1] ORDER BY col0 + col1: the payload columns, then
+    // the key.
+    let mut by = tipb::ByItem::default();
+    by.set_expr(sum.clone());
+    let mut top = tipb::TopN::default();
+    top.set_limit(4);
+    top.mut_order_by().push(by);
+    let plan = BlockingPlan::bind_top_n(
+        &top,
+        &native,
+        config.clone(),
+        &statement,
+        quota.clone().into(),
+        NonZeroUsize::MIN,
+        "read-back-top-n",
+        Budget::default(),
+    )
+    .unwrap()
+    .into_option()
+    .expect("TopN must bind");
+    assert_eq!(
+        *plan.state.input.schema,
+        bound_output_schema(&[column(0), column(1), sum.clone()], "read-back-top-n")
+    );
+
+    // A scalar aggregate COUNT(col0), MAX(col0 + col1): its inputs are the
+    // two arguments.
+    let mut count = ExprDefBuilder::aggr_func(ExprType::Count, FieldTypeTp::LongLong)
+        .push_child(column(0))
+        .build();
+    count.set_agg_func_mode(AggFunctionMode::Partial1Mode);
+    let mut max = ExprDefBuilder::aggr_func(ExprType::Max, FieldTypeTp::LongLong)
+        .push_child(sum.clone())
+        .build();
+    max.set_agg_func_mode(AggFunctionMode::Partial1Mode);
+    let mut request = Aggregation::default();
+    request.mut_agg_func().push(count);
+    request.mut_agg_func().push(max);
+    let plan = BlockingPlan::bind_aggregate(
+        AggregateKind::Scalar,
+        &request,
+        &native,
+        config.clone(),
+        &statement,
+        quota.clone().into(),
+        NonZeroUsize::MIN,
+        "read-back-scalar-agg",
+        Budget::default(),
+    )
+    .unwrap()
+    .into_option()
+    .expect("the scalar aggregate must bind");
+    assert_eq!(
+        *plan.state.input.schema,
+        bound_output_schema(&[column(0), sum], "read-back-scalar-agg")
+    );
+}
+
 /// HashAgg decides before its input projections are built: a HashAgg that
 /// refuses its shape (group progress over two input tasks) builds neither.
 /// The order before bind once built both and discarded them.

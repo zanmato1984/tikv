@@ -882,11 +882,46 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                 #[cfg(test)]
                 let (decision, prebuilt) = match (decision, expression_quota) {
                     (Some(chosen), Some(quota)) if crate::tiforth_construction_test::legacy() => {
-                        let plan = chosen.build(&mut desc, schema, quota, observer_id)?;
-                        if plan.is_none() {
-                            reason = "K28".into();
+                        match chosen.build(&mut desc, schema, quota, observer_id)? {
+                            Some(plan) => (None, Some(plan)),
+                            // Only an integer plan builds nothing. The order
+                            // before bind once then fell through to the
+                            // resolved binder, which bound and built at once.
+                            None => {
+                                use crate::tiforth_projection::{
+                                    Plan, resolved::requires_native_typed_value,
+                                };
+                                let statement = statement
+                                    .as_ref()
+                                    .expect("a specialized decision has a statement");
+                                let binding =
+                                    if desc.has_child() || !desc.get_rpn_exprs().is_empty() {
+                                        Binding::Native("K28".into())
+                                    } else if requires_native_typed_value(
+                                        desc.get_exprs(),
+                                        schema,
+                                        &config,
+                                    ) {
+                                        Binding::Native("K12".into())
+                                    } else {
+                                        Plan::bind_for_runner(
+                                            &desc,
+                                            schema,
+                                            quota.clone(),
+                                            config.clone(),
+                                            statement,
+                                            observer_id,
+                                        )?
+                                    };
+                                match binding {
+                                    Binding::Bound(plan) => (None, Some(plan)),
+                                    Binding::Native(code) => {
+                                        reason = code;
+                                        (None, None)
+                                    }
+                                }
+                            }
                         }
-                        (None, plan)
                     }
                     (decision, _) => (decision, None),
                 };

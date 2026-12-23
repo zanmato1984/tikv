@@ -80,10 +80,12 @@ pub(crate) fn legacy() -> bool {
     LEGACY.get()
 }
 
-/// Run `f` with the pre-bind-once order: a context per binding, a
-/// projection built before the alias decision, the aggregate bound after its
-/// input projections, and a Selection condition built before the next one
-/// is admitted.
+/// Run `f` with the pre-bind-once order: a context per binding; in a
+/// Projection's integer plan, eligibility checked after allocating and no
+/// pre-check of a non-BOOLEAN call (so the catalog binds it twice); a
+/// projection built before the alias decision; the aggregate bound after its
+/// input projections; and a Selection condition built before the next one is
+/// admitted.
 pub(crate) fn with_legacy<T>(f: impl FnOnce() -> T) -> T {
     struct Reset(bool);
     impl Drop for Reset {

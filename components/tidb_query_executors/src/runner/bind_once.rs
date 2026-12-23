@@ -1,11 +1,12 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Bind once: a request validates one statement context, refuses an integer
-//! plan before allocating it, binds a call in the catalog once, and builds
-//! only the projection the stream attaches. Each test also runs the order
-//! before bind once (`tiforth_construction_test::with_legacy`), which the
-//! test would reject; the equivalence guard runs both orders and compares
-//! everything a client or an observer can see.
+//! Bind once: a request validates one statement context, refuses a
+//! Projection's integer plan before allocating it, lets only the resolved
+//! binder ask the catalog to bind a Projection call the integer plan would
+//! refuse, and builds only the projection the stream attaches. Each test also
+//! runs the order before bind once (`tiforth_construction_test::with_legacy`),
+//! which the test would reject; the equivalence guard runs both orders and
+//! compares everything a client or an observer can see.
 use tidb_query_datatype::{FieldTypeTp, expr::Flag};
 use tipb::Expr;
 
@@ -459,9 +460,10 @@ fn the_integer_plan_refuses_before_it_allocates() {
     assert_eq!(columns.ledger.projection_builds, 1);
 }
 
-/// The double catalog bind: `PlusInt(col0, col1)` passes the integer plan's
-/// eligibility, but its result is not BOOLEAN. The integer plan no longer
-/// asks the catalog to bind it before the resolved binder does.
+/// The double catalog bind, in a Projection: `PlusInt(col0, col1)` passes
+/// the eligibility check of the Projection's integer plan, but its result is
+/// not BOOLEAN. The integer plan (`Plan::check`) no longer asks the catalog
+/// to bind it before the resolved binder does.
 #[test]
 fn integer_arithmetic_over_columns_is_bound_once() {
     let shape = added("catalog");

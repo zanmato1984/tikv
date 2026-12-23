@@ -98,7 +98,8 @@ impl<'a> HostTree for Integers<'a> {
 
 /// A call `Integers::on_bound` refuses whatever the catalog binds: every
 /// entry of its signature returns a fixed result that is not BOOLEAN. The
-/// catalog then need not bind it, nor the resolved binder after it.
+/// Projection's integer plan then need not ask the catalog to bind it; the
+/// resolved binder that runs next binds it once.
 fn bound_non_boolean(expr: &Expr) -> bool {
     expr.get_tp() == ExprType::ScalarFunc
         && (host_binding().boolean_result(scalar_sig(expr)) == Some(false)
