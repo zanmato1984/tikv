@@ -379,11 +379,13 @@ impl ResultStages {
                     *status = Err(error);
                 }
             }
-            #[cfg(feature = "testexport")]
-            if let Some(watch) = &node.observer {
-                watch.lock().unwrap().finishes +=
-                    usize::from(matches!(status, Ok(BatchExecIsDrain::Drain)));
-            }
+        }
+        // Counted once every node's error is known: a later node's error
+        // ends the request, so no stage has finished.
+        #[cfg(feature = "testexport")]
+        for watch in self.nodes.iter().filter_map(|node| node.observer.as_ref()) {
+            watch.lock().unwrap().finishes +=
+                usize::from(matches!(status, Ok(BatchExecIsDrain::Drain)));
         }
     }
 

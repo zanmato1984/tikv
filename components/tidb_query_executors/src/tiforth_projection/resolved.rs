@@ -979,6 +979,11 @@ impl TypedInputs {
     pub(crate) fn take_error(&self) -> Option<Error> {
         self.conditions.lock().unwrap().error.take().map(Into::into)
     }
+    /// Whether an error is waiting for [`Self::take_error`].
+    #[cfg(feature = "testexport")]
+    pub(crate) fn has_error(&self) -> bool {
+        self.conditions.lock().unwrap().error.is_some()
+    }
     pub(crate) fn take_warnings(&self, warnings: &mut EvalWarnings) {
         drain_warnings(&mut self.conditions.lock().unwrap().warnings, warnings);
     }

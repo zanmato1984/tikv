@@ -1001,10 +1001,17 @@ impl<Src: BatchExecutor> Stream<Src> {
                     failure = Some(error);
                 }
             }
-            #[cfg(feature = "testexport")]
-            if let Some(observer) = &node.observer {
+        }
+        // A stage whose feed ends in an error has not finished, as a native
+        // executor that returns the error: the scan's failure, the
+        // fragment's, or a typed one from any node. A LIMIT that discards
+        // the child's error below does not change how the child ended.
+        #[cfg(feature = "testexport")]
+        {
+            let failed = loaded.failure.is_some() || delivery.error.is_some() || failure.is_some();
+            for observer in self.nodes.iter().filter_map(|node| node.observer.as_ref()) {
                 let mut trace = observer.lock().unwrap();
-                trace.finishes += usize::from(delivery.finished);
+                trace.finishes += usize::from(delivery.finished && !failed);
                 trace.resumes += usize::from(delivery.resumed);
             }
         }
@@ -1039,9 +1046,17 @@ impl<Src: BatchExecutor> Stream<Src> {
                 if !end.pages.is_empty() {
                     return Err(diagnostic("unexpected output after satisfied LIMIT"));
                 }
+                // Not finished if the end feed left a typed error, which
+                // the result's finish then returns.
                 #[cfg(feature = "testexport")]
-                for watch in self.nodes.iter().filter_map(|node| node.observer.as_ref()) {
-                    watch.lock().unwrap().finishes += usize::from(end.finished);
+                {
+                    let failed = self
+                        .nodes
+                        .iter()
+                        .any(|node| node.typed.iter().any(|typed| typed.has_error()));
+                    for watch in self.nodes.iter().filter_map(|node| node.observer.as_ref()) {
+                        watch.lock().unwrap().finishes += usize::from(end.finished && !failed);
+                    }
                 }
             }
             // A native child can return an error after this valid
