@@ -47,7 +47,7 @@ use tiforth_types::{
     LogicalSchema, PhysicalLayout, SqlKind, SqlType,
     binary_json::JsonEncoding,
     mysql::{FieldMetadata, FieldPurpose},
-    statement::ReportedCondition,
+    statement::RenderedCondition,
 };
 #[cfg(test)]
 use tikv_util::memory::MemoryQuota;
@@ -805,8 +805,8 @@ struct Conditions {
     error: Option<CodecError>,
 }
 
-fn render(report: ReportedCondition<'_>) -> Option<CodecError> {
-    if report == tiforth_functions::scalar::decimal_overflow() {
+fn render(report: RenderedCondition<'_>) -> Option<CodecError> {
+    if tiforth_functions::scalar::decimal_overflow().with_rendered(|overflow| report == overflow) {
         return Some(CodecError::overflow("", ""));
     }
     // The string cast family reports character lengths. A DATETIME(6)
@@ -1470,7 +1470,7 @@ impl BoundInputs {
     ) -> impl Fn(
         usize,
         ConditionLevel,
-        ReportedCondition<'_>,
+        RenderedCondition<'_>,
     ) -> std::result::Result<(), KernelError>
     + Send
     + Sync
@@ -1642,7 +1642,7 @@ mod render_codes {
     }
 
     fn rendered(report: ReportedCondition<'_>) -> Option<(i32, String)> {
-        render(report).and_then(|error| {
+        report.with_rendered(render).and_then(|error| {
             error
                 .evaluation_message()
                 .map(|(message, code)| (code, message.to_owned()))
@@ -1664,7 +1664,7 @@ mod render_codes {
         }
         for args in [[0, 0], [-1, 2], [2, 2], [5, 2]] {
             report.template.signed_args = args;
-            assert!(render(report).is_none());
+            assert!(report.with_rendered(render).is_none());
         }
         for mut other in [
             literal(1406, b"HY000", 1406, 1, &[]),
@@ -1672,7 +1672,7 @@ mod render_codes {
             literal(1406, b"22001", 1406, 1, &[b"stale"]),
         ] {
             other.template.signed_args[1] = 2;
-            assert!(render(other).is_none());
+            assert!(other.with_rendered(render).is_none());
         }
     }
 
@@ -1817,13 +1817,14 @@ mod render_codes {
     #[test]
     fn known_gaps_stay_visible() {
         assert!(
-            render(literal(
+            literal(
                 3140,
                 b"22032",
                 3140,
                 0,
                 &[b"The document root must not be followed by other values."],
-            ))
+            )
+            .with_rendered(render)
             .is_none()
         );
     }
