@@ -20,6 +20,15 @@ pub struct ChunkedVecJson {
 }
 
 impl ChunkedVecJson {
+    /// Append a borrowed native cell directly to the compact vector.
+    pub fn push_ref(&mut self, value: JsonRef<'_>) {
+        self.bitmap.push(true);
+        self.data.push(value.get_type() as u8);
+        self.data.extend_from_slice(value.value());
+        self.var_offset.push(self.data.len());
+        self.length += 1;
+    }
+
     #[inline]
     pub fn get(&self, idx: usize) -> Option<JsonRef<'_>> {
         assert!(idx < self.len());
