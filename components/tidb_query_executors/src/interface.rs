@@ -13,6 +13,8 @@ use tidb_query_common::{
 use tidb_query_datatype::{codec::batch::LazyBatchColumnVec, expr::EvalWarnings};
 use tipb::FieldType;
 
+pub use crate::tiforth_wire::ArrowOutput;
+
 /// Combines an `ExecSummaryCollector` with another type. This inner type `T`
 /// typically `Executor`/`BatchExecutor`, such that `WithSummaryCollector<C, T>`
 /// would implement the same trait and collects the statistics into `C`.
@@ -88,6 +90,25 @@ pub trait BatchExecutor: Send {
 
     fn can_be_cached(&self) -> bool;
 
+    /// Asks the DAG root to hand the Arrow pages of each batch to the
+    /// runner's response encoder (`take_arrow_output`) instead of writing
+    /// them back into TiKV columns. The runner asks once, right after it
+    /// builds a tree that no intermediate output channel reads. Returns
+    /// whether this executor will. A TiForth LIMIT passes the request to its
+    /// child; every other executor keeps returning TiKV columns.
+    fn route_arrow_output(&mut self) -> bool {
+        false
+    }
+
+    /// The Arrow pages of the last `next_batch` of a root that accepted
+    /// `route_arrow_output`. That batch has no physical columns and one
+    /// logical row (`0..n`) per row of these pages, so summaries and paging
+    /// count them as before. A batch that fails drops its pages with its
+    /// rows.
+    fn take_arrow_output(&mut self) -> Option<ArrowOutput> {
+        None
+    }
+
     fn collect_summary(
         self,
         output_index: usize,
@@ -152,6 +173,14 @@ impl<T: BatchExecutor + ?Sized> BatchExecutor for Box<T> {
     fn can_be_cached(&self) -> bool {
         (**self).can_be_cached()
     }
+
+    fn route_arrow_output(&mut self) -> bool {
+        (**self).route_arrow_output()
+    }
+
+    fn take_arrow_output(&mut self) -> Option<ArrowOutput> {
+        (**self).take_arrow_output()
+    }
 }
 
 #[async_trait]
@@ -209,6 +238,14 @@ impl<C: ExecSummaryCollector + Send, T: BatchExecutor> BatchExecutor
 
     fn can_be_cached(&self) -> bool {
         self.inner.can_be_cached()
+    }
+
+    fn route_arrow_output(&mut self) -> bool {
+        self.inner.route_arrow_output()
+    }
+
+    fn take_arrow_output(&mut self) -> Option<ArrowOutput> {
+        self.inner.take_arrow_output()
     }
 }
 

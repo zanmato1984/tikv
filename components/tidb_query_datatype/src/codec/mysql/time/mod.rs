@@ -2006,6 +2006,22 @@ impl Time {
         self.set_fsp_tt(mask);
     }
 
+    /// Decode an already-local civil value. Unlike the storage wire format,
+    /// a TIMESTAMP here has already undergone UTC to session conversion.
+    pub fn from_packed_civil(
+        ctx: &mut EvalContext,
+        value: u64,
+        time_type: TimeType,
+        fsp: i8,
+    ) -> Result<Time> {
+        if time_type != TimeType::Timestamp {
+            return Self::from_packed_u64(ctx, value, time_type, fsp);
+        }
+        let mut local = Self::from_packed_u64(ctx, value, TimeType::DateTime, fsp)?;
+        local.set_tt(TimeType::Timestamp);
+        Ok(local)
+    }
+
     pub fn from_packed_u64(
         ctx: &mut EvalContext,
         value: u64,

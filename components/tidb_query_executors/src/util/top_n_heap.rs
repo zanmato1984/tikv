@@ -90,6 +90,9 @@ impl TopNHeap {
 
         for (column_index, result_column) in result.as_mut_slice().iter_mut().enumerate() {
             match result_column {
+                LazyBatchColumn::External(_) => {
+                    unreachable!("native TopN cannot export an externally owned scan column")
+                }
                 LazyBatchColumn::Raw(dest_column) => {
                     for item in &sorted_items {
                         let src = item.source_data.physical_columns[column_index].raw();
