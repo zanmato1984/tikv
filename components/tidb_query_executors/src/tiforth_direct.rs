@@ -245,6 +245,7 @@ impl DirectPage {
         }
     }
 
+    #[cfg(test)]
     pub fn rows(&self) -> usize {
         self.rows
     }

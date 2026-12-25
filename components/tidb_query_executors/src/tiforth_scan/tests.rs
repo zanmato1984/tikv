@@ -1154,7 +1154,9 @@ fn first_use_reads_only_the_claimed_page_and_never_the_native_slot() {
     );
     assert_eq!(got[0].as_ref(), expected.unwrap().as_ref());
     assert!(matches!(columns[0], LazyBatchColumn::External(2)));
-    assert!(bound.arrays(&mut columns, &[1, 0, 1], &mem, None).is_err());
+    bound
+        .arrays(&mut columns, &[1, 0, 1], &mem, None)
+        .unwrap_err();
 
     // A failed native row must truncate a claimed prefix as well.
     columns[1].truncate(1);

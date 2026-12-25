@@ -29,6 +29,7 @@ use crate::tiforth_count::product::{Error as RunError, Types};
 /// (`server.end-point-tiforth-task-count`).
 pub(crate) const MAX_TASKS: usize = 16;
 
+#[cfg(all(test, feature = "testexport"))]
 type Output = Result<OpOutput<Batch>, RunError>;
 
 fn invalid(s: &str) -> ArrowError {

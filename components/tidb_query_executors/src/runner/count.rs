@@ -260,9 +260,8 @@ pub(super) fn run() -> Vec<Value> {
     // budget admits the key buffer's growth to 512 and refuses the states'.
     // Multiple tasks build separate partial tables.
     if crate::runner::harness_task_count().get() == 1 {
-        use ::tiforth_memory::{EngineSpace, SiteId};
-        let states = SiteId::engine(EngineSpace::Core, 0xa626);
-        assert_eq!(denied.site, states);
+        // TiForth's core libraries count their sites under version 1.
+        assert_eq!((denied.site.version(), denied.site.site()), (1, 0xa626));
         let next_charge = 512 * 8 + tiforth_functions::gather::OVERHEAD;
         assert_eq!(denied.layout.charge(), next_charge);
     }

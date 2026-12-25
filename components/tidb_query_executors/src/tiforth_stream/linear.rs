@@ -857,6 +857,7 @@ impl Builder {
             stages: Stages::new(
                 shared, nodes, limits, scan_limit, depth, empty, uncounted, head,
             ),
+            #[cfg(any(test, feature = "testexport"))]
             root,
         })
     }
@@ -1001,6 +1002,7 @@ pub(crate) struct Compiled {
     pub(crate) memory: HostMemory,
     pub(crate) stages: Stages,
     /// The DAG slot of the last node.
+    #[cfg(any(test, feature = "testexport"))]
     pub(crate) root: usize,
 }
 

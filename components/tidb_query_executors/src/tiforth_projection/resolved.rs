@@ -19,7 +19,7 @@ use tidb_query_common::{Result, error::Error};
 use tidb_query_datatype::{
     FieldTypeAccessor, FieldTypeTp,
     codec::{
-        batch::{LazyBatchColumn, LazyBatchColumnVec},
+        batch::LazyBatchColumn,
         data_type::{ChunkRef, LogicalRows, VectorValue},
         datum_codec::decode_int_datum,
         mysql::{
@@ -1882,7 +1882,7 @@ impl BoundInputs {
     /// Every column of `rows`, each one activated right before it is read.
     pub(crate) fn arrays(
         &mut self,
-        columns: &mut LazyBatchColumnVec,
+        columns: &mut tidb_query_datatype::codec::batch::LazyBatchColumnVec,
         rows: &[usize],
         memory: &HostMemory,
         mut direct: Option<&mut crate::tiforth_direct::DirectPage>,

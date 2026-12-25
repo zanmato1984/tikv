@@ -2,12 +2,13 @@
 
 //! Typed BIGINT slot validation and native-to-Arrow input for the streaming
 //! pipes.
+#[cfg(feature = "testexport")]
 use std::sync::Arc;
 
-use arrow_array::ArrayRef;
-use arrow_schema::Field;
 #[cfg(feature = "testexport")]
-use arrow_schema::Schema;
+use arrow_array::ArrayRef;
+#[cfg(feature = "testexport")]
+use arrow_schema::{Field, Schema};
 use codec::prelude::NumberDecoder;
 use tidb_query_common::Result;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};

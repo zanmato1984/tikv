@@ -698,7 +698,7 @@ mod tests {
         // The deadline ended the run, which released what it held. It has no
         // result to give after that.
         assert_eq!(quota.in_use(), 0);
-        assert!(exec.run().unwrap().turn().is_err());
+        exec.run().unwrap().turn().unwrap_err();
         assert_eq!(exec.src.results.len(), 127);
         drop(exec);
     }
