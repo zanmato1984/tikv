@@ -8,14 +8,48 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use tidb_query_datatype::FieldTypeTp;
     use tiforth_collation::{Collation, CollationMode};
-    use tiforth_functions::scalar::ResultType;
+    use tiforth_expression::{BoundExpression, RuntimeInputKind};
+    use tiforth_functions::scalar::{BoundCall, ResultType, Scalar};
     use tiforth_host_binding::{CallMetadata, ConstantKind, OperandNode, WireCall, WireOperand};
     use tiforth_memory::HostMemory;
-    use tiforth_operator::expression_step::ExpressionSchedule;
+    use tiforth_operator::{
+        expression_program::ExpressionConfig, expression_step::ExpressionSchedule,
+        projection::Projection,
+    };
     use tiforth_types::{LogicalField, LogicalSchema, SqlKind, SqlType};
     use tikv_util::memory::MemoryQuota;
 
     use super::*;
+
+    /// The Projection of `call`(parameter 0, column 0) for one request: the
+    /// request's literal is the execution's only runtime parameter.
+    fn locate_projection(
+        call: BoundCall,
+        needle: ResultType,
+        literal: Vec<u8>,
+        schema: LogicalSchema<'_>,
+        memory: HostMemory,
+        schedule: ExpressionSchedule,
+        output_nullable: bool,
+    ) -> Result<Projection<Types>, String> {
+        let needle = BoundExpression::runtime_input(RuntimeInputKind::Parameter, 0, needle)
+            .map_err(|e| format!("{e:?}"))?;
+        let haystack = BoundExpression::column(0, schema).map_err(|e| format!("{e:?}"))?;
+        let locate = BoundExpression::from_bound_call(call, [needle, haystack])
+            .map_err(|e| format!("{e:?}"))?;
+        let config = ExpressionConfig::default()
+            .bindings(vec![Scalar::OwnedBytes(literal.into())], Vec::new())
+            .schedule(schedule);
+        Projection::build_bound(
+            &[("out_0".to_owned(), locate)],
+            schema,
+            memory,
+            0,
+            &[output_nullable],
+        )
+        .and_then(|pipe| pipe.with_config(config))
+        .map_err(|e| e.to_string())
+    }
 
     fn open(needle: &[u8], quota: &Arc<MemoryQuota>) -> Fragment {
         open_with_schedule(
@@ -85,7 +119,7 @@ mod tests {
             &statement,
         )
         .unwrap();
-        let expression = crate::tiforth_projection::locate_projection(
+        let expression = locate_projection(
             bound,
             arg,
             needle.to_vec(),
@@ -95,7 +129,7 @@ mod tests {
             crate::tiforth_field::wire(&result).declared_nullable(),
         )
         .unwrap();
-        Fragment::new(Arc::new(expression), std::num::NonZeroUsize::MIN)
+        Fragment::new(vec![Arc::new(expression)], NonZeroUsize::MIN)
     }
 
     fn input(hay: &[u8]) -> Page {
@@ -137,7 +171,7 @@ mod tests {
 
     fn mini_batches(rows: Option<usize>) -> ExpressionSchedule {
         ExpressionSchedule {
-            mini_batch_rows: rows.and_then(std::num::NonZeroUsize::new),
+            mini_batch_rows: rows.and_then(NonZeroUsize::new),
             ..ExpressionSchedule::default()
         }
     }

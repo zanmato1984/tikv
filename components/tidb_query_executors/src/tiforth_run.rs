@@ -79,11 +79,15 @@ impl Run {
     }
 }
 
-fn failure(error: RunError) -> Error {
+/// The coprocessor error of a run that failed. The condition or the host
+/// error behind it, if there is one, takes its place.
+pub(crate) fn failure(error: RunError) -> Error {
+    let expression = |error| {
+        crate::tiforth_projection::diagnostic(crate::tiforth_resolved::projection_failure(error))
+    };
     match error {
-        RunError::Stream(error) => crate::tiforth_projection::diagnostic(
-            crate::tiforth_resolved::projection_failure(error),
-        ),
+        RunError::Stream(error) => expression(error),
+        RunError::Expression(error) => expression(error.into()),
         RunError::Deadline(error) => error.into(),
         RunError::Ordering(error) => other_err!("TiForth TopN: {}", error),
         RunError::Operator(AggregateError::Distinct(DistinctCountError::BadNumber)) => {

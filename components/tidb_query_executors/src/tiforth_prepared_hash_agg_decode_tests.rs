@@ -112,7 +112,7 @@ fn direct_group_key_and_avg_decode_preserve_native_work_order() {
         .unwrap()
         .into_option()
         .expect("grouped aggregation must bind")
-        .build(input, "direct_hash_agg_decode");
+        .build(input);
         let off = read_error_and_work(&mut native);
         let on = read_error_and_work(&mut grouped);
         assert!(
@@ -198,7 +198,7 @@ fn scalar_and_stream_charge_on_the_native_side_of_decode() {
             .unwrap()
             .into_option()
             .expect("bound before decode")
-            .build(input, "decode_work");
+            .build(input);
             let on = read_error_and_work(&mut actual);
             assert!(off.0.contains(&format!("datum flag {flag}")), "{off:?}");
             assert_eq!((off.1, off.2), (0, simple_work));

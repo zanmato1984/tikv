@@ -3,9 +3,8 @@
 //! The two stored-operand binary LOCATE calls in one native Projection.
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatch};
-use arrow_schema::{ArrowError, DataType, Field, Schema};
-use broken_pipeline::{OpOutput, PipeOperator, TaskContext};
+use arrow_array::ArrayRef;
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tiforth_functions::{
     scalar::{BatchResult, BoundCall, CallArg, ResultType},
@@ -13,14 +12,14 @@ use tiforth_functions::{
 };
 use tiforth_host_binding::{CallMetadata, OperandNode, WireCall, WireOperand};
 use tiforth_memory::HostMemory;
-use tiforth_operator::{Batch, TiForthTypes, batch_rows::input_origin};
+use tiforth_operator::{Batch, batch_rows::input_origin};
 use tiforth_types::{
     BatchView, LogicalField, LogicalSchema, OccurrenceSelection, RecordBatchLayout, SqlType,
-    mysql::FieldPurpose,
+    mysql::FieldPurpose, record_batch_with_source_validity,
 };
 use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
 
-use super::{BoundPipe, Plan, binary::binary_field};
+use super::binary::binary_field;
 use crate::{
     tiforth_bigint::{column_offset, signed_type},
     tiforth_field::wire,
@@ -75,11 +74,10 @@ fn bind_locate(
 /// operands' layout checked. [`Self::build`] builds the projection.
 pub(crate) struct DualLocate {
     calls: [BoundCall; 2],
+    #[cfg(feature = "testexport")]
     slots: [usize; 3],
-    nullable: [bool; 3],
-    start_storage: DataType,
     layout: RecordBatchLayout,
-    outputs: [FieldType; 2],
+    pub(crate) outputs: [FieldType; 2],
 }
 
 /// Every refusal of the LOCATE pair. Builds nothing.
@@ -172,33 +170,40 @@ pub(crate) fn check_dual_locate(
         nullable: arguments[i].nullable,
     });
     let layout = RecordBatchLayout::new(LogicalSchema::new(&fields).ok()?);
-    // The start operand crosses at its declared storage (MEDIUMINT: Int32).
-    let start_storage = start.arrow_data_type().ok()?;
     Some(DualLocate {
         calls,
+        #[cfg(feature = "testexport")]
         slots,
-        nullable: arguments.map(|argument| argument.nullable),
-        start_storage,
         layout,
         outputs: outputs.map(Clone::clone),
     })
 }
 
 impl DualLocate {
-    /// Build the chosen route. Names are made here, once.
-    pub(crate) fn build(self, quota: impl Into<crate::tiforth_memory::OperatorMemory>) -> Plan {
-        #[cfg(test)]
-        crate::tiforth_construction_test::projection_build();
-        let names = ["needle", "haystack", "start"];
-        let memory = quota.into().host();
-        let output = Arc::new(Schema::new(
-            self.outputs
-                .iter()
-                .zip(["out_0", "out_1"])
-                .map(|(field, name)| Field::new(name, DataType::Int64, nullable(field)))
-                .collect::<Vec<_>>(),
-        ));
-        let pipe = DualProjection {
+    /// The three operands, as the second call names them.
+    pub(crate) fn operands(desc: &Projection) -> &[Expr] {
+        desc.get_exprs()[1].get_children()
+    }
+
+    /// The fields of its result pages.
+    pub(crate) fn output_schema(&self) -> SchemaRef {
+        let field = |field| Field::new("", DataType::Int64, nullable(field));
+        Arc::new(Schema::new(
+            self.outputs.iter().map(field).collect::<Vec<_>>(),
+        ))
+    }
+
+    pub(crate) fn build(
+        self,
+        output: SchemaRef,
+        memory: HostMemory,
+        #[cfg(feature = "testexport")] observer: Option<crate::tiforth_projection_test::Observer>,
+    ) -> DualProjection {
+        #[cfg(feature = "testexport")]
+        if let Some(watch) = &observer {
+            watch.lock().unwrap().locate_binds += self.calls.len();
+        }
+        DualProjection {
             calls: self.calls,
             #[cfg(feature = "testexport")]
             slots: self.slots,
@@ -206,46 +211,23 @@ impl DualLocate {
             output,
             memory,
             #[cfg(feature = "testexport")]
-            observer: None,
-        };
-        Plan {
-            input: Arc::new(Schema::new(vec![
-                Field::new(names[0], DataType::Binary, self.nullable[0]),
-                Field::new(names[1], DataType::Binary, self.nullable[1]),
-                Field::new(names[2], self.start_storage, self.nullable[2]),
-            ])),
-            slots: self.slots.to_vec(),
-            result: self.outputs.into(),
-            typed: None,
-            pipe: BoundPipe::Dual(pipe),
+            observer,
         }
     }
 }
 
-pub(super) struct DualProjection {
+pub(crate) struct DualProjection {
     calls: [BoundCall; 2],
     #[cfg(feature = "testexport")]
     slots: [usize; 3],
     layout: RecordBatchLayout,
-    output: Arc<Schema>,
+    output: SchemaRef,
     memory: HostMemory,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
 }
 
 impl DualProjection {
-    pub(super) fn output_schema(&self) -> &Arc<Schema> {
-        &self.output
-    }
-
-    #[cfg(feature = "testexport")]
-    pub(super) fn observe(&mut self, observer: Option<crate::tiforth_projection_test::Observer>) {
-        if let Some(watch) = &observer {
-            watch.lock().unwrap().locate_binds += self.calls.len();
-        }
-        self.observer = observer;
-    }
-
     fn evaluate<'a, const N: usize>(
         &self,
         index: usize,
@@ -292,22 +274,10 @@ impl DualProjection {
         }
         Ok(array)
     }
-}
 
-impl PipeOperator<TiForthTypes> for DualProjection {
-    fn name(&self) -> &str {
-        "projection"
-    }
-
-    fn pipe(
-        &self,
-        _: &TaskContext<TiForthTypes>,
-        _: usize,
-        input: Option<Batch>,
-    ) -> Result<OpOutput<Batch>, ArrowError> {
-        let input =
-            input.ok_or_else(|| ArrowError::ComputeError("missing binary LOCATE input".into()))?;
-        let origin = input_origin(&input, &self.memory)?;
+    /// The results of a page whose columns are the operands.
+    pub(crate) fn project(&self, input: &Batch) -> Result<Batch, ArrowError> {
+        let origin = input_origin(input, &self.memory)?;
         let columns = self
             .layout
             .with_rows_view(input.page(), input.rows(), |view| {
@@ -320,11 +290,10 @@ impl PipeOperator<TiForthTypes> for DualProjection {
                 Ok::<_, ArrowError>(vec![two, three])
             })
             .map_err(|e| ArrowError::SchemaError(e.to_string()))??;
-        let result = RecordBatch::try_new(self.output.clone(), columns)?;
-        let output = Batch::all(Arc::new(result))
+        let result = record_batch_with_source_validity(&self.output, columns, input.len())?;
+        Ok(Batch::all(Arc::new(result))
             .with_origin(origin)
             .map_err(|e| ArrowError::ComputeError(e.to_string()))?
-            .with_deferred_error(input.deferred_error().cloned());
-        Ok(OpOutput::PipeEven(output))
+            .with_deferred_error(input.deferred_error().cloned()))
     }
 }

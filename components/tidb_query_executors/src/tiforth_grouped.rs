@@ -4,18 +4,16 @@
 //! ranges and continuation. Ordered groups can be delivered during the scan.
 //! Blocking operators finish their input before returning a page.
 
-#[path = "tiforth_grouped_input.rs"]
-mod fused;
-use broken_pipeline::{SharedPipeOp, SharedSinkOp};
+use arrow_schema::SchemaRef;
 use codec::prelude::NumberEncoder;
 use tidb_query_datatype::{FieldTypeTp, builder::FieldTypeBuilder, expr::EvalConfig};
+use tiforth_expression::{BoundExpression, OutputEffectOrder};
 use tiforth_functions::statement::StatementSettings;
 use tiforth_host_binding::{
     AggregateArgument, AggregateBinding, ExprTypeId, WireAggregate, bind_aggregate,
 };
 use tiforth_operator::{
     aggregate::{AggregateError, AggregateErrorKind},
-    expression_program::ExpressionConfig,
     hash_agg::{
         HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggProgress, HashAggRoute,
         HashAggShape,
@@ -25,19 +23,20 @@ use tiforth_operator::{
         NullPlacement, OrderPlan, OrderScope, SortDirection, SortKey, SortKeyType,
         topn::{TopN, TopNCount},
     },
-    projection::Projection,
     scalar_agg::{ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
 };
-use tiforth_types::{LogicalField, LogicalSchema};
+use tiforth_types::{LogicalField, LogicalSchema, PhysicalLayout};
 use tikv_util::memory::OwnedAllocated;
-use tipb::AggFunctionMode;
+use tipb::{AggFunctionMode, ExecType};
 
 use super::*;
 use crate::{
     runner::routes::Routes,
-    tiforth_projection::resolved::{Binding, BoundInputs, TypedInputs},
+    tiforth_direct::DirectColumns,
+    tiforth_memory::OperatorMemory,
+    tiforth_projection::resolved::{Binding, Role, requires_native_typed_value},
     tiforth_resolved::RequestStatement,
-    tiforth_stream::linear::{Builder, Feed},
+    tiforth_stream::linear::{Builder, Charge, Compiled, Stages, field_of},
     tiforth_wire::WriteBack,
 };
 
@@ -205,7 +204,7 @@ fn descriptor(
     let mut calls = Vec::new();
     let mut outputs = Vec::new();
     let mut fields = Vec::new();
-    for (ordinal, def) in request.get_agg_func().iter().enumerate() {
+    for def in request.get_agg_func() {
         let mut args = Vec::new();
         for child in def.get_children() {
             if def.get_tp() == ExprType::Count
@@ -293,7 +292,7 @@ fn descriptor(
                     )
                 {
                     outputs.push(HashAggOutput {
-                        name: format!("partial_count_{ordinal}"),
+                        name: String::new(),
                         column: HashAggColumn::PartialCount(index),
                     });
                     fields.push(count_field());
@@ -303,7 +302,7 @@ fn descriptor(
             }
         };
         outputs.push(HashAggOutput {
-            name: format!("aggregate_{ordinal}"),
+            name: String::new(),
             column,
         });
         fields.push(match def.get_tp() {
@@ -316,7 +315,7 @@ fn descriptor(
     }
     for (index, key) in request.get_group_by().iter().enumerate() {
         outputs.push(HashAggOutput {
-            name: format!("key_{index}"),
+            name: String::new(),
             column: HashAggColumn::Group(index),
         });
         fields.push(field(key, native)?);
@@ -339,185 +338,85 @@ fn descriptor(
     )))
 }
 
-fn input_fields<'a, 'b>(
-    schema: &'a Schema,
-    expressions: impl Iterator<Item = &'b tiforth_expression::BoundExpression>,
-) -> Vec<LogicalField<'a>> {
-    expressions
-        .enumerate()
-        .map(|(i, b)| LogicalField {
-            id: i as u64,
-            name: schema.field(i).name(),
-            sql_type: b.result_type().sql_type,
-            nullable: b.result_type().nullable,
-        })
-        .collect()
+/// The columns a breaker takes. TiForth reads no name of them.
+struct Input {
+    fields: Vec<LogicalField<'static>>,
+    layouts: Vec<PhysicalLayout>,
+    schema: SchemaRef,
 }
 
-enum Output {
-    Scalar(usize),
-    Ordered,
+impl Input {
+    fn new<'a>(bound: impl Iterator<Item = &'a BoundExpression>) -> Result<Self> {
+        let mut fields = Vec::new();
+        let mut layouts = Vec::new();
+        let mut arrow = Vec::new();
+        for output in bound {
+            let result = output.result_type();
+            fields.push(LogicalField {
+                id: fields.len() as u64,
+                name: "",
+                sql_type: result.sql_type,
+                nullable: result.nullable,
+            });
+            layouts.push(output.physical_layout());
+            arrow.push(field_of(output, result.nullable)?);
+        }
+        Ok(Self {
+            fields,
+            layouts,
+            schema: Arc::new(Schema::new(arrow)),
+        })
+    }
+
+    fn logical(&self) -> Result<LogicalSchema<'_>> {
+        LogicalSchema::new(&self.fields)
+            .and_then(|schema| schema.with_layouts(&self.layouts))
+            .map_err(diagnostic)
+    }
+}
+
+/// How the first breaker of a fragment consumes the scan.
+enum Kind {
+    /// An ordered aggregate hands on a group once the next one starts, a
+    /// scalar one its only group at the end.
+    Runs,
     Groups(Option<HashAggProgress>),
-    // The native TopN hands all winners back on the final input batch.
-    // Bound the reservation by actual rows even for an enormous LIMIT.
+    /// The native TopN hands all winners back on the final input batch.
+    /// Bound the reservation by actual rows even for an enormous LIMIT.
     TopN {
         limit: usize,
         rows: usize,
-        work_per_row: u64,
     },
 }
 
-struct InputProjection {
-    // Ordered and scalar inputs run this program in the BP channel.
-    projection: Option<Projection<HashAggTypes>>,
-    typed: TypedInputs,
-    raw: Arc<Schema>,
-    #[cfg(feature = "testexport")]
-    trace: Option<(crate::tiforth_projection_test::Observer, &'static str)>,
-}
-
-impl InputProjection {
-    fn new(inputs: BoundInputs, projection: Option<Projection<HashAggTypes>>) -> Self {
-        Self {
-            projection,
-            typed: inputs.typed,
-            raw: inputs.arrow,
-            #[cfg(feature = "testexport")]
-            trace: None,
-        }
-    }
-
-    fn project(
-        &mut self,
-        columns: &mut LazyBatchColumnVec,
-        rows: &[usize],
-        memory: &HostMemory,
-        warnings: &mut EvalWarnings,
-        mut direct: Option<&mut crate::tiforth_direct::DirectPage>,
-        #[cfg(any(test, feature = "testexport"))]
-        input_page: &mut crate::runner::routes::boundary::InputPage,
-    ) -> Result<RecordBatch> {
-        let result = (|| {
-            let arrays = {
-                #[cfg(any(test, feature = "testexport"))]
-                let _interval = input_page.interval(!self.typed.columns.slots.is_empty());
-                self.typed.columns.bound_arrays(
-                    columns,
-                    rows,
-                    &self.raw,
-                    memory,
-                    direct.as_deref_mut(),
-                )
-            };
-            self.typed.columns.take_warnings(warnings);
-            let arrays = arrays?;
-            let schema = crate::tiforth_bigint::observed_schema(&self.raw, &arrays);
-            let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(rows.len()));
-            let raw =
-                RecordBatch::try_new_with_options(schema, arrays, &options).map_err(diagnostic)?;
-            #[cfg(feature = "testexport")]
-            if let Some((trace, stage)) = &self.trace {
-                trace
-                    .lock()
-                    .unwrap()
-                    .grouped_inputs
-                    .push((*stage, raw.num_rows()));
-            }
-            match &self.projection {
-                Some(program) => program.project(&raw).map_err(diagnostic),
-                None => Ok(raw),
-            }
-        })();
-        self.typed.take_warnings(warnings);
-        if let Some(err) = self.typed.take_error() {
-            return Err(err);
-        }
-        result
-    }
-}
-
-// Keep the bound operators, not a run, until the runner has visited the
-// consumer of the result. Ordered aggregation is a pipe: unlike the others
-// it has no separate output source.
-enum Bound {
-    Breaker(SharedSinkOp<HashAggTypes>),
-    Pipe(SharedPipeOp<HashAggTypes>),
-}
-
-pub(crate) struct BlockingPlan {
-    links: Vec<(fused::Channel, fused::Report)>,
-    bound: Bound,
-    pipes: Vec<SharedPipeOp<HashAggTypes>>,
-    state: BlockingState,
-}
-
-struct BlockingState {
-    output: Vec<FieldType>,
-    declared_output: Option<Arc<Schema>>,
-    aliases: Option<Vec<usize>>,
-    first: InputProjection,
-    arguments: Option<Box<InputProjection>>,
-    /// What the keys and arguments make: the input of the operator.
-    input: Arc<Schema>,
-    tasks: NonZeroUsize,
-    budget: Budget,
-    memory: HostMemory,
-    result: Output,
+/// The first breaker of a fragment, as the executor runs it.
+pub(crate) struct BlockingHead {
+    pub(crate) tasks: NonZeroUsize,
+    kind: Kind,
     config: Arc<EvalConfig>,
-    quota: crate::tiforth_memory::OperatorMemory,
+    quota: OperatorMemory,
+    budget: Budget,
 }
 
-impl BlockingPlan {
-    /// The named outputs of the input projections, `input_{i}` from
-    /// `offset`. The bound trees stay with the inputs: the aggregate's
-    /// decision reads their types and layouts.
-    fn outputs<'a>(
-        bound: impl Iterator<Item = &'a tiforth_expression::BoundExpression>,
-        offset: usize,
-    ) -> Vec<(String, tiforth_expression::BoundExpression)> {
-        bound
-            .enumerate()
-            .map(|(i, b)| (format!("input_{}", offset + i), b.clone()))
-            .collect()
-    }
+fn charge(name: ExecutorName, per_row: u64, after: bool) -> Option<Charge> {
+    Some(Charge {
+        name,
+        per_row,
+        after,
+    })
+}
 
-    /// Build an input projection with its effect order. Its output schema
-    /// is read back from it ([`Projection::output_schema`]).
-    fn projection(
-        inputs: &BoundInputs,
-        outputs: &[(String, tiforth_expression::BoundExpression)],
-        memory: &HostMemory,
-        order: tiforth_expression::OutputEffectOrder,
-    ) -> Result<Projection<HashAggTypes>> {
-        #[cfg(test)]
-        crate::tiforth_construction_test::input_projection();
-        let fields = BoundInputs::fields(&inputs.logical);
-        Projection::build_bound_for_fragment_ordered(
-            outputs,
-            inputs.logical_schema(&fields)?,
-            memory.clone(),
-            0,
-            order,
-        )
-        .map_err(diagnostic)?
-        .with_config(
-            ExpressionConfig::default()
-                .context(inputs.statement())
-                .diagnostics(inputs.reporter()),
-        )
-        .map_err(diagnostic)
-    }
-
-    pub(crate) fn bind_top_n(
-        request: &tipb::TopN,
-        native: &[FieldType],
-        config: Arc<EvalConfig>,
-        statement: &RequestStatement,
-        quota: crate::tiforth_memory::OperatorMemory,
-        tasks: NonZeroUsize,
+impl Builder {
+    pub(crate) fn top_n(
+        &mut self,
+        slot: usize,
         id: &str,
+        request: &tipb::TopN,
+        statement: &RequestStatement,
+        quota: &OperatorMemory,
         budget: Budget,
-    ) -> Result<Binding<Self>> {
+    ) -> Result<Binding<()>> {
+        let native = self.schema().to_vec();
         let limit = request.get_limit() as usize;
         let mut arguments = Arguments::default();
         // Keep the original payload first. A key may reuse one of its slots
@@ -537,39 +436,21 @@ impl BlockingPlan {
             .iter()
             .map(|item| Ok((arguments.add(item.get_expr())?, item.get_desc())))
             .collect::<Result<Vec<_>>>()?;
-        if crate::tiforth_projection::resolved::requires_native_typed_value(
-            &arguments.exprs,
-            native,
-            &config,
-        ) {
+        if requires_native_typed_value(&arguments.exprs, &native, self.config()) {
             return Ok(Binding::Native("K12".into()));
         }
-        let inputs = match BoundInputs::bind(
-            &arguments.exprs,
-            native,
-            config.clone(),
-            statement,
-            id,
-            false,
-        )? {
-            Binding::Bound(inputs) => inputs,
-            Binding::Native(code) => return Ok(Binding::Native(code)),
+        let bound = match self.bind(&arguments.exprs, statement, id, Role::Input)? {
+            Binding::Bound(bound) => bound,
+            Binding::Native(reason) => return Ok(Binding::Native(reason)),
         };
-        let memory = quota.host();
-        let projection = Self::projection(
-            &inputs,
-            &Self::outputs(inputs.bound.iter(), 0),
-            &memory,
-            tiforth_expression::OutputEffectOrder::RowMajor,
-        )?;
-        let schema = projection.output_schema().clone();
+        let input = Input::new(bound.iter())?;
         // Same RU estimate as BatchTopNExecutor::process_batch_input.
-        let work_per_row = (keys.len() as u64).saturating_mul(u64::from(limit.max(2).ilog2()));
+        let work = (keys.len() as u64).saturating_mul(u64::from(limit.max(2).ilog2()));
         let order = keys
             .into_iter()
             .map(|(slot, desc)| SortKey {
                 slot,
-                value_type: SortKeyType::Sql(inputs.bound[slot].result_type().sql_type),
+                value_type: SortKeyType::Sql(input.fields[slot].sql_type),
                 direction: if desc {
                     SortDirection::Descending
                 } else {
@@ -582,8 +463,8 @@ impl BlockingPlan {
                 },
             })
             .collect();
-        let bound = TopN::bind_plan(
-            schema.clone(),
+        let top_n = TopN::bind_plan(
+            input.schema.clone(),
             OrderPlan {
                 order,
                 output: (0..native.len()).collect(),
@@ -591,195 +472,38 @@ impl BlockingPlan {
             },
             TopNCount::Limited(limit),
             NonZeroUsize::new(BATCH_MAX_SIZE).unwrap(),
-            tasks,
+            self.input_tasks(),
         )
         .map_err(diagnostic)?;
-        let declared_output = host_output_schema(bound.output_schema(), native)?;
-        let tasks = bound.input_tasks();
-        let sink = bound.sink::<HashAggTypes>(memory.clone());
-        Ok(Binding::Bound(Self {
-            bound: Bound::Breaker(sink),
-            pipes: Vec::new(),
-            links: Vec::new(),
-            state: BlockingState {
-                output: native.to_vec(),
-                declared_output: Some(declared_output),
-                aliases: None,
-                first: InputProjection::new(inputs, Some(projection)),
-                arguments: None,
-                input: schema,
-                tasks,
-                budget,
-                memory,
-                result: Output::TopN {
-                    limit,
-                    rows: 0,
-                    work_per_row,
-                },
-                config,
-                quota,
-            },
-        }))
-    }
-
-    /// StreamAgg compares adjacent keys, even when a key recurs after a
-    /// different run. Only the planner knows the scan's ordering. Decode
-    /// keys before arguments and evaluate them in one BP projection.
-    fn bind_runs(
-        kind: AggregateKind,
-        mut exprs: GroupedInputs,
-        plan: HashAggPlan,
-        output: Vec<FieldType>,
-        native: &[FieldType],
-        config: Arc<EvalConfig>,
-        statement: &RequestStatement,
-        quota: crate::tiforth_memory::OperatorMemory,
-        tasks: NonZeroUsize,
-        id: &str,
-        budget: Budget,
-    ) -> Result<Binding<Self>> {
-        exprs.keys.append(&mut exprs.arguments);
-        let inputs =
-            match BoundInputs::bind(&exprs.keys, native, config.clone(), statement, id, false)? {
-                Binding::Bound(inputs) => inputs,
-                Binding::Native(code) => return Ok(Binding::Native(code)),
-            };
-        let memory = quota.host();
-        let mut pipes: Vec<broken_pipeline::SharedPipeOp<HashAggTypes>> = Vec::new();
-        let mut tasks = tasks;
-        #[cfg(test)]
-        let legacy = crate::tiforth_construction_test::legacy();
-        #[cfg(not(test))]
-        let legacy = false;
-        let outputs = Self::outputs(inputs.bound.iter(), 0);
-        // An ordered aggregate runs on one task whatever its input
-        // projection needs, so it decides before the projection is built.
-        // A scalar aggregate's task count depends on the built program
-        // (`requires_ordered_lane`), so its projection is built first.
-        let decide_first = kind == AggregateKind::Ordered && !inputs.bound.is_empty() && !legacy;
-        // COUNT(1) consumes just the row count. Preserve it even on a
-        // batch with no physical arrays and no expressions to run.
-        let schema = if inputs.bound.is_empty() {
-            inputs.arrow.clone()
-        } else if decide_first {
-            Arc::new(Projection::<HashAggTypes>::bound_output_schema(&outputs).map_err(diagnostic)?)
-        } else {
-            let projection = Self::projection(
-                &inputs,
-                &outputs,
-                &memory,
-                tiforth_expression::OutputEffectOrder::OutputMajor,
-            )?;
-            if projection.requires_ordered_lane() {
-                tasks = NonZeroUsize::MIN;
-            }
-            let schema = projection.output_schema().clone();
-            pipes.push(Arc::new(projection));
-            schema
+        let head = BlockingHead {
+            tasks: top_n.input_tasks(),
+            kind: Kind::TopN { limit, rows: 0 },
+            config: self.config().clone(),
+            quota: quota.clone(),
+            budget,
         };
-        if kind == AggregateKind::Ordered {
-            tasks = NonZeroUsize::MIN;
+        let page = top_n.output_schema().clone();
+        let part = (bound, charge(ExecutorName::batch_top_n, work, true));
+        self.consume(vec![part], OutputEffectOrder::RowMajor, input.schema, None);
+        let sink = top_n.sink(quota.host());
+        self.sink((slot, ExecType::TypeTopN, id), sink, page, native, head);
+        if limit == 0 {
+            self.keeps_nothing();
         }
-        let fields = input_fields(&schema, inputs.bound.iter());
-        let layouts = inputs
-            .bound
-            .iter()
-            .map(|b| b.physical_layout())
-            .collect::<Vec<_>>();
-        let logical = LogicalSchema::new(&fields)
-            .and_then(|s| s.with_layouts(&layouts))
-            .map_err(diagnostic)?;
-        let (result, bound, declared_output) = if kind == AggregateKind::Ordered {
-            let bound = OrderedAgg::bind(
-                schema.clone(),
-                logical,
-                OrderedAggPlan {
-                    groups: plan.groups,
-                    calls: plan.calls,
-                    outputs: plan.outputs,
-                },
-                statement.settings().time_zone,
-                NonZeroUsize::new(BATCH_MAX_SIZE).unwrap(),
-            );
-            let bound = match accept(kind, bound, id)? {
-                Binding::Bound(bound) => bound,
-                Binding::Native(reason) => return Ok(Binding::Native(reason)),
-            };
-            let declared_output = host_output_schema(bound.output_schema(), &output)?;
-            if decide_first {
-                // Build the input projection the aggregate accepted. One
-                // task already runs it.
-                let projection = Self::projection(
-                    &inputs,
-                    &outputs,
-                    &memory,
-                    tiforth_expression::OutputEffectOrder::OutputMajor,
-                )?;
-                pipes.push(Arc::new(projection));
-            }
-            let pipe = bound
-                .pipe(0, memory.clone(), || Ok(()))
-                .map_err(diagnostic)?;
-            (Output::Ordered, Bound::Pipe(pipe), declared_output)
-        } else {
-            let calls = plan.calls.len();
-            // TiKV returns no scalar row for empty input, including the
-            // protobuf default Complete mode.
-            let empty = if plan.calls.iter().all(|call| call.emits_subtotal()) {
-                ScalarAggEmptyInput::SkipEmptyPartial
-            } else {
-                ScalarAggEmptyInput::SkipEmpty
-            };
-            let bound = ScalarAgg::bind_plan(
-                schema.clone(),
-                logical,
-                ScalarAggPlan {
-                    calls: plan.calls,
-                    outputs: plan.outputs,
-                },
-                empty,
-            )
-            .map(|bound| bound.with_input_tasks(tasks));
-            let bound = match accept(kind, bound, id)? {
-                Binding::Bound(bound) => bound,
-                Binding::Native(reason) => return Ok(Binding::Native(reason)),
-            };
-            let declared_output = host_output_schema(bound.output_schema(), &output)?;
-            let sink = bound.sink(memory.clone()).map_err(diagnostic)?;
-            (Output::Scalar(calls), Bound::Breaker(sink), declared_output)
-        };
-        Ok(Binding::Bound(Self {
-            bound,
-            pipes,
-            links: Vec::new(),
-            state: BlockingState {
-                output,
-                declared_output: Some(declared_output),
-                aliases: None,
-                first: InputProjection::new(inputs, None),
-                arguments: None,
-                input: schema,
-                tasks,
-                budget,
-                memory,
-                result,
-                config,
-                quota,
-            },
-        }))
+        Ok(Binding::Bound(()))
     }
 
-    pub(crate) fn bind_aggregate(
+    /// Bind an aggregate over the page of the last node. A refusal leaves
+    /// the fragment as it was.
+    pub(crate) fn aggregate(
+        &mut self,
         kind: AggregateKind,
+        (slot, tp, id): (usize, ExecType, &str),
         request: &Aggregation,
-        native: &[FieldType],
-        config: Arc<EvalConfig>,
         statement: &RequestStatement,
-        quota: crate::tiforth_memory::OperatorMemory,
-        tasks: NonZeroUsize,
-        id: &str,
+        quota: &OperatorMemory,
         budget: Budget,
-    ) -> Result<Binding<Self>> {
+    ) -> Result<Binding<()>> {
         if (request.get_group_by().is_empty() && request.get_agg_func().is_empty())
             || request.get_streamed()
             || request.has_child()
@@ -805,310 +529,137 @@ impl BlockingPlan {
         {
             return Ok(Binding::Native(kind.reason().into()));
         }
-        let (exprs, plan, output) =
-            match descriptor(kind, id, request, native, statement.settings())? {
+        let settings = statement.settings();
+        let (mut exprs, plan, fields) =
+            match descriptor(kind, id, request, self.schema(), settings)? {
                 Binding::Bound(descriptor) => descriptor,
                 Binding::Native(reason) => return Ok(Binding::Native(reason)),
             };
         if kind != AggregateKind::Hash {
-            return Self::bind_runs(
-                kind, exprs, plan, output, native, config, statement, quota, tasks, id, budget,
-            );
+            // Decode keys before arguments and evaluate them as one part.
+            exprs.keys.append(&mut exprs.arguments);
         }
-        let bind =
-            |part: &[Expr]| BoundInputs::bind(part, native, config.clone(), statement, id, false);
-        let keys = match bind(&exprs.keys)? {
-            Binding::Bound(inputs) => inputs,
+        let mark = self.mark();
+        let keys = match self.bind(&exprs.keys, statement, id, Role::Input)? {
+            Binding::Bound(keys) => keys,
             Binding::Native(reason) => return Ok(Binding::Native(reason)),
         };
         let arguments = if exprs.arguments.is_empty() {
-            None
+            Vec::new()
         } else {
-            match bind(&exprs.arguments)? {
-                Binding::Bound(inputs) => Some(inputs),
-                Binding::Native(reason) => return Ok(Binding::Native(reason)),
-            }
-        };
-        let memory = quota.host();
-        // Keys, then arguments: the aggregate's input, named `input_{i}`.
-        let outputs = Self::outputs(
-            keys.bound
-                .iter()
-                .chain(arguments.iter().flat_map(|args| args.bound.iter())),
-            0,
-        );
-        let (key_outputs, arg_outputs) = outputs.split_at(keys.bound.len());
-        let build = || -> Result<_> {
-            let key_projection = Self::projection(
-                &keys,
-                key_outputs,
-                &memory,
-                tiforth_expression::OutputEffectOrder::RowMajor,
-            )?;
-            let arg_projection = arguments
-                .as_ref()
-                .map(|args| {
-                    Self::projection(
-                        args,
-                        arg_outputs,
-                        &memory,
-                        tiforth_expression::OutputEffectOrder::RowMajor,
-                    )
-                })
-                .transpose()?;
-            Ok((key_projection, arg_projection))
-        };
-        #[cfg(test)]
-        let legacy = crate::tiforth_construction_test::legacy();
-        #[cfg(not(test))]
-        let legacy = false;
-        // The order before bind once built the projections before the
-        // aggregate decided; a declining aggregate discarded them.
-        let mut built = None;
-        if legacy {
-            built = Some(build()?);
-        }
-        // The aggregate's decision reads one schema of its whole input,
-        // made from the bound trees. The projections are built only once
-        // it accepts.
-        let schema = Arc::new(
-            Projection::<HashAggTypes>::bound_output_schema(&outputs).map_err(diagnostic)?,
-        );
-        let expressions = outputs.iter().map(|(_, b)| b);
-        let logical = input_fields(&schema, expressions.clone());
-        let layouts = expressions.map(|b| b.physical_layout()).collect::<Vec<_>>();
-        let logical = LogicalSchema::new(&logical)
-            .and_then(|s| s.with_layouts(&layouts))
-            .map_err(diagnostic)?;
-        let mut shape = HashAggShape::resident(tasks);
-        if config.paging_size.is_some() || config.max_keys_read.is_some() {
-            shape.route = HashAggRoute::ResidentWithProgress;
-        }
-        let bound = HashAgg::bind_plan(
-            schema.clone(),
-            logical,
-            plan,
-            statement.settings().time_zone,
-            NonZeroUsize::new(BATCH_MAX_SIZE).unwrap(),
-        )
-        .and_then(|bound| bound.with_shape(shape));
-        let bound = match accept(kind, bound, id)? {
-            Binding::Bound(bound) => bound,
-            Binding::Native(reason) => return Ok(Binding::Native(reason)),
-        };
-        let (key_projection, arg_projection) = match built {
-            Some(built) => built,
-            None => build()?,
-        };
-        let declared_output = host_output_schema(bound.output_schema(), &output)?;
-        let (sink, progress) = if shape.route == HashAggRoute::ResidentWithProgress {
-            let (sink, progress) = bound
-                .sink_with_group_progress::<HashAggTypes>(memory.clone(), || Ok(()))
-                .map_err(diagnostic)?;
-            (sink, Some(progress))
-        } else {
-            let sink = bound.sink::<HashAggTypes>(memory.clone());
-            (sink.map_err(diagnostic)?, None)
-        };
-        Ok(Binding::Bound(Self {
-            bound: Bound::Breaker(sink),
-            pipes: Vec::new(),
-            links: Vec::new(),
-            state: BlockingState {
-                output,
-                declared_output: Some(declared_output),
-                aliases: None,
-                first: InputProjection::new(keys, Some(key_projection)),
-                arguments: arguments.zip(arg_projection).map(|(args, projection)| {
-                    Box::new(InputProjection::new(args, Some(projection)))
-                }),
-                input: schema,
-                tasks,
-                budget,
-                memory,
-                result: Output::Groups(progress),
-                config,
-                quota,
-            },
-        }))
-    }
-
-    pub(crate) fn result_builder(&self) -> crate::tiforth_stream::linear::Builder {
-        crate::tiforth_stream::linear::Builder::new(
-            &self.state.output,
-            self.state.config.clone(),
-            self.state.quota.host(),
-            NonZeroUsize::MIN,
-        )
-    }
-
-    pub(crate) fn output(
-        &mut self,
-        fields: Vec<FieldType>,
-        aliases: Option<Vec<usize>>,
-        computed: bool,
-    ) -> Result<()> {
-        self.state.output = fields;
-        if computed {
-            // A computed projection owns its output contract. It can consume
-            // physical NULLs even when the earlier declaration was NOT NULL.
-            self.state.declared_output = None;
-        } else if let Some(slots) = aliases {
-            let schema = self.state.declared_output.as_ref().unwrap();
-            self.state.declared_output =
-                Some(Arc::new(schema.project(&slots).map_err(diagnostic)?));
-            self.state.aliases = Some(slots);
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn build<Src: BatchExecutor>(self, src: Src, id: &str) -> BlockingExec<Src> {
-        self.build_result(src, id, None, None)
-    }
-
-    pub(crate) fn build_result<Src: BatchExecutor>(
-        self,
-        src: Src,
-        _id: &str,
-        mut result: Option<Box<ResultStages>>,
-        prefix: Option<(Box<Builder>, usize, &Routes)>,
-    ) -> BlockingExec<Src> {
-        let Self {
-            bound,
-            mut pipes,
-            state: plan,
-            links,
-        } = self;
-        #[cfg(feature = "testexport")]
-        let observer = crate::tiforth_projection_test::lookup(_id);
-        #[cfg(feature = "testexport")]
-        let plan = {
-            let mut plan = plan;
-            if let (Output::Groups(_), Some(trace)) = (&plan.result, &observer) {
-                plan.first.trace = Some((trace.clone(), "keys"));
-                if let Some(args) = &mut plan.arguments {
-                    args.trace = Some((trace.clone(), "arguments"));
+            match self.bind(&exprs.arguments, statement, id, Role::Input)? {
+                Binding::Bound(arguments) => arguments,
+                Binding::Native(reason) => {
+                    self.restore(mark);
+                    return Ok(Binding::Native(reason));
                 }
             }
-            plan
         };
-        let mut plan = plan;
-        let feed = prefix.map(|(mut src, root, routes)| {
-            let read = fused::ReadInput::new(&mut plan, &mut src, None);
-            pipes.insert(0, Arc::new(read));
-            Box::new(src.into_feed(root, routes, &mut pipes))
-        });
-        let suffix = result.as_mut().map_or_else(Vec::new, |tail| {
-            tail.pipes(
-                #[cfg(feature = "testexport")]
-                None,
-            )
-        });
-        let (channels, reports): (Vec<_>, Vec<_>) = links.into_iter().unzip();
-        let channels = std::iter::once(fused::Channel { bound, pipes }).chain(channels);
-        let (breakers, suffix) = fused::stages(channels, suffix);
-        let run = Run::new(
-            "TiKV blocking result",
-            plan.tasks.get(),
-            breakers,
-            suffix,
-            plan.budget.clone(),
-            plan.memory.clone(),
-        );
-        BlockingExec {
-            reports,
-            src,
-            plan,
-            feed,
-            result,
-            run: Some(run),
-            emitted: 0,
-            has_input: false,
-            arrow: None,
-            #[cfg(any(test, feature = "testexport"))]
-            boundary: Default::default(),
-            direct: Default::default(),
-            #[cfg(feature = "testexport")]
-            observer,
-        }
-    }
-}
-
-impl BlockingState {
-    fn project(
-        &mut self,
-        columns: &mut LazyBatchColumnVec,
-        rows: &[usize],
-        warnings: &mut EvalWarnings,
-        mut direct: Option<&mut crate::tiforth_direct::DirectPage>,
-        #[cfg(any(test, feature = "testexport"))]
-        input_page: &mut crate::runner::routes::boundary::InputPage,
-    ) -> Result<Option<Page>> {
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        if let Output::Scalar(calls) = self.result {
-            // Native SimpleAgg charges once per expression and row, before
-            // touching the first argument, including on a decode failure.
-            record_executor_work(
-                ExecutorName::batch_simple_aggr,
-                (rows.len() as u64).saturating_mul(calls as u64),
-            );
-        }
-        let first = self.first.project(
-            columns,
-            rows,
-            &self.memory,
-            warnings,
-            direct.as_deref_mut(),
-            #[cfg(any(test, feature = "testexport"))]
-            input_page,
-        )?;
-        match &mut self.result {
-            Output::Scalar(_) | Output::Ordered => {}
-            Output::Groups(_) => {
+        let input = Input::new(keys.iter().chain(&arguments))?;
+        let schema = input.schema.clone();
+        let logical = input.logical()?;
+        let time_zone = settings.time_zone;
+        let page_rows = NonZeroUsize::new(BATCH_MAX_SIZE).unwrap();
+        let memory = quota.host();
+        let mut head = BlockingHead {
+            tasks: self.input_tasks(),
+            kind: Kind::Runs,
+            config: self.config().clone(),
+            quota: quota.clone(),
+            budget,
+        };
+        let node = (slot, tp, id);
+        match kind {
+            // StreamAgg compares adjacent keys, even when a key recurs after
+            // a different run. Only the planner knows the scan's ordering.
+            AggregateKind::Ordered => {
+                head.tasks = NonZeroUsize::MIN;
+                let plan = OrderedAggPlan {
+                    groups: plan.groups,
+                    calls: plan.calls,
+                    outputs: plan.outputs,
+                };
+                let bound = OrderedAgg::bind(schema.clone(), logical, plan, time_zone, page_rows);
+                let bound = match accept(kind, bound, id)? {
+                    Binding::Bound(bound) => bound,
+                    Binding::Native(reason) => {
+                        self.restore(mark);
+                        return Ok(Binding::Native(reason));
+                    }
+                };
+                let page = bound.output_schema().clone();
+                let pipe = bound.pipe(0, memory, || Ok(())).map_err(diagnostic)?;
+                let order = OutputEffectOrder::OutputMajor;
+                self.consume(vec![(keys, None)], order, schema, None);
+                self.ordered(node, pipe, page, fields, head);
+            }
+            AggregateKind::Scalar => {
+                // Native SimpleAgg charges once per expression and row, before
+                // touching the first argument, including on a decode failure.
+                let calls = plan.calls.len() as u64;
+                let work = charge(ExecutorName::batch_simple_aggr, calls, false);
+                // TiKV returns no scalar row for empty input, including the
+                // protobuf default Complete mode.
+                let empty = if plan.calls.iter().all(|call| call.emits_subtotal()) {
+                    ScalarAggEmptyInput::SkipEmptyPartial
+                } else {
+                    ScalarAggEmptyInput::SkipEmpty
+                };
+                let plan = ScalarAggPlan {
+                    calls: plan.calls,
+                    outputs: plan.outputs,
+                };
+                let bound = ScalarAgg::bind_plan(schema.clone(), logical, plan, empty)
+                    .map(|bound| bound.with_input_tasks(head.tasks));
+                let bound = match accept(kind, bound, id)? {
+                    Binding::Bound(bound) => bound,
+                    Binding::Native(reason) => {
+                        self.restore(mark);
+                        return Ok(Binding::Native(reason));
+                    }
+                };
+                let page = bound.output_schema().clone();
+                let sink = bound.sink(memory).map_err(diagnostic)?;
+                let order = OutputEffectOrder::OutputMajor;
+                self.consume(vec![(keys, work)], order, schema, None);
+                self.sink(node, sink, page, fields, head);
+            }
+            AggregateKind::Hash => {
+                let mut shape = HashAggShape::resident(head.tasks);
+                if head.config.paging_size.is_some() || head.config.max_keys_read.is_some() {
+                    shape.route = HashAggRoute::ResidentWithProgress;
+                }
+                let bound = HashAgg::bind_plan(schema.clone(), logical, plan, time_zone, page_rows)
+                    .and_then(|bound| bound.with_shape(shape));
+                let bound = match accept(kind, bound, id)? {
+                    Binding::Bound(bound) => bound,
+                    Binding::Native(reason) => {
+                        self.restore(mark);
+                        return Ok(Binding::Native(reason));
+                    }
+                };
+                let page = bound.output_schema().clone();
+                let (sink, progress) = if shape.route == HashAggRoute::ResidentWithProgress {
+                    let (sink, progress) = bound
+                        .sink_with_group_progress(memory, || Ok(()))
+                        .map_err(diagnostic)?;
+                    (sink, Some(progress))
+                } else {
+                    (bound.sink(memory).map_err(diagnostic)?, None)
+                };
+                head.kind = Kind::Groups(progress);
                 // As in FastHashAgg, a key error incurs no grouped work.
                 // Charge before even decoding a separate argument column.
-                record_executor_work(ExecutorName::batch_fast_hash_aggr, rows.len() as u64);
-                if let Some(args) = &mut self.arguments {
-                    let rest = args.project(
-                        columns,
-                        rows,
-                        &self.memory,
-                        warnings,
-                        direct,
-                        #[cfg(any(test, feature = "testexport"))]
-                        input_page,
-                    )?;
-                    let arrays = first
-                        .columns()
-                        .iter()
-                        .chain(rest.columns())
-                        .cloned()
-                        .collect();
-                    let page = tiforth_types::record_batch_with_source_validity(
-                        &self.input,
-                        arrays,
-                        first.num_rows(),
-                    )
-                    .map_err(diagnostic)?;
-                    return Ok(Some(Arc::new(page)));
+                let work = charge(ExecutorName::batch_fast_hash_aggr, 1, true);
+                let mut parts = vec![(keys, work)];
+                if !arguments.is_empty() {
+                    parts.push((arguments, None));
                 }
-            }
-            Output::TopN {
-                limit,
-                rows: seen,
-                work_per_row,
-            } => {
-                *seen = seen.saturating_add(rows.len()).min(*limit);
-                record_executor_work(
-                    ExecutorName::batch_top_n,
-                    (rows.len() as u64).saturating_mul(*work_per_row),
-                );
+                self.consume(parts, OutputEffectOrder::RowMajor, schema, Some(id));
+                self.sink(node, sink, page, fields, head);
             }
         }
-        Ok(Some(Arc::new(first)))
+        Ok(Binding::Bound(()))
     }
 }
 
@@ -1143,7 +694,7 @@ fn with_field_nullability(
     ))
 }
 
-fn host_output_schema(
+pub(crate) fn host_output_schema(
     physical: &arrow_schema::SchemaRef,
     output: &[FieldType],
 ) -> Result<Arc<Schema>> {
@@ -1155,58 +706,63 @@ fn host_output_schema(
     }))
 }
 
+/// Runs a fragment whose first breaker has to see its input first. Ordered
+/// groups can be delivered during the scan.
 pub(crate) struct BlockingExec<Src: BatchExecutor> {
-    feed: Option<Box<Feed>>,
-    reports: Vec<fused::Report>,
     src: Src,
-    plan: BlockingState,
+    head: BlockingHead,
+    stages: Stages,
     run: Option<Run>,
-    pub(crate) result: Option<Box<ResultStages>>,
+    /// What the host gets: the last page, or the columns `aliases` of it.
+    fields: Arc<[FieldType]>,
+    declared: SchemaRef,
+    aliases: Option<Vec<usize>>,
     /// Progress of the scalar or ordered aggregate within this request.
     emitted: u64,
     has_input: bool,
     /// The pages of this batch when the operator is the DAG root; the
     /// runner encodes them (`take_arrow_output`).
     arrow: Option<ArrowOutput>,
-    /// The scan columns this operator reads as Arrow (`tiforth_scan`).
     #[cfg(any(test, feature = "testexport"))]
     boundary: crate::runner::routes::boundary::Boundary,
-    direct: crate::tiforth_direct::DirectColumns,
-    #[cfg(feature = "testexport")]
-    observer: Option<crate::tiforth_projection_test::Observer>,
+    /// The scan columns this operator reads as Arrow (`tiforth_scan`).
+    direct: DirectColumns,
 }
 
 impl<Src: BatchExecutor> BlockingExec<Src> {
-    /// What each input slot of the keys and arguments needs from the scan
-    /// (see `tiforth_direct`).
-    pub(crate) fn direct_needs(&self) -> Vec<crate::tiforth_direct::Need> {
-        if let Some(feed) = &self.feed {
-            return feed.direct_needs();
-        }
-        let mut needs = self
-            .plan
-            .first
-            .typed
-            .columns
-            .direct_needs(&self.plan.first.raw);
-        if let Some(arguments) = &self.plan.arguments {
-            needs.extend(arguments.typed.columns.direct_needs(&arguments.raw));
-        }
-        needs
-    }
-
-    #[cfg(any(test, feature = "testexport"))]
-    pub(crate) fn with_boundary(
-        mut self,
-        boundary: crate::runner::routes::boundary::Boundary,
+    pub(crate) fn new(
+        src: Src,
+        head: BlockingHead,
+        compiled: Compiled,
+        fields: Arc<[FieldType]>,
+        declared: SchemaRef,
+        aliases: Option<Vec<usize>>,
+        direct: DirectColumns,
+        _routes: &Routes,
     ) -> Self {
-        self.boundary = boundary;
-        self
-    }
-
-    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectColumns) -> Self {
-        self.direct = direct;
-        self
+        let run = Run::new(
+            "TiKV blocking result",
+            head.tasks.get(),
+            compiled.breakers,
+            compiled.suffix,
+            head.budget.clone(),
+            compiled.memory,
+        );
+        Self {
+            #[cfg(any(test, feature = "testexport"))]
+            boundary: _routes.boundary(compiled.root),
+            src,
+            head,
+            stages: compiled.stages,
+            run: Some(run),
+            fields,
+            declared,
+            aliases,
+            emitted: 0,
+            has_input: false,
+            arrow: None,
+            direct,
+        }
     }
 
     fn run(&mut self) -> Result<&mut Run> {
@@ -1218,15 +774,34 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
     async fn next(&mut self) -> Result<Step> {
         let mut step = self.run()?.next().await?;
         if let Step::Output(Some(page)) = &mut step {
-            if let Some(aliases) = &self.plan.aliases {
+            if let Some(aliases) = &self.aliases {
                 *page = Arc::new(page.project(aliases).map_err(diagnostic)?);
             }
-            if let Some(schema) = &self.plan.declared_output {
-                tiforth_types::check_declared_at(schema, page, 0..page.num_rows())
-                    .map_err(diagnostic)?;
-            }
+            tiforth_types::check_declared_at(&self.declared, page, 0..page.num_rows())
+                .map_err(diagnostic)?;
         }
         Ok(step)
+    }
+
+    /// Hand the next part of the scan page to the run. Returns whether more
+    /// of the page follows.
+    fn supply_part(&mut self) -> Result<bool> {
+        let (part, more) = self.stages.next_part()?;
+        self.run()?.supply(part, false)?;
+        Ok(more)
+    }
+
+    /// Hand `page` to the runner, or return its TiKV columns.
+    fn write(&mut self, page: Page) -> Result<LazyBatchColumnVec> {
+        if let Some(arrow) = &mut self.arrow {
+            // The pages stay admitted until the runner encodes them; no
+            // TiKV column is built.
+            arrow.push(page);
+            return Ok(LazyBatchColumnVec::empty());
+        }
+        #[cfg(any(test, feature = "testexport"))]
+        let _export = self.boundary.export(1);
+        crate::tiforth_projection::output_columns(&page, &self.fields)
     }
 
     // The runner stops on its own key/row budget even on Remain. Once
@@ -1237,7 +812,7 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
             // The write-back would have failed on an earlier page before the
             // next one was pulled.
             (Err(error), Some(arrow)) => {
-                let error = arrow.precede(error, &self.plan.output);
+                let error = arrow.precede(error, &self.fields);
                 arrow.clear();
                 Err(error)
             }
@@ -1247,7 +822,7 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
 
     async fn collect_page(&mut self, expected: usize) -> Result<LazyBatchColumnVec> {
         let mut result = LazyBatchColumnVec::empty();
-        let mut charge = OwnedAllocated::new(self.plan.quota.pool().clone());
+        let mut charge = OwnedAllocated::new(self.head.quota.pool().clone());
         let mut count = 0usize;
         loop {
             let page = match self.next().await? {
@@ -1256,64 +831,21 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                 Step::Input => return Err(diagnostic("input requested after EOF")),
             };
             #[cfg(test)]
-            self.plan.budget.on_collected_page();
+            self.head.budget.on_collected_page();
             count = count
                 .checked_add(page.num_rows())
                 .filter(|&n| n <= expected)
                 .ok_or_else(|| diagnostic("row count exceeded at page handoff"))?;
-            if let Some(arrow) = &mut self.arrow {
-                // The pages stay admitted until the runner encodes them; no
-                // TiKV column is built.
-                arrow.push(page);
+            if self.arrow.is_none() {
+                // Pre-admit the row indices, validity and fixed-width columns;
+                // Binary payloads are admitted as their pages become available.
+                let first = result.columns_len() == 0;
+                self.admit(&page, first.then_some(expected), &mut charge)?;
+            }
+            let mut values = self.write(page)?;
+            if self.arrow.is_some() {
                 continue;
             }
-            // Pre-admit the row indices, validity and fixed-width columns;
-            // Binary payloads are admitted as their pages become available.
-            if result.columns_len() == 0 {
-                let mut width = std::mem::size_of::<usize>();
-                for col in page.columns() {
-                    let bytes = match col.data_type() {
-                        DataType::Decimal128(..)
-                        | DataType::Decimal256(..)
-                        | DataType::FixedSizeBinary(_) => {
-                            std::mem::size_of::<tidb_query_datatype::codec::mysql::Decimal>()
-                        }
-                        _ => 8,
-                    };
-                    width = width
-                        .checked_add(bytes + 1)
-                        .ok_or_else(|| diagnostic("output page too wide"))?;
-                }
-                self.plan
-                    .quota
-                    .admit_output(
-                        &mut charge,
-                        expected
-                            .checked_mul(width)
-                            .ok_or_else(|| diagnostic("output page too large"))?,
-                    )
-                    .map_err(|_| crate::tiforth_memory::quota_error())?;
-            }
-            for col in page.columns() {
-                if let Some(bytes) = col.as_any().downcast_ref::<arrow_array::BinaryArray>() {
-                    self.plan
-                        .quota
-                        .admit_output(
-                            &mut charge,
-                            bytes
-                                .value_data()
-                                .len()
-                                .checked_mul(2)
-                                .ok_or_else(|| diagnostic("output payload too large"))?,
-                        )
-                        .map_err(|_| crate::tiforth_memory::quota_error())?;
-                }
-            }
-            let mut values = {
-                #[cfg(any(test, feature = "testexport"))]
-                let _export = self.boundary.export(1);
-                crate::tiforth_projection::output_columns(&page, &self.plan.output)?
-            };
             if result.columns_len() == 0 {
                 result = if count == expected {
                     values
@@ -1328,11 +860,54 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         }
         // Count breaker rows before the first consumer. A filter may return
         // fewer, and LIMIT can finish the pipeline without pulling every row.
-        let consumed = self.scan_result().map_or(count, ResultStages::rows);
-        if consumed > expected || (consumed != expected && !self.stopped_early()) {
+        let consumed = self.stages.emitted().unwrap_or(count);
+        if consumed > expected || (consumed != expected && !self.stages.stopped_early()) {
             return Err(diagnostic("unexpected row count before page handoff"));
         }
         Ok(result)
+    }
+
+    /// Admit the TiKV columns of `page`: the payload of its Binary columns,
+    /// and everything else for all `rows` of the result.
+    fn admit(&self, page: &Page, rows: Option<usize>, charge: &mut OwnedAllocated) -> Result<()> {
+        let mut admit = |bytes: usize| {
+            self.head
+                .quota
+                .admit_output(charge, bytes)
+                .map_err(|_| crate::tiforth_memory::quota_error())
+        };
+        if let Some(rows) = rows {
+            let mut width = std::mem::size_of::<usize>();
+            for col in page.columns() {
+                let bytes = match col.data_type() {
+                    DataType::Decimal128(..)
+                    | DataType::Decimal256(..)
+                    | DataType::FixedSizeBinary(_) => {
+                        std::mem::size_of::<tidb_query_datatype::codec::mysql::Decimal>()
+                    }
+                    _ => 8,
+                };
+                width = width
+                    .checked_add(bytes + 1)
+                    .ok_or_else(|| diagnostic("output page too wide"))?;
+            }
+            admit(
+                rows.checked_mul(width)
+                    .ok_or_else(|| diagnostic("output page too large"))?,
+            )?;
+        }
+        for col in page.columns() {
+            if let Some(bytes) = col.as_any().downcast_ref::<arrow_array::BinaryArray>() {
+                admit(
+                    bytes
+                        .value_data()
+                        .len()
+                        .checked_mul(2)
+                        .ok_or_else(|| diagnostic("output payload too large"))?,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     // Native aggregation consumes exactly one complete source batch per
@@ -1346,48 +921,37 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
     ) -> Result<(LazyBatchColumnVec, BatchExecIsDrain)> {
         let mut result = LazyBatchColumnVec::empty();
         let mut closing = drained;
+        let mut closed = false;
         let previous = self.emitted;
+        let mut more = self.supply_part()?;
         loop {
-            let step = self.next().await;
-            let typed = &self.plan.first.typed;
-            typed.take_warnings(warnings);
-            if let Some(err) = typed.take_error() {
-                return Err(err);
+            let step = self.next().await?;
+            if let Some(rows) = self.stages.emitted() {
+                self.emitted = previous + rows as u64;
             }
-            if let Some(result) = self.scan_result() {
-                self.emitted = previous + result.rows() as u64;
-            }
-            match step? {
+            match step {
                 Step::Output(Some(page)) => {
-                    if self.scan_result().is_none() {
+                    if self.stages.emitted().is_none() {
                         self.emitted += page.num_rows() as u64;
                     }
-                    if let Some(arrow) = &mut self.arrow {
-                        arrow.push(page);
+                    let mut next = self.write(page)?;
+                    if result.columns_len() == 0 {
+                        result = next;
                     } else {
-                        let mut next = {
-                            #[cfg(any(test, feature = "testexport"))]
-                            let _export = self.boundary.export(1);
-                            crate::tiforth_projection::output_columns(&page, &self.plan.output)?
-                        };
-                        if result.columns_len() == 0 {
-                            result = next;
-                        } else {
-                            append(&mut result, &mut next);
-                        }
+                        append(&mut result, &mut next);
                     }
                 }
                 Step::Output(None) => {
-                    if self.stopped_early() {
+                    if self.stages.stopped_early() {
                         return Ok((result, BatchExecIsDrain::Drain));
                     }
-                    if !closing.stop() {
+                    if !closed {
                         return Err(diagnostic("aggregate finished before its source"));
                     }
                     // A row budget takes precedence even at natural EOF
                     // (util/aggr_executor.rs, handle_next_batch).
                     if self
-                        .plan
+                        .head
                         .config
                         .paging_size
                         .is_some_and(|limit| self.emitted >= limit)
@@ -1396,114 +960,90 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                     }
                     return Ok((result, closing));
                 }
+                Step::Input if closed => {
+                    return Err(diagnostic("aggregate requested input after EOF"));
+                }
+                Step::Input if more && !self.stages.fed() => more = self.supply_part()?,
                 Step::Input => {
-                    if let Some(feed) = self.feed.as_mut().filter(|f| f.in_flight()) {
-                        self.has_input |= feed.finish(warnings)? != 0;
-                        if feed.satisfied() {
-                            closing = BatchExecIsDrain::Drain;
-                        }
-                        if closing.stop() {
-                            self.run()?.supply(None, true)?;
-                            continue;
-                        }
-                    }
-                    if self.stopped_early() {
-                        closing = BatchExecIsDrain::Drain;
-                        self.run()?.supply(None, true)?;
-                        continue;
-                    }
-                    if closing.stop() {
-                        return Err(diagnostic("aggregate requested input after EOF"));
-                    }
-                    let config = &self.plan.config;
+                    self.has_input |= self.stages.finish_page(warnings)? != 0;
+                    let config = &self.head.config;
                     let groups = self.emitted + u64::from(self.has_input);
-                    if config.paging_size.is_some_and(|limit| groups >= limit)
-                        || config
-                            .max_keys_read
-                            .is_some_and(|limit| self.src.peek_scanned_rows_sum() as u64 >= limit)
+                    if self.stages.fed() || self.stages.stopped_early() {
+                        closing = BatchExecIsDrain::Drain;
+                    } else if !closing.stop()
+                        && (config.paging_size.is_some_and(|limit| groups >= limit)
+                            || config.max_keys_read.is_some_and(|limit| {
+                                self.src.peek_scanned_rows_sum() as u64 >= limit
+                            }))
                     {
                         closing = BatchExecIsDrain::PagingDrain;
-                        self.run()?.supply(None, true)?;
-                    } else {
+                    }
+                    if !closing.stop() {
                         return Ok((result, BatchExecIsDrain::Remain));
                     }
+                    self.run()?.supply(None, true)?;
+                    closed = true;
                 }
             }
         }
     }
 
-    fn stopped_early(&self) -> bool {
-        self.reports.iter().any(fused::Report::satisfied) || self.satisfied()
-    }
-
-    fn satisfied(&self) -> bool {
-        self.result.as_deref().is_some_and(ResultStages::satisfied)
-    }
-
     // Consume the page before asking TiKV for a new one. The input ends
     // once the run asks for more, so even a final LIMIT can supply fewer
     // rows than the scan returned.
-    async fn supply_stream(
+    async fn read(
         &mut self,
         warnings: &mut EvalWarnings,
     ) -> Result<(LazyBatchColumnVec, BatchExecIsDrain)> {
-        let feed = self.feed.as_mut().unwrap();
-        let demand = feed.demand(BATCH_MAX_SIZE);
-        let mut child = if demand == 0 {
-            BatchExecuteResult {
+        let mut child = match self.stages.demand(BATCH_MAX_SIZE) {
+            Some(rows) => self.src.next_batch(rows).await,
+            None => BatchExecuteResult {
                 physical_columns: LazyBatchColumnVec::empty(),
                 logical_rows: Vec::new(),
                 warnings: EvalWarnings::default(),
                 is_drained: Ok(BatchExecIsDrain::Drain),
-            }
-        } else {
-            self.src.next_batch(demand).await
+            },
         };
         warnings.merge(&mut child.warnings);
         let mut drained = std::mem::replace(&mut child.is_drained, Ok(BatchExecIsDrain::Remain))?;
         child.is_drained = Ok(drained);
         let direct = self.direct.take(child.physical_columns.rows_len())?;
-        let input = feed.place(
-            child,
+        self.stages.place(
+            &mut child,
             direct,
             #[cfg(any(test, feature = "testexport"))]
             &self.boundary,
         )?;
-        self.run()?.supply(input, false)?;
-        let runs = matches!(self.plan.result, Output::Ordered | Output::Scalar(_));
-        if runs {
+        if let Kind::Runs = self.head.kind {
             return self.advance_runs(drained, warnings).await;
         }
-        let step = self.next().await;
-        let feed = self.feed.as_mut().unwrap();
-        let count = feed.finish(warnings)?;
-        self.plan.first.typed.take_warnings(warnings);
-        if let Some(err) = self.plan.first.typed.take_error() {
-            return Err(err);
-        }
-        if let Some(args) = &self.plan.arguments {
-            args.typed.take_warnings(warnings);
-            if let Some(err) = args.typed.take_error() {
-                return Err(err);
+        loop {
+            let more = self.supply_part()?;
+            // The run asks for input once the sink has consumed the part.
+            // Never pull a speculative batch to find out if it is complete.
+            let Step::Input = self.next().await? else {
+                return Err(diagnostic("breaker output before input close"));
+            };
+            if !more || self.stages.fed() {
+                break;
             }
         }
-        if feed.satisfied() {
+        let count = self.stages.finish_page(warnings)?;
+        if self.stages.fed() {
             drained = BatchExecIsDrain::Drain;
         }
-        let Step::Input = step? else {
-            return Err(diagnostic("breaker output before input close"));
-        };
-        if let Output::TopN { rows, limit, .. } = &mut self.plan.result {
-            *rows = rows.saturating_add(count).min(*limit);
+        if let Kind::Groups(Some(progress)) = &self.head.kind {
+            let groups = progress.group_count();
+            return self.page_groups(groups, drained).await;
         }
-        if matches!(self.plan.result, Output::Groups(Some(_))) {
-            return self.page_groups(drained).await;
+        if let Kind::TopN { limit, rows } = &mut self.head.kind {
+            *rows = rows.saturating_add(count).min(*limit);
         }
         if !drained.stop() {
             return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Remain));
         }
         self.run()?.supply(None, true)?;
-        if let Output::TopN { rows, .. } = self.plan.result {
+        if let Kind::TopN { rows, .. } = self.head.kind {
             return Ok((self.finish_page(rows).await?, BatchExecIsDrain::Drain));
         }
         Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Remain))
@@ -1513,79 +1053,22 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         &mut self,
         warnings: &mut EvalWarnings,
     ) -> Result<(LazyBatchColumnVec, BatchExecIsDrain)> {
-        if self.satisfied()
-            || self.no_demand()
-            || matches!(self.plan.result, Output::TopN { limit: 0, .. })
-        {
+        if self.stages.empty() {
             return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain));
         }
         match self.next().await? {
-            Step::Input => {}
-            Step::Output(Some(page)) => {
-                let columns = match &mut self.arrow {
-                    Some(arrow) => {
-                        arrow.push(page);
-                        LazyBatchColumnVec::empty()
-                    }
-                    None => {
-                        #[cfg(any(test, feature = "testexport"))]
-                        let _export = self.boundary.export(1);
-                        crate::tiforth_projection::output_columns(&page, &self.plan.output)?
-                    }
-                };
-                return Ok((columns, BatchExecIsDrain::Remain));
-            }
-            Step::Output(None) => {
-                return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain));
-            }
-        };
-        if self.feed.is_some() {
-            return self.supply_stream(warnings).await;
+            Step::Input => self.read(warnings).await,
+            Step::Output(Some(page)) => Ok((self.write(page)?, BatchExecIsDrain::Remain)),
+            Step::Output(None) => Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain)),
         }
-        let mut child = self.src.next_batch(BATCH_MAX_SIZE).await;
-        warnings.merge(&mut child.warnings);
-        let direct = self.direct.take(child.physical_columns.rows_len());
-        let drained = child.is_drained?;
-        let mut direct = direct?;
-        let page = self.plan.project(
-            &mut child.physical_columns,
-            &child.logical_rows,
-            warnings,
-            direct.as_mut(),
-            #[cfg(any(test, feature = "testexport"))]
-            &mut self.boundary.input(),
-        )?;
-        let budget = matches!(self.plan.result, Output::Groups(Some(_)));
-        self.run()?
-            .supply(page.map(Batch::all), !budget && drained.stop())?;
-        match self.plan.result {
-            Output::Ordered | Output::Scalar(_) => {
-                self.has_input |= !child.logical_rows.is_empty();
-                return self.advance_runs(drained, warnings).await;
-            }
-            Output::TopN { rows, .. } if drained.stop() => {
-                return Ok((self.finish_page(rows).await?, BatchExecIsDrain::Drain));
-            }
-            Output::Groups(Some(_)) => {}
-            _ => return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Remain)),
-        }
-        // The run asks for input once the sink has consumed the page. Never
-        // pull a speculative batch to find out if this page is complete.
-        let Step::Input = self.next().await? else {
-            return Err(diagnostic("aggregate output before page close"));
-        };
-        self.page_groups(drained).await
     }
 
     async fn page_groups(
         &mut self,
+        groups: usize,
         drained: BatchExecIsDrain,
     ) -> Result<(LazyBatchColumnVec, BatchExecIsDrain)> {
-        let Output::Groups(Some(progress)) = &self.plan.result else {
-            return Err(diagnostic("missing aggregate progress"));
-        };
-        let groups = progress.group_count();
-        let config = &self.plan.config;
+        let config = &self.head.config;
         let end = if drained == BatchExecIsDrain::PagingDrain
             || config
                 .paging_size
@@ -1617,7 +1100,7 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
     type StorageStats = Src::StorageStats;
 
     fn schema(&self) -> &[FieldType] {
-        &self.plan.output
+        &self.fields
     }
 
     fn intermediate_schema(&self, index: usize) -> Result<&[FieldType]> {
@@ -1635,41 +1118,29 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
         if let Some(arrow) = &mut self.arrow {
             arrow.clear();
         }
-        let mut warnings = self.plan.config.empty_warnings();
-        for report in &mut self.reports {
-            report.begin();
-        }
-        let start = self.result.as_mut().map(|result| result.begin());
+        let mut warnings = self.head.config.empty_warnings();
+        self.stages.begin();
         let (columns, mut status) = match self.step(&mut warnings).await {
             Ok((columns, drained)) => (columns, Ok(drained)),
             Err(error) => (LazyBatchColumnVec::empty(), Err(error)),
         };
-        if let Some(feed) = self.feed.as_mut().filter(|f| f.in_flight()) {
-            if let Err(error) = feed.finish(&mut warnings) {
-                status = Err(error);
-            }
-        }
-        for report in &mut self.reports {
-            report.finish(&mut warnings, &mut status);
-        }
-        if let (Some(result), Some(start)) = (&mut self.result, start) {
-            result.finish(start, &mut warnings, &mut status);
-        }
-        let rows = match &mut self.arrow {
-            Some(arrow) if status.is_err() => {
+        let rows = self
+            .arrow
+            .as_ref()
+            .map_or(columns.rows_len(), ArrowOutput::rows);
+        let rows = self.stages.finish(rows, &mut warnings, &mut status);
+        if status.is_err() {
+            if let Some(arrow) = &mut self.arrow {
                 arrow.clear();
-                0
             }
-            Some(arrow) => arrow.rows(),
-            None => columns.rows_len(),
-        };
+        }
         if !matches!(status, Ok(BatchExecIsDrain::Remain)) {
             // A failed input projection can leave a populated sink parked.
             // Refund it now, even if the runner retains the executor.
             self.run = None;
         }
         #[cfg(feature = "testexport")]
-        if let Some(observer) = &self.observer {
+        if let Some(observer) = self.stages.breaker() {
             let mut trace = observer.lock().unwrap();
             let drained = matches!(
                 status,
@@ -1687,15 +1158,7 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
     }
 
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
-        if let Some(feed) = &mut self.feed {
-            feed.collect(dest);
-        }
-        for report in &mut self.reports {
-            report.collect(dest);
-        }
-        if let Some(result) = &mut self.result {
-            result.collect(dest);
-        }
+        self.stages.collect(dest);
         self.src.collect_exec_stats(dest)
     }
 
@@ -1731,6 +1194,62 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
             output.boundary = self.boundary.clone();
         }
         output.take()
+    }
+}
+
+/// A fragment of one breaker over the scan, for tests.
+#[cfg(test)]
+pub(crate) struct BlockingPlan(Builder);
+
+#[cfg(test)]
+impl BlockingPlan {
+    fn accepted(builder: Builder, binding: Binding<()>) -> Binding<Self> {
+        match binding {
+            Binding::Bound(()) => Binding::Bound(Self(builder)),
+            Binding::Native(reason) => Binding::Native(reason),
+        }
+    }
+
+    pub(crate) fn bind_top_n(
+        request: &tipb::TopN,
+        native: &[FieldType],
+        config: Arc<EvalConfig>,
+        statement: &RequestStatement,
+        quota: OperatorMemory,
+        tasks: NonZeroUsize,
+        id: &str,
+        budget: Budget,
+    ) -> Result<Binding<Self>> {
+        let mut builder = Builder::new(native, config, quota.host(), tasks);
+        let binding = builder.top_n(0, id, request, statement, &quota, budget)?;
+        Ok(Self::accepted(builder, binding))
+    }
+
+    pub(crate) fn bind_aggregate(
+        kind: AggregateKind,
+        request: &Aggregation,
+        native: &[FieldType],
+        config: Arc<EvalConfig>,
+        statement: &RequestStatement,
+        quota: OperatorMemory,
+        tasks: NonZeroUsize,
+        id: &str,
+        budget: Budget,
+    ) -> Result<Binding<Self>> {
+        let mut builder = Builder::new(native, config, quota.host(), tasks);
+        let tp = if kind == AggregateKind::Ordered {
+            ExecType::TypeStreamAgg
+        } else {
+            ExecType::TypeAggregation
+        };
+        let binding = builder.aggregate(kind, (0, tp, id), request, statement, &quota, budget)?;
+        Ok(Self::accepted(builder, binding))
+    }
+
+    pub(crate) fn build<Src: BatchExecutor>(self, src: Src) -> BlockingExec<Src> {
+        self.0
+            .finish_blocking(src, None, &Routes::new(true, None))
+            .unwrap()
     }
 }
 
@@ -1796,110 +1315,11 @@ fn host_output_schema_shares_what_already_matches() {
     assert!(!physical.field(1).is_nullable());
 }
 
-/// TK-4: TopN and a scalar aggregate take their input schema from the
-/// projection they build (`Projection::output_schema`). Before bind once they
-/// rebuilt it with `Projection::bound_output_schema(&outputs)`. Both
-/// schemas must be equal. `Schema`'s `==` compares the schema metadata and,
-/// for every field, its name, data type, nullability and metadata.
+/// A HashAgg that refuses its shape (group progress over two input tasks)
+/// leaves the fragment as it was, without the columns its keys and arguments
+/// bound: a stage already there still finishes and reads only its own.
 #[test]
-fn read_back_input_schemas_equal_the_bound_output_schema() {
-    use tipb::ScalarFuncSig;
-    use tipb_helper::ExprDefBuilder;
-
-    let nullable = FieldType::from(FieldTypeTp::LongLong);
-    let mut not_null = nullable.clone();
-    not_null.set_flag(FieldTypeFlag::NOT_NULL.bits());
-    let native = [nullable, not_null];
-    // A column reference as `bind_top_n` makes one for its payload.
-    let column = |slot: usize| {
-        let mut expr = ExprDefBuilder::column_ref(slot, FieldTypeTp::LongLong).build();
-        expr.set_field_type(native[slot].clone());
-        expr
-    };
-    // A computed input next to the plain column reads.
-    let sum = ExprDefBuilder::scalar_func(ScalarFuncSig::PlusInt, FieldTypeTp::LongLong)
-        .push_child(column(0))
-        .push_child(column(1))
-        .build();
-    let config = Arc::new(EvalConfig::default());
-    let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
-    let statement = RequestStatement::new(settings);
-    let quota = Arc::new(MemoryQuota::new(32 << 20));
-    let bound_output_schema = |exprs: &[Expr], id: &str| {
-        let inputs = BoundInputs::bind(exprs, &native, config.clone(), &statement, id, false)
-            .unwrap()
-            .into_option()
-            .expect("the inputs must bind");
-        Projection::<HashAggTypes>::bound_output_schema(&BlockingPlan::outputs(
-            inputs.bound.iter(),
-            0,
-        ))
-        .unwrap()
-    };
-
-    // TopN over [col0, col1] ORDER BY col0 + col1: the payload columns, then
-    // the key.
-    let mut by = tipb::ByItem::default();
-    by.set_expr(sum.clone());
-    let mut top = tipb::TopN::default();
-    top.set_limit(4);
-    top.mut_order_by().push(by);
-    let plan = BlockingPlan::bind_top_n(
-        &top,
-        &native,
-        config.clone(),
-        &statement,
-        quota.clone().into(),
-        NonZeroUsize::MIN,
-        "read-back-top-n",
-        Budget::default(),
-    )
-    .unwrap()
-    .into_option()
-    .expect("TopN must bind");
-    assert_eq!(
-        *plan.state.input,
-        bound_output_schema(&[column(0), column(1), sum.clone()], "read-back-top-n")
-    );
-
-    // A scalar aggregate COUNT(col0), MAX(col0 + col1): its inputs are the
-    // two arguments.
-    let mut count = ExprDefBuilder::aggr_func(ExprType::Count, FieldTypeTp::LongLong)
-        .push_child(column(0))
-        .build();
-    count.set_agg_func_mode(AggFunctionMode::Partial1Mode);
-    let mut max = ExprDefBuilder::aggr_func(ExprType::Max, FieldTypeTp::LongLong)
-        .push_child(sum.clone())
-        .build();
-    max.set_agg_func_mode(AggFunctionMode::Partial1Mode);
-    let mut request = Aggregation::default();
-    request.mut_agg_func().push(count);
-    request.mut_agg_func().push(max);
-    let plan = BlockingPlan::bind_aggregate(
-        AggregateKind::Scalar,
-        &request,
-        &native,
-        config.clone(),
-        &statement,
-        quota.clone().into(),
-        NonZeroUsize::MIN,
-        "read-back-scalar-agg",
-        Budget::default(),
-    )
-    .unwrap()
-    .into_option()
-    .expect("the scalar aggregate must bind");
-    assert_eq!(
-        *plan.state.input,
-        bound_output_schema(&[column(0), sum], "read-back-scalar-agg")
-    );
-}
-
-/// HashAgg decides before its input projections are built: a HashAgg that
-/// refuses its shape (group progress over two input tasks) builds neither.
-/// The order before bind once built both and discarded them.
-#[test]
-fn a_refused_hash_aggregate_builds_no_input_projection() {
+fn a_refused_hash_aggregate_leaves_the_fragment_unchanged() {
     use tipb_helper::ExprDefBuilder;
 
     let fields: [FieldType; 2] = [FieldTypeTp::LongLong.into(), FieldTypeTp::LongLong.into()];
@@ -1919,35 +1339,23 @@ fn a_refused_hash_aggregate_builds_no_input_projection() {
     let config = Arc::new(config);
     let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
     let quota = Arc::new(MemoryQuota::new(1 << 20));
-    let bind = || {
-        BlockingPlan::bind_aggregate(
+    let quota = OperatorMemory::from(quota);
+    let two = NonZeroUsize::new(2).unwrap();
+    let mut builder = Builder::new(&fields, config, quota.host(), two);
+    let binding = builder
+        .aggregate(
             AggregateKind::Hash,
+            (1, ExecType::TypeAggregation, "refused-hash-agg"),
             &request,
-            &fields,
-            config.clone(),
-            &RequestStatement::new(settings.clone()),
-            quota.clone().into(),
-            NonZeroUsize::new(2).unwrap(),
-            "refused-hash-agg",
+            &RequestStatement::new(settings),
+            &quota,
             Budget::default(),
         )
-        .unwrap()
-    };
-    crate::tiforth_construction_test::take();
-    assert!(matches!(bind(), Binding::Native(_)));
-    assert_eq!(
-        crate::tiforth_construction_test::take().input_projections,
-        0
-    );
-    assert!(matches!(
-        crate::tiforth_construction_test::with_legacy(bind),
-        Binding::Native(_)
-    ));
-    assert_eq!(
-        crate::tiforth_construction_test::take().input_projections,
-        2
-    );
-    assert_eq!(quota.in_use(), 0);
+        .unwrap();
+    assert!(matches!(binding, Binding::Native(_)));
+    assert_eq!(builder.mark(), 0);
+    assert_eq!(builder.schema(), fields);
+    assert_eq!(builder.input_tasks(), two);
 }
 
 #[test]
@@ -2007,17 +1415,7 @@ fn top_n_collection_yields_between_output_pages_without_losing_rows() {
     .unwrap()
     .into_option()
     .expect("TopN must bind");
-    // TK-4: the TopN input is the schema its projection reports, not a copy.
-    assert!(Arc::ptr_eq(
-        &plan.state.input,
-        plan.state
-            .first
-            .projection
-            .as_ref()
-            .unwrap()
-            .output_schema()
-    ));
-    let mut exec = plan.build(src, "yielding-top-n");
+    let mut exec = plan.build(src);
     for _ in 0..2 {
         let partial = block_on(exec.next_batch(width));
         assert_eq!(partial.is_drained.unwrap(), BatchExecIsDrain::Remain);

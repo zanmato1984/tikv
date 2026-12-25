@@ -65,7 +65,7 @@ fn open(
     .unwrap()
     .into_option()
     .expect("aggregate bound")
-    .build(src, "")
+    .build(src)
 }
 
 fn ordered_feeds() -> Vec<BatchExecuteResult> {
@@ -205,26 +205,28 @@ fn integer_sum_avg_arguments_declare_decimal_65_0_from_the_native_rewrite() {
             .unwrap()
             .into_option()
             .expect("native subtotal declarations");
-    let memory = Arc::new(MemoryQuota::new(1 << 20));
-    let plan = BlockingPlan::bind_aggregate(
-        AggregateKind::Scalar,
-        &aggregation,
-        &columns,
-        config.clone(),
-        &crate::tiforth_resolved::RequestStatement::new(settings),
-        memory.into(),
-        NonZeroUsize::MIN,
-        "",
-        Default::default(),
-    )
-    .unwrap()
-    .into_option()
-    .expect("scalar aggregate bound")
-    .state;
-    assert!(matches!(plan.result, Output::Scalar(2)));
-    assert!(plan.first.projection.is_none());
-    assert_eq!(plan.output, declared);
-    assert_eq!(plan.output, [sum, count_field(), avg]);
+    let quota = OperatorMemory::from(Arc::new(MemoryQuota::new(1 << 20)));
+    let statement = crate::tiforth_resolved::RequestStatement::new(settings);
+    let mut builder = Builder::new(&columns, config.clone(), quota.host(), NonZeroUsize::MIN);
+    let bound = builder
+        .bind(&expressions.arguments, &statement, "", Role::Input)
+        .unwrap()
+        .into_option()
+        .expect("the arguments bind");
+    let input = Input::new(bound.iter()).unwrap();
+    let binding = builder
+        .aggregate(
+            AggregateKind::Scalar,
+            (0, ExecType::TypeAggregation, ""),
+            &aggregation,
+            &statement,
+            &quota,
+            Default::default(),
+        )
+        .unwrap();
+    assert!(matches!(binding, Binding::Bound(())));
+    assert_eq!(builder.schema(), declared);
+    assert_eq!(builder.schema(), [sum, count_field(), avg]);
 
     // Compare against the upstream parser, including the exact field flags,
     // then inspect the logical declaration of the actual projected slot.
@@ -238,7 +240,7 @@ fn integer_sum_avg_arguments_declare_decimal_65_0_from_the_native_rewrite() {
             .parse(def.clone(), &mut ctx, &columns, &mut fields, &mut args)
             .unwrap();
     }
-    assert_eq!(fields, plan.output);
+    assert_eq!(fields, builder.schema());
     assert_eq!(expressions.arguments.len(), 2);
     for (slot, argument) in expressions.arguments.iter().enumerate() {
         let cast = argument.get_field_type();
@@ -248,7 +250,7 @@ fn integer_sum_avg_arguments_declare_decimal_65_0_from_the_native_rewrite() {
             (FieldTypeTp::NewDecimal as i32, 65, 0)
         );
         assert_eq!(argument.get_sig(), tipb::ScalarFuncSig::CastIntAsDecimal);
-        let actual = plan.input.field(slot);
+        let actual = input.schema.field(slot);
         let ty = tiforth_types::SqlType::new(tiforth_types::SqlKind::Decimal {
             precision: 65,
             scale: 0,

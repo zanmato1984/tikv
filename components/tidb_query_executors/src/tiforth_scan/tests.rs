@@ -129,14 +129,25 @@ fn imported(
     }
     let mut columns = LazyBatchColumnVec::from(vec![raw]);
     let rows: Vec<usize> = (0..cells.len()).collect();
-    let field = bound.arrow.fields()[0].clone();
+    let field = bound.inputs.arrow[0].clone();
     let array = bound
-        .typed
-        .columns
-        .arrays(&mut columns, &rows, &bound.arrow, &memory(), None)
+        .arrays(&mut columns, &rows, &memory(), None)
         .map(|mut arrays| arrays.remove(0))
         .map_err(|e| e.to_string());
     (array, field)
+}
+
+/// Decode slot 0 of a staged page of `rows` rows.
+fn converted(
+    sink: &ScanSink,
+    rows: usize,
+    ctx: &mut EvalContext,
+    part_limit: usize,
+) -> Result<(Decoded, Option<(usize, Error)>)> {
+    let slots = sink.slots.as_ref().unwrap();
+    let ranges = divide(slots, rows, part_limit);
+    let slot = slots[0].as_ref().unwrap();
+    convert(slot, rows, ctx, &sink.memory, &ranges, part_limit)
 }
 
 /// Stage `cells` (phase A) and publish them (phase B). A phase-A error is
@@ -163,10 +174,10 @@ fn scanned(
         assert!(sink.publish(cells.len(), &mut ctx).is_none());
         return Ok((handle.take(cells.len()).unwrap().unwrap(), None));
     }
-    let (column, failure) = convert(slot, cells.len(), &mut ctx, &sink.memory, part_limit)
-        .map_err(|e| e.to_string())?;
+    let (column, failure) =
+        converted(&sink, cells.len(), &mut ctx, part_limit).map_err(|e| e.to_string())?;
     let rows = failure.as_ref().map_or(cells.len(), |(row, _)| *row);
-    let parts = column
+    let parts: Vec<_> = column
         .parts
         .into_iter()
         .map(|(start, array)| Part {
@@ -973,7 +984,7 @@ fn first_use_reads_only_the_claimed_page_and_never_the_native_slot() {
     let handle = DirectColumns::default();
     handle.enable(Claims {
         targets: vec![
-            ScanTarget::decode(&native, bound.arrow.fields()[0].clone()),
+            ScanTarget::decode(&native, bound.inputs.arrow[0].clone()),
             None,
         ],
         root: false,
@@ -999,15 +1010,7 @@ fn first_use_reads_only_the_claimed_page_and_never_the_native_slot() {
     assert!(sink.publish(columns.rows_len(), &mut ctx).is_none());
     let mut page = handle.take(2).unwrap().unwrap();
     let got = bound
-        .typed
-        .columns
-        .bound_arrays(
-            &mut columns,
-            &[1, 0, 1],
-            &bound.arrow,
-            &mem,
-            Some(&mut page),
-        )
+        .arrays(&mut columns, &[1, 0, 1], &mem, Some(&mut page))
         .unwrap();
     let (expected, _) = imported(
         &native,
@@ -1016,13 +1019,7 @@ fn first_use_reads_only_the_claimed_page_and_never_the_native_slot() {
     );
     assert_eq!(got[0].as_ref(), expected.unwrap().as_ref());
     assert!(matches!(columns[0], LazyBatchColumn::External(2)));
-    assert!(
-        bound
-            .typed
-            .columns
-            .bound_arrays(&mut columns, &[1, 0, 1], &bound.arrow, &mem, None)
-            .is_err()
-    );
+    assert!(bound.arrays(&mut columns, &[1, 0, 1], &mem, None).is_err());
 
     // A failed native row must truncate a claimed prefix as well.
     columns[1].truncate(1);
@@ -1417,8 +1414,7 @@ fn under_quota(
             },
             Ok(()) => {
                 let mut ctx = EvalContext::new(config.clone());
-                let slot = sink.slots.as_ref().unwrap()[0].as_ref().unwrap();
-                match convert(slot, cells.len(), &mut ctx, &sink.memory, PART_LIMIT) {
+                match converted(&sink, cells.len(), &mut ctx, PART_LIMIT) {
                     Ok((_, None)) => Staging::Done,
                     Ok((_, Some((_, error)))) | Err(error) => Staging::Decode(error.to_string()),
                 }
@@ -1436,8 +1432,7 @@ fn need(target: &ScanTarget, cells: &[Cell], config: &Arc<EvalConfig>) -> usize 
         let (_handle, mut sink) = sink_of(target.clone(), memory);
         stage(&mut sink, cells.len(), cells).unwrap();
         let mut ctx = EvalContext::new(config.clone());
-        let slot = sink.slots.as_ref().unwrap()[0].as_ref().unwrap();
-        let (_, failure) = convert(slot, cells.len(), &mut ctx, &sink.memory, PART_LIMIT).unwrap();
+        let (_, failure) = converted(&sink, cells.len(), &mut ctx, PART_LIMIT).unwrap();
         assert!(failure.is_none());
     }
     host.peak()

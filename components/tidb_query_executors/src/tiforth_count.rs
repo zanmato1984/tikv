@@ -30,7 +30,7 @@ use tidb_query_datatype::{
 use tidb_query_datatype::{FieldTypeTp, builder::FieldTypeBuilder};
 use tiforth_functions::aggregate::{CountArgument, CountMode};
 use tiforth_memory::HostMemory;
-use tiforth_operator::{Batch, batch_rows::Page};
+use tiforth_operator::{Batch, batch_rows::Page, hash_agg::HashAgg};
 use tiforth_pipeline::push::Breaker;
 #[cfg(any(test, feature = "testexport"))]
 use tikv_util::memory::MemoryQuota;
@@ -42,7 +42,14 @@ use self::{
     product::{Error as HashAggError, Types as HashAggTypes},
     run::{Run, Step},
 };
-use crate::{interface::*, runner::BATCH_MAX_SIZE, tiforth_wire::WriteBack};
+use crate::{
+    interface::*,
+    runner::{BATCH_MAX_SIZE, routes::Routes},
+    tiforth_direct::DirectColumns,
+    tiforth_memory::OperatorMemory,
+    tiforth_stream::linear::{Compiled, Stages},
+    tiforth_wire::WriteBack,
+};
 
 /// Result page of the grouped COUNT route: up to one runner batch, whatever
 /// the runner asks for. Native aggregation returns all of its groups in one
@@ -52,7 +59,7 @@ const COUNT_OUTPUT_ROWS: usize = BATCH_MAX_SIZE;
 
 #[path = "tiforth_grouped.rs"]
 mod grouped;
-pub(crate) use grouped::{AggregateKind, BlockingPlan};
+pub(crate) use grouped::{AggregateKind, BlockingExec, BlockingHead, host_output_schema};
 #[path = "tiforth_budget.rs"]
 mod budget;
 #[path = "tiforth_product_hash_agg.rs"]
@@ -60,9 +67,9 @@ pub(crate) mod product;
 #[path = "tiforth_run.rs"]
 mod run;
 pub(crate) use budget::Budget;
+pub(crate) use run::failure;
 #[path = "tiforth_resolved_count.rs"]
 pub(crate) mod resolved;
-use crate::tiforth_stream::linear::ResultStages;
 
 pub(crate) struct CountPlan {
     time_zone: tiforth_functions::cast::CivilTimeZone,
@@ -70,7 +77,7 @@ pub(crate) struct CountPlan {
     argument: CountArgument,
     mode: CountMode,
     #[cfg(feature = "testexport")]
-    observer: Option<crate::tiforth_projection_test::Observer>,
+    pub(crate) observer: Option<crate::tiforth_projection_test::Observer>,
     key: usize,
     pub(crate) slots: Vec<usize>,
     pub(crate) schema: Vec<FieldType>,
@@ -101,91 +108,64 @@ impl CountPlan {
         })
     }
 
+    /// The key slot, read from the scan as a 64-bit word.
+    pub(crate) fn direct_needs(&self) -> Vec<crate::tiforth_direct::Need> {
+        let word = Field::new("key", DataType::Int64, true);
+        vec![(self.key, Some(Arc::new(word)))]
+    }
+
     #[cfg(test)]
     fn build<Src: BatchExecutor>(
         self,
         src: Src,
-        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
+        quota: impl Into<OperatorMemory>,
         tasks: NonZeroUsize,
         budget: Budget,
     ) -> Result<CountExec<Src>> {
-        self.build_result(src, quota.into(), tasks, budget, None)
+        let head = CountHead::new(self, quota.into(), tasks, budget)?;
+        crate::tiforth_stream::linear::Builder::after_count(0, head, Default::default())?
+            .finish_count(src, None, &Routes::new(true, None))
     }
+}
 
-    pub(crate) fn build_result<Src: BatchExecutor>(
-        self,
-        src: Src,
-        quota: crate::tiforth_memory::OperatorMemory,
+/// The grouped COUNT at the scan side of a fragment.
+pub(crate) struct CountHead {
+    pub(crate) plan: CountPlan,
+    pub(crate) aggregate: HashAgg,
+    pub(crate) quota: OperatorMemory,
+    /// The one-column input of the aggregate.
+    input: Arc<Schema>,
+    tasks: NonZeroUsize,
+    budget: Budget,
+}
+
+impl CountHead {
+    pub(crate) fn new(
+        plan: CountPlan,
+        quota: OperatorMemory,
         tasks: NonZeroUsize,
         budget: Budget,
-        mut result: Option<Box<ResultStages>>,
-    ) -> Result<CountExec<Src>> {
-        let memory = quota.host();
+    ) -> Result<Self> {
         let input = Arc::new(Schema::new(vec![Field::new(
             "key",
             DataType::Int64,
-            self.key_nullable,
+            plan.key_nullable,
         )]));
         let aggregate = product::bind(
             input.clone(),
-            self.argument,
-            self.mode,
-            self.time_zone,
+            plan.argument,
+            plan.mode,
+            plan.time_zone,
             tasks,
         )
         .map_err(diagnostic)?;
-        let output = aggregate.output_schema();
-        let key_nullable = self.slots.iter().zip(&self.schema).all(|(&slot, field)| {
-            slot != 1 || crate::tiforth_field::wire(field).declared_nullable()
-        });
-        let declared_output = Arc::new(Schema::new(vec![
-            output.field(0).clone().with_nullable(key_nullable),
-            output.field(1).clone(),
-        ]));
-        let suffix = result.as_mut().map_or_else(Vec::new, |result| {
-            result.pipes(
-                #[cfg(feature = "testexport")]
-                Some(crate::tiforth_stream::linear::CountTrace {
-                    observer: self.observer.clone(),
-                    quota: quota.pool().clone(),
-                }),
-            )
-        });
-        // A refused allocation is the first page's error, not one of the plan.
-        let run = aggregate
-            .sink::<HashAggTypes>(memory.clone())
-            .map_err(diagnostic)
-            .map(|sink| {
-                Run::new(
-                    "TiKV grouped count",
-                    tasks.get(),
-                    vec![Breaker {
-                        pipes: Vec::new(),
-                        sink,
-                    }],
-                    suffix,
-                    budget,
-                    memory.clone(),
-                )
-            });
-        Ok(CountExec {
-            result,
-            #[cfg(feature = "testexport")]
-            observer: self.observer,
-            src,
-            key: self.key,
-            schema: self.schema,
-            slots: self.slots,
-            declared_output,
+        Ok(Self {
+            plan,
+            aggregate,
+            quota,
             input,
-            memory,
-            run,
-            #[cfg(any(test, feature = "testexport"))]
-            boundary: Default::default(),
-            direct: Default::default(),
-            arrow: None,
-            #[cfg(feature = "testexport")]
-            quota: quota.pool().clone(),
+            tasks,
+            budget,
         })
     }
 }
@@ -226,22 +206,24 @@ pub(crate) fn count_columns(page: &RecordBatch) -> Result<LazyBatchColumnVec> {
 }
 
 pub(crate) struct CountExec<Src> {
-    pub(crate) result: Option<Box<ResultStages>>,
     #[cfg(feature = "testexport")]
     observer: Option<crate::tiforth_projection_test::Observer>,
     src: Src,
     key: usize,
     schema: Vec<FieldType>,
+    /// Where each result slot is among TiKV's `[count, key]`. Empty once a
+    /// Projection made the pages.
     slots: Vec<usize>,
-    declared_output: Arc<Schema>,
-    /// The one-column input of the aggregate.
+    /// What the pages are declared to hold.
+    declared: Arc<Schema>,
     input: Arc<Schema>,
     memory: HostMemory,
+    stages: Stages,
     run: Result<Run>,
-    /// The key column the scan decodes for this COUNT.
     #[cfg(any(test, feature = "testexport"))]
     boundary: crate::runner::routes::boundary::Boundary,
-    direct: crate::tiforth_direct::DirectColumns,
+    /// The key column the scan decodes for this COUNT.
+    direct: DirectColumns,
     /// The pages of this batch when the COUNT is the DAG root; the runner
     /// encodes each slot from its page column (`take_arrow_output`).
     arrow: Option<ArrowOutput>,
@@ -250,24 +232,73 @@ pub(crate) struct CountExec<Src> {
 }
 
 impl<Src> CountExec<Src> {
-    /// The key slot, read from the scan as a 64-bit word.
-    pub(crate) fn direct_needs(&self) -> Vec<crate::tiforth_direct::Need> {
-        let word = Field::new("key", DataType::Int64, true);
-        vec![(self.key, Some(Arc::new(word)))]
-    }
-
-    #[cfg(any(test, feature = "testexport"))]
-    pub(crate) fn with_boundary(
-        mut self,
-        boundary: crate::runner::routes::boundary::Boundary,
-    ) -> Self {
-        self.boundary = boundary;
-        self
-    }
-
-    pub(crate) fn read_direct(mut self, direct: crate::tiforth_direct::DirectColumns) -> Self {
-        self.direct = direct;
-        self
+    /// `declared` is `None` when the pages are the aggregate's own.
+    pub(crate) fn new(
+        src: Src,
+        head: CountHead,
+        compiled: Compiled,
+        declared: Option<Arc<Schema>>,
+        direct: DirectColumns,
+        _routes: &Routes,
+    ) -> Result<Self> {
+        let CountHead {
+            plan,
+            aggregate,
+            quota,
+            input,
+            tasks,
+            budget,
+        } = head;
+        let memory = compiled.memory;
+        let declared = declared.unwrap_or_else(|| {
+            let output = aggregate.output_schema();
+            // A permutation can remove the non-null key from host delivery.
+            let key_nullable = plan.slots.iter().zip(&plan.schema).all(|(&slot, field)| {
+                slot != 1 || crate::tiforth_field::wire(field).declared_nullable()
+            });
+            Arc::new(Schema::new(vec![
+                output.field(0).clone().with_nullable(key_nullable),
+                output.field(1).clone(),
+            ]))
+        });
+        let (breakers, suffix) = (compiled.breakers, compiled.suffix);
+        // A refused allocation is the first page's error, not one of the plan.
+        let run = aggregate
+            .sink::<HashAggTypes>(memory.clone())
+            .map_err(diagnostic)
+            .map(|sink| {
+                let count = Breaker {
+                    pipes: Vec::new(),
+                    sink,
+                };
+                Run::new(
+                    "TiKV grouped count",
+                    tasks.get(),
+                    std::iter::once(count).chain(breakers).collect(),
+                    suffix,
+                    budget,
+                    memory.clone(),
+                )
+            });
+        Ok(Self {
+            #[cfg(feature = "testexport")]
+            observer: plan.observer,
+            #[cfg(any(test, feature = "testexport"))]
+            boundary: _routes.boundary(compiled.root),
+            src,
+            key: plan.key,
+            schema: plan.schema,
+            slots: plan.slots,
+            declared,
+            input,
+            memory,
+            stages: compiled.stages,
+            run,
+            direct,
+            arrow: None,
+            #[cfg(feature = "testexport")]
+            quota: quota.pool().clone(),
+        })
     }
 
     fn run(&mut self) -> Result<&mut Run> {
@@ -335,7 +366,7 @@ impl<Src: BatchExecutor> CountExec<Src> {
         &mut self,
         warnings: &mut EvalWarnings,
     ) -> Result<(LazyBatchColumnVec, BatchExecIsDrain)> {
-        if self.result.as_deref().is_some_and(ResultStages::satisfied) {
+        if self.stages.empty() {
             return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain));
         }
         let mut step = self.run()?.next().await?;
@@ -370,18 +401,10 @@ impl<Src: BatchExecutor> CountExec<Src> {
                 Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain))
             }
             Step::Output(Some(page)) => {
-                // A computed projection has already checked its own declaration.
-                // A permutation can remove the non-null key from host delivery.
-                if !self.slots.is_empty() {
-                    tiforth_types::check_declared_at(
-                        &self.declared_output,
-                        &page,
-                        0..page.num_rows(),
-                    )
+                tiforth_types::check_declared_at(&self.declared, &page, 0..page.num_rows())
                     .map_err(diagnostic)?;
-                }
                 #[cfg(feature = "testexport")]
-                if self.result.is_none() {
+                if self.stages.emitted().is_none() {
                     if let Some(counts) = page.column(1).as_any().downcast_ref::<Int64Array>() {
                         crate::tiforth_count_test::capture(&self.quota, counts);
                     }
@@ -429,24 +452,25 @@ impl<Src: BatchExecutor> BatchExecutor for CountExec<Src> {
             arrow.clear();
         }
         let mut warnings = EvalWarnings::default();
-        let start = self.result.as_mut().map(|result| result.begin());
+        self.stages.begin();
         let (columns, mut status) = match self.step(&mut warnings).await {
             Ok((columns, drained)) => (columns, Ok(drained)),
             Err(e) => (LazyBatchColumnVec::empty(), Err(e)),
         };
-        if let (Some(result), Some(start)) = (&mut self.result, start) {
-            result.finish(start, &mut warnings, &mut status);
-        }
-        let rows = match &mut self.arrow {
-            Some(arrow) if status.is_err() => {
-                arrow.clear();
-                0
-            }
-            Some(arrow) => arrow.rows(),
-            None => columns.rows_len(),
-        };
         #[cfg(feature = "testexport")]
-        if self.result.is_some() {
+        let consumed = self.stages.emitted().is_some();
+        let rows = self
+            .arrow
+            .as_ref()
+            .map_or(columns.rows_len(), ArrowOutput::rows);
+        let rows = self.stages.finish(rows, &mut warnings, &mut status);
+        if status.is_err() {
+            if let Some(arrow) = &mut self.arrow {
+                arrow.clear();
+            }
+        }
+        #[cfg(feature = "testexport")]
+        if consumed {
             if let Some(observer) = &self.observer {
                 observer.lock().unwrap().finishes +=
                     usize::from(matches!(status, Ok(BatchExecIsDrain::Drain)));
@@ -486,9 +510,7 @@ impl<Src: BatchExecutor> BatchExecutor for CountExec<Src> {
     }
 
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
-        if let Some(result) = &mut self.result {
-            result.collect(dest);
-        }
+        self.stages.collect(dest);
         self.src.collect_exec_stats(dest)
     }
     fn collect_storage_stats(&mut self, dest: &mut Self::StorageStats) {
@@ -671,7 +693,10 @@ mod tests {
             assert!(deadline.check().is_err());
             assert!(matches!(next.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
         }
-        assert!(matches!(exec.run().unwrap().turn(), Err(HashAggError::Deadline(_))));
+        assert!(matches!(
+            exec.run().unwrap().turn(),
+            Err(HashAggError::Deadline(_))
+        ));
         assert_eq!(exec.src.results.len(), 127);
         drop(exec);
         assert_eq!(quota.in_use(), 0);
@@ -757,7 +782,10 @@ mod tests {
                 // Asking again changes nothing, and an empty page that is not
                 // the last one is no page.
                 for _ in 0..2 {
-                    assert!(matches!(block_on(exec.run().unwrap().next()), Ok(Step::Input)));
+                    assert!(matches!(
+                        block_on(exec.run().unwrap().next()),
+                        Ok(Step::Input)
+                    ));
                     assert!(quota.in_use() > 0);
                     exec.run().unwrap().supply(None, false).unwrap();
                 }

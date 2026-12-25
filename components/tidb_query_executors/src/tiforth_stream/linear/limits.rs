@@ -138,6 +138,7 @@ fn nested_limits_share_each_budget_across_tasks_and_skip_empty_batches() {
         let mut builder = plan(&src, n);
         builder.limit(0, "", 6, false);
         builder.limit(1, "", 5, false);
+        let limits: Vec<_> = builder.limits.iter().map(|(_, at)| at.clone()).collect();
         let mut outer = builder
             .finish(src, None, &crate::runner::routes::Routes::new(true, None))
             .unwrap();
@@ -146,10 +147,10 @@ fn nested_limits_share_each_budget_across_tasks_and_skip_empty_batches() {
             assert_eq!(batch.logical_rows, rows);
             assert_eq!(
                 batch.is_drained.unwrap().stop(),
-                outer.limits[1].remaining_input() == 0
+                limits[1].remaining_input() == 0
             );
         }
-        assert_eq!(outer.limits[0].remaining_input(), 0);
-        assert_eq!(outer.limits[1].remaining_input(), 0);
+        assert_eq!(limits[0].remaining_input(), 0);
+        assert_eq!(limits[1].remaining_input(), 0);
     }
 }

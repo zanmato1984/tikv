@@ -12,8 +12,9 @@ use arrow_array::{
     UInt64Array,
 };
 use arrow_buffer::NullBuffer;
-use arrow_schema::{DataType, Field, FieldRef, Schema};
+use arrow_schema::{DataType, Field, FieldRef};
 use codec::prelude::NumberDecoder;
+use smallvec::SmallVec;
 use tidb_query_common::{Result, error::Error};
 use tidb_query_datatype::{
     FieldTypeAccessor, FieldTypeTp,
@@ -29,19 +30,17 @@ use tidb_query_datatype::{
     expr::{Error as CodecError, EvalConfig, EvalContext, EvalWarnings},
 };
 use tiforth_collation::charset::CharsetCondition;
-use tiforth_expression::{BoundExpression, OutputEffectOrder};
+use tiforth_expression::BoundExpression;
+#[cfg(test)]
+use tiforth_functions::statement::StatementSettings;
 use tiforth_functions::{
     cast::IntegerCondition,
     scalar::{ConditionLevel, KernelError, RegistryError, Scalar, SessionCapabilities},
-    statement::{StatementContext, StatementSettings},
 };
 use tiforth_host_binding::{
     CallMetadata, ConstantValue, Decline, HostTree, NodeBinding, NodeKind, TreeError, WireField,
 };
 use tiforth_memory::{BitmapLayout, HostMemory, ScalarLayout, SiteId};
-use tiforth_operator::{
-    expression_program::ExpressionConfig, projection::Projection as ProjectionOperator,
-};
 use tiforth_types::{
     DateTimeValue, DecimalIntermediateLayout, IntegerStorage, IntegerWord, LogicalField,
     LogicalSchema, PhysicalLayout, SqlKind, SqlType,
@@ -49,11 +48,9 @@ use tiforth_types::{
     mysql::{FieldMetadata, FieldPurpose},
     statement::RenderedCondition,
 };
-#[cfg(test)]
-use tikv_util::memory::MemoryQuota;
 use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
 
-use super::{BoundPipe, Plan, binary::BinaryInput, column_values, diagnostic};
+use super::{binary::BinaryInput, column_values, diagnostic};
 use crate::{
     tiforth_field::{TIKV_CARRIERS, wire},
     tiforth_resolved::{
@@ -308,8 +305,7 @@ mod tests {
         // BP carries the traversal separately. The predicate still reports
         // overflow, but it reads one column without a synthetic row ordinal.
         assert!(inputs.bound[0].may_report());
-        assert_eq!(inputs.typed.slots(), &[0]);
-        assert_eq!(inputs.arrow.fields().len(), 1);
+        assert_eq!(inputs.slots(), &[0]);
     }
 
     /// TK-1: the bindings of one request share the context the first one
@@ -329,7 +325,7 @@ mod tests {
             crate::tiforth_resolved::statement_settings(&config).unwrap(),
         );
         crate::tiforth_construction_test::take();
-        let bind = || {
+        for _ in 0..2 {
             super::BoundInputs::bind(
                 std::slice::from_ref(&plus),
                 &native,
@@ -340,51 +336,58 @@ mod tests {
             )
             .unwrap()
             .into_option()
-            .unwrap()
-        };
-        let (first, second) = (bind(), bind());
-        assert!(Arc::ptr_eq(
-            first.typed.statement_context(),
-            second.typed.statement_context()
-        ));
+            .unwrap();
+        }
         assert_eq!(crate::tiforth_construction_test::take().contexts, 1);
     }
 
-    /// Names are made once, by the route that reads them: an admitted input
-    /// is unnamed, and finishing it names each column `col_{slot}_{i}`.
+    /// The stages of a segment share one column list in the order of first
+    /// use: ascending offsets within one expression, no column twice, and no
+    /// column moved by a later stage or left behind by a refused one.
     #[test]
-    fn admitted_inputs_are_named_when_finished() {
+    fn stages_append_only_the_columns_they_use_first() {
+        use super::{Binding, InputColumns, Role, Scope};
+
         let config = Arc::new(EvalConfig::default());
         let mut bigint = FieldType::from(FieldTypeTp::LongLong);
         bigint.set_flen(20);
-        let plus = call(
-            ScalarFuncSig::PlusInt,
-            bigint.clone(),
-            vec![column(1, bigint.clone()), column(0, bigint.clone())],
-        );
+        let native = vec![bigint.clone(); 4];
+        let plus = |left, right| {
+            call(
+                ScalarFuncSig::PlusInt,
+                bigint.clone(),
+                vec![column(left, bigint.clone()), column(right, bigint.clone())],
+            )
+        };
         let statement = crate::tiforth_resolved::RequestStatement::new(
             crate::tiforth_resolved::statement_settings(&config).unwrap(),
         );
-        let admitted = super::BoundInputs::admit(
-            std::slice::from_ref(&plus),
-            &[bigint.clone(), bigint],
-            config,
-            &statement,
-            "names",
-            false,
-        )
-        .unwrap()
-        .into_option()
-        .unwrap();
-        assert!(admitted.arrow.iter().all(|field| field.name().is_empty()));
-        let inputs = admitted.finish("names");
-        let names: Vec<_> = inputs
-            .arrow
-            .fields()
-            .iter()
-            .map(|f| f.name().as_str())
-            .collect();
-        assert_eq!(names, ["col_0_0", "col_1_1"]);
+        // The child of these executors moved slots 3, 2, 1 and 0 to 0..4.
+        let scope = Scope {
+            native: &native,
+            aliases: Some(&[3, 2, 1, 0]),
+            upstream: None,
+            config: &config,
+            statement: &statement,
+            id: "first-use",
+        };
+        let mut inputs = InputColumns::default();
+        let mut slots = |exprs: &[Expr]| {
+            let bound = inputs.bind(exprs, &scope, Role::Output).unwrap();
+            let slots: Vec<_> = inputs.columns.iter().map(|c| c.slot).collect();
+            (matches!(bound, Binding::Bound(_)), slots)
+        };
+        assert_eq!(slots(&[plus(2, 0)]), (true, vec![3, 1]));
+        let refused = call(
+            ScalarFuncSig::Uuid,
+            bigint.clone(),
+            vec![column(3, bigint.clone())],
+        );
+        assert_eq!(slots(&[refused]), (false, vec![3, 1]));
+        assert_eq!(
+            slots(&[plus(0, 1), column(2, bigint.clone())]),
+            (true, vec![3, 1, 2])
+        );
     }
 
     #[test]
@@ -407,11 +410,11 @@ mod tests {
             super::BoundInputs::new(&exprs, &child, config, &settings, "placeholder", false)
                 .unwrap()
                 .unwrap();
-        assert_eq!(bound.logical[0].0, field_type(&id).unwrap());
+        assert_eq!(bound.inputs.columns[0].declared, field_type(&id).unwrap());
         name.set_collate(46);
-        assert_eq!(bound.logical[1].0, field_type(&name).unwrap());
+        assert_eq!(bound.inputs.columns[1].declared, field_type(&name).unwrap());
         name.set_collate(-46);
-        assert_ne!(bound.logical[1].0, field_type(&name).unwrap());
+        assert_ne!(bound.inputs.columns[1].declared, field_type(&name).unwrap());
         name.set_collate(-9999);
         assert!(field_type(&name).is_err());
     }
@@ -589,7 +592,7 @@ impl From<Error> for LowerError {
 type LowerResult<T> = std::result::Result<T, LowerError>;
 
 struct Lowering<'a> {
-    native: &'a [FieldType],
+    scope: &'a Scope<'a>,
     context: EvalContext,
 }
 
@@ -598,13 +601,13 @@ struct Lowering<'a> {
 fn lower(
     expr: &Expr,
     input: LogicalSchema<'_>,
-    columns: &[(usize, SqlType)],
-    id: &str,
+    columns: &[InputColumn],
     predicate: bool,
-    statement: &StatementSettings,
     lowering: &mut Lowering<'_>,
 ) -> LowerResult<BoundExpression> {
     call_declarations(expr)?;
+    let id = lowering.scope.id;
+    let statement = lowering.scope.statement.settings();
     if let Some(sig) = unrenderable_call(expr) {
         attempt(id);
         decline_catalog_call(id, &LocalBindError::Unrenderable(sig));
@@ -613,7 +616,6 @@ fn lower(
     let mut tree = Resolved {
         input,
         columns,
-        id,
         lowering,
     };
     // TiKV offers no session services in a coprocessor batch.
@@ -650,8 +652,7 @@ fn call_declarations(expr: &Expr) -> Result<()> {
 /// are TiKV's leaves, and each call binds as the plan states it.
 struct Resolved<'a, 'schema> {
     input: LogicalSchema<'a>,
-    columns: &'a [(usize, SqlType)],
-    id: &'a str,
+    columns: &'a [InputColumn],
     lowering: &'a mut Lowering<'schema>,
 }
 
@@ -672,7 +673,7 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
     }
 
     fn declared(&self, expr: &'a Expr) -> WireField<'_> {
-        wire(input_field(expr, self.lowering.native))
+        wire(input_field(expr, self.lowering.scope.native))
     }
 
     fn metadata(&self, expr: &'a Expr) -> CallMetadata<'_> {
@@ -684,7 +685,7 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
             expr,
             self.input,
             self.columns,
-            self.lowering.native,
+            self.lowering.scope,
             &mut self.lowering.context,
         )
     }
@@ -712,16 +713,16 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
     fn on_attempt(&mut self, _: &'a Expr) {
         #[cfg(test)]
         crate::tiforth_construction_test::catalog_call();
-        attempt(self.id);
+        attempt(self.lowering.scope.id);
     }
 
     fn on_decline(&mut self, _: &'a Expr, decline: &Decline) {
-        record_decline(self.id, decline);
+        record_decline(self.lowering.scope.id, decline);
     }
 
     fn on_bound(&mut self, _node: &'a Expr, bound: &NodeBinding) -> Result<()> {
         #[cfg(all(test, feature = "testexport"))]
-        if let Some(observer) = crate::tiforth_projection_test::lookup(self.id) {
+        if let Some(observer) = crate::tiforth_projection_test::lookup(self.lowering.scope.id) {
             let mut trace = observer.lock().unwrap();
             trace.resolved_calls.push(_node.get_sig());
             let arguments = bound.call.argument_types().iter();
@@ -743,7 +744,10 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
         }
         // A call that would wait for session services stays an error.
         if bound.call.requirements().may_suspend() {
-            return Err(binding_error(self.id, LocalBindError::RequiresWait));
+            return Err(binding_error(
+                self.lowering.scope.id,
+                LocalBindError::RequiresWait,
+            ));
         }
         Ok(())
     }
@@ -753,19 +757,19 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
 fn leaf(
     expr: &Expr,
     input: LogicalSchema<'_>,
-    columns: &[(usize, SqlType)],
-    native: &[FieldType],
+    columns: &[InputColumn],
+    scope: &Scope<'_>,
     context: &mut EvalContext,
 ) -> Result<BoundExpression> {
-    let ty = field_type(input_field(expr, native))?;
+    let ty = field_type(input_field(expr, scope.native))?;
     let mut v = expr.get_val();
     match expr.get_tp() {
         ExprType::ColumnRef => {
             let slot = usize::try_from(v.read_i64().map_err(|e| diagnostic(format!("{e:?}")))?)
                 .map_err(|e| diagnostic(format!("{e:?}")))?;
-            let slot = columns
-                .iter()
-                .position(|(physical, declared)| *physical == slot && *declared == ty)
+            let slot = scope
+                .physical(slot)
+                .and_then(|slot| position(columns, slot, ty))
                 .ok_or_else(|| diagnostic("unknown resolved column slot"))?;
             BoundExpression::column(slot, input).map_err(|e| diagnostic(format!("{e:?}")))
         }
@@ -891,9 +895,64 @@ fn input_warnings_allocate_on_demand_and_drain_once_per_page() {
     }
 }
 
-struct Conditions {
+/// The SQL conditions the programs of a fragment report for one source page.
+pub(crate) struct Conditions {
     warnings: EvalWarnings,
     error: Option<CodecError>,
+}
+
+impl Conditions {
+    pub(crate) fn new(config: &EvalConfig) -> Self {
+        Self {
+            warnings: config.empty_warnings(),
+            error: None,
+        }
+    }
+
+    pub(crate) fn take_error(&mut self) -> Option<Error> {
+        self.error.take().map(Into::into)
+    }
+
+    pub(crate) fn take_warnings(&mut self, warnings: &mut EvalWarnings) {
+        drain_warnings(&mut self.warnings, warnings);
+    }
+
+    fn report(&mut self, level: ConditionLevel, error: CodecError) {
+        match level {
+            ConditionLevel::Warning => self.warnings.append_warning(error),
+            ConditionLevel::Error => self.error = Some(error),
+        }
+    }
+}
+
+/// Take one condition a program reports into `conditions`. `observe` returns
+/// the trace of the executor whose stage reports it.
+pub(crate) fn report(
+    conditions: &Mutex<Conditions>,
+    level: ConditionLevel,
+    report: RenderedCondition<'_>,
+    #[cfg(feature = "testexport")] observer: Option<&crate::tiforth_projection_test::Observer>,
+) -> std::result::Result<(), KernelError> {
+    let error = render(report).ok_or(KernelError::TypeMismatch)?;
+    #[cfg(feature = "testexport")]
+    if let Some(watch) = observer {
+        if let Some((message, code)) = error.evaluation_message() {
+            let state = std::str::from_utf8(&report.template.sqlstate)
+                .map_err(|_| KernelError::TypeMismatch)?;
+            static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let order = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            watch.lock().unwrap().sql_conditions.push((
+                order,
+                format!("{level:?}"),
+                code,
+                state.to_owned(),
+                message.to_owned(),
+                report.byte_args.iter().map(|arg| arg.to_vec()).collect(),
+            ));
+        }
+    }
+    conditions.lock().unwrap().report(level, error);
+    Ok(())
 }
 
 fn render(report: RenderedCondition<'_>) -> Option<CodecError> {
@@ -974,62 +1033,27 @@ fn render(report: RenderedCondition<'_>) -> Option<CodecError> {
     ))
 }
 
-pub(crate) struct TypedInputs {
-    /// The request's statement snapshot by the shared conversion.
-    statement: Arc<StatementContext>,
-    pub(crate) columns: SourceColumns,
-    conditions: Arc<Mutex<Conditions>>,
-    #[cfg(feature = "testexport")]
-    observer: Option<crate::tiforth_projection_test::Observer>,
-}
-
-impl TypedInputs {
-    /// The request's context this program evaluates under.
-    #[cfg(test)]
-    pub(crate) fn statement_context(&self) -> &Arc<StatementContext> {
-        &self.statement
-    }
-
-    pub(crate) fn take_error(&self) -> Option<Error> {
-        self.conditions.lock().unwrap().error.take().map(Into::into)
-    }
-    /// Whether an error is waiting for [`Self::take_error`].
-    #[cfg(feature = "testexport")]
-    pub(crate) fn has_error(&self) -> bool {
-        self.conditions.lock().unwrap().error.is_some()
-    }
-    pub(crate) fn take_warnings(&self, warnings: &mut EvalWarnings) {
-        drain_warnings(&mut self.conditions.lock().unwrap().warnings, warnings);
-    }
-
-    /// What each input slot needs from the scan: its column decoded into
-    /// the Arrow field this stage binds (`tiforth_scan`).
-    pub(crate) fn slots(&self) -> &[usize] {
-        &self.columns.slots
-    }
-}
-
+/// Reads the columns of a scan page as the Arrow arrays a program binds.
 pub(crate) struct SourceColumns {
-    pub(crate) slots: Vec<usize>,
-    pub(crate) native: Vec<FieldType>,
+    /// The declaration of each scan slot.
+    pub(crate) native: Arc<[FieldType]>,
     pub(crate) context: EvalContext,
 }
 
 impl SourceColumns {
+    pub(crate) fn new(native: Arc<[FieldType]>, config: Arc<EvalConfig>) -> Self {
+        Self {
+            native,
+            context: input_context(config),
+        }
+    }
+
     pub(crate) fn take_warnings(&mut self, warnings: &mut EvalWarnings) {
         drain_warnings(&mut self.context.warnings, warnings);
     }
 
-    pub(crate) fn direct_needs(&self, schema: &Schema) -> Vec<crate::tiforth_direct::Need> {
-        self.slots
-            .iter()
-            .enumerate()
-            .map(|(i, &slot)| (slot, Some(schema.fields()[i].clone())))
-            .collect()
-    }
-
-    /// Resolve one bound input at its evaluation point, in native RPN
-    /// order. The rows here are still in the source's physical domain.
+    /// Convert `slot` in a page the scan staged, for its `active` rows. The
+    /// rows here are still in the source's physical domain.
     pub(crate) fn activate(
         &mut self,
         slot: usize,
@@ -1042,56 +1066,24 @@ impl SourceColumns {
         Ok(())
     }
 
-    pub(crate) fn bound_arrays(
-        &mut self,
-        columns: &mut LazyBatchColumnVec,
-        rows: &[usize],
-        schema: &Schema,
-        memory: &HostMemory,
-        mut direct: Option<&mut crate::tiforth_direct::DirectPage>,
-    ) -> Result<Vec<ArrayRef>> {
-        let mut result = Vec::with_capacity(self.slots.len());
-        for i in 0..self.slots.len() {
-            self.activate(self.slots[i], rows, direct.as_deref_mut())?;
-            result.push(self.array(i, columns, rows, schema, memory, direct.as_deref())?);
-        }
-        Ok(result)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn arrays(
-        &mut self,
-        columns: &mut LazyBatchColumnVec,
-        rows: &[usize],
-        schema: &Schema,
-        memory: &HostMemory,
-        direct: Option<&crate::tiforth_direct::DirectPage>,
-    ) -> Result<Vec<ArrayRef>> {
-        (0..self.slots.len())
-            .map(|i| self.array(i, columns, rows, schema, memory, direct))
-            .collect()
-    }
-
+    /// The `rows` of scan slot `slot`, laid out as `arrow` declares.
     pub(crate) fn array(
         &mut self,
-        i: usize,
-        columns: &mut LazyBatchColumnVec,
+        slot: usize,
+        arrow: &Field,
+        column: &mut LazyBatchColumn,
         rows: &[usize],
-        schema: &Schema,
         memory: &HostMemory,
         direct: Option<&crate::tiforth_direct::DirectPage>,
     ) -> Result<ArrayRef> {
-        let field = &self.native[i];
-        let arrow = schema.field(i);
+        let field = &self.native[slot];
         // Decoded by the scan (`tiforth_scan`).
-        if let Some(page) = direct.filter(|page| page.has(self.slots[i])) {
-            return Ok(page.read(self.slots[i], rows, arrow.data_type(), memory)?);
+        if let Some(page) = direct.filter(|page| page.has(slot)) {
+            return page.read(slot, rows, arrow.data_type(), memory);
         }
-        let column = &mut columns[self.slots[i]];
         let json = JsonEncoding::from_arrow_field(arrow).map_err(diagnostic)?;
         if arrow.data_type() == &DataType::Binary && json.is_none() {
-            return Ok(BinaryInput::new(field.clone(), self.context.cfg.clone())
-                .read(column, rows, memory)?);
+            return BinaryInput::new(field, self.context.cfg.clone()).read(column, rows, memory);
         }
         if let Some(storage) = IntegerStorage::from_data_type(arrow.data_type()) {
             return Ok(tiforth_types::with_integer_storage!(storage, T => {
@@ -1293,10 +1285,12 @@ fn integer_input<T: IntegerWord>(
     Ok(Arc::new(PrimitiveArray::<T>::new(values.freeze(), nulls)))
 }
 
+/// The child column each reference in `expr` reads, with the type it is
+/// declared as, in the order of first use.
 fn referenced(
     expr: &Expr,
     native: &[FieldType],
-    columns: &mut Vec<(usize, SqlType)>,
+    columns: &mut SmallVec<[(usize, SqlType); 4]>,
 ) -> Result<()> {
     if expr.get_tp() == ExprType::ColumnRef {
         let slot =
@@ -1312,29 +1306,283 @@ fn referenced(
     Ok(())
 }
 
-pub(crate) struct BoundInputs {
-    pub(crate) typed: TypedInputs,
-    pub(crate) arrow: Arc<Schema>,
-    pub(crate) bound: Vec<BoundExpression>,
-    /// Each imported column's SQL type and declared nullability. TiForth
-    /// reads no input name, so the logical fields are unnamed.
-    pub(crate) logical: Vec<(SqlType, bool)>,
-    layouts: Box<[PhysicalLayout]>,
+/// What the expressions of one executor are bound against.
+pub(crate) struct Scope<'a> {
+    /// The declared columns of the child executor.
+    pub(crate) native: &'a [FieldType],
+    /// The slot of the segment's page each child column is, when a
+    /// Projection of plain columns moved them.
+    pub(crate) aliases: Option<&'a [usize]>,
+    /// The fields a preceding Projection of the fragment bound for its
+    /// outputs, when the segment reads them.
+    pub(crate) upstream: Option<&'a [FieldRef]>,
+    pub(crate) config: &'a Arc<EvalConfig>,
+    pub(crate) statement: &'a RequestStatement,
+    pub(crate) id: &'a str,
 }
 
-/// The decision of [`BoundInputs::bind`]: every refusal has run and every
-/// expression is bound. Nothing a consumer reads only after the route is
-/// chosen (input names, the condition sink) is made yet.
-pub(crate) struct AdmittedInputs {
-    statement: Arc<StatementContext>,
-    slots: Vec<usize>,
-    native: Vec<FieldType>,
-    context: EvalContext,
-    /// The Arrow input fields, unnamed until [`Self::finish`].
-    arrow: Vec<Field>,
-    pub(crate) bound: Vec<BoundExpression>,
-    logical: Vec<(SqlType, bool)>,
-    layouts: Box<[PhysicalLayout]>,
+impl Scope<'_> {
+    fn physical(&self, slot: usize) -> Option<usize> {
+        match self.aliases {
+            Some(aliases) => aliases.get(slot).copied(),
+            None => Some(slot),
+        }
+    }
+}
+
+/// What the values of an expression are for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// A Selection's condition.
+    Predicate,
+    /// A Projection's output.
+    Output,
+    /// An input of an aggregate or a TopN.
+    Input,
+}
+
+/// A slot of the segment's page as one declaration reads it.
+pub(crate) struct InputColumn {
+    pub(crate) slot: usize,
+    declared: SqlType,
+    /// The upstream Projection bound a BOOLEAN for this BIGINT slot.
+    boolean: bool,
+}
+
+fn position(columns: &[InputColumn], slot: usize, declared: SqlType) -> Option<usize> {
+    columns
+        .iter()
+        .position(|column| column.slot == slot && column.declared == declared)
+}
+
+/// The columns of one segment: the executors that read the same page, from
+/// the scan, a Projection or a breaker to the next one. Its stages share one
+/// list, in the order they first use the columns, so a stage never moves the
+/// columns an earlier one bound. Input names mean nothing to TiForth and stay
+/// empty.
+#[derive(Default)]
+pub(crate) struct InputColumns {
+    pub(crate) columns: Vec<InputColumn>,
+    fields: Vec<LogicalField<'static>>,
+    layouts: Vec<PhysicalLayout>,
+    pub(crate) arrow: Vec<FieldRef>,
+}
+
+impl InputColumns {
+    pub(crate) fn len(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Drop the columns bound after the first `len`.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.columns.truncate(len);
+        self.fields.truncate(len);
+        self.layouts.truncate(len);
+        self.arrow.truncate(len);
+    }
+
+    pub(crate) fn logical(&self) -> Result<LogicalSchema<'_>> {
+        LogicalSchema::new(&self.fields)
+            .and_then(|schema| schema.with_layouts(&self.layouts))
+            .map_err(diagnostic)
+    }
+
+    /// Add the columns `expr` is the first to use. Native RPN visits the
+    /// expressions in declaration order; only the columns within one
+    /// expression are read by ascending offset.
+    fn reference(&mut self, expr: &Expr, scope: &Scope<'_>) -> Result<()> {
+        let mut columns = SmallVec::new();
+        referenced(expr, scope.native, &mut columns)?;
+        columns.sort_by_key(|(slot, _)| *slot);
+        for (slot, declared) in columns {
+            self.import(slot, declared, scope)?;
+        }
+        Ok(())
+    }
+
+    fn import(&mut self, offset: usize, declared: SqlType, scope: &Scope<'_>) -> Result<()> {
+        let (Some(native), Some(slot)) = (scope.native.get(offset), scope.physical(offset)) else {
+            return Err(diagnostic("unknown source slot"));
+        };
+        if position(&self.columns, slot, declared).is_some() {
+            return Ok(());
+        }
+        let mut field = LogicalField {
+            id: self.len() as u64,
+            name: "",
+            sql_type: declared,
+            nullable: wire(native).declared_nullable(),
+        };
+        let mut boolean = false;
+        if let Some(upstream) = scope.upstream {
+            let bound = upstream
+                .get(offset)
+                .ok_or_else(|| diagnostic("unknown upstream slot"))?;
+            if let Some(imported) = upstream_import(offset, (declared, field.nullable), bound)? {
+                field.sql_type = imported;
+                boolean = true;
+            }
+            field.nullable = bound.is_nullable();
+        }
+        let layout = column_layout(field.sql_type);
+        self.arrow
+            .push(Arc::new(layout.arrow_field(field).map_err(diagnostic)?));
+        self.fields.push(field);
+        self.layouts.push(layout);
+        self.columns.push(InputColumn {
+            slot,
+            declared,
+            boolean,
+        });
+        Ok(())
+    }
+
+    /// The columns of a stage that binds no expression: `exprs` name them,
+    /// and each of `operands` is one. Returns where the operands are.
+    pub(crate) fn operands(
+        &mut self,
+        exprs: &[Expr],
+        operands: &[Expr],
+        scope: &Scope<'_>,
+    ) -> Result<Vec<usize>> {
+        let before = self.len();
+        let result = exprs
+            .iter()
+            .try_for_each(|expr| self.reference(expr, scope))
+            .and_then(|()| {
+                let operand = |expr| {
+                    let mut column = SmallVec::new();
+                    referenced(expr, scope.native, &mut column)?;
+                    let (slot, declared) = column[0];
+                    scope
+                        .physical(slot)
+                        .and_then(|slot| position(&self.columns, slot, declared))
+                        .ok_or_else(|| diagnostic("unknown source slot"))
+                };
+                operands.iter().map(operand).collect()
+            });
+        if result.is_err() {
+            self.truncate(before);
+        }
+        result
+    }
+
+    /// Bind the expressions of one stage. Every refusal runs in its order,
+    /// and a refusal leaves the columns as they were.
+    pub(crate) fn bind(
+        &mut self,
+        exprs: &[Expr],
+        scope: &Scope<'_>,
+        role: Role,
+    ) -> Result<Binding<Vec<BoundExpression>>> {
+        let before = self.len();
+        let bound = self.bind_stage(exprs, scope, role);
+        if !matches!(bound, Ok(Binding::Bound(_))) {
+            self.truncate(before);
+        }
+        bound
+    }
+
+    fn bind_stage(
+        &mut self,
+        exprs: &[Expr],
+        scope: &Scope<'_>,
+        role: Role,
+    ) -> Result<Binding<Vec<BoundExpression>>> {
+        if let Some(decline) = uncarried(exprs, scope.native) {
+            record_decline(scope.id, &decline);
+            return Ok(Binding::Native("K11".into()));
+        }
+        scope.statement.context()?;
+        for expr in exprs {
+            self.reference(expr, scope)?;
+        }
+        let boolean: SmallVec<[usize; 4]> = self
+            .columns
+            .iter()
+            .filter(|column| column.boolean)
+            .map(|column| column.slot)
+            .collect();
+        let exprs = cast_boolean_arguments(exprs, &boolean, role == Role::Input);
+        let schema = self.logical()?;
+        let mut lowering = Lowering {
+            scope,
+            context: input_context(scope.config.clone()),
+        };
+        let bound = exprs
+            .iter()
+            .map(|expr| -> LowerResult<_> {
+                let predicate = role == Role::Predicate;
+                // Native TiKV separates scalar JSON truth from vector JSON
+                // truth. The common predicate has only one truth contract.
+                if predicate && matches!(declared_type(expr, scope.native)?.kind, SqlKind::Json(_))
+                {
+                    attempt(scope.id);
+                    return Err(diagnostic(
+                        "bare JSON predicates have distinct native scalar and vector truth rules",
+                    )
+                    .into());
+                }
+                lower(expr, schema, &self.columns, predicate, &mut lowering)
+            })
+            .collect::<LowerResult<Vec<_>>>();
+        let bound = match bound {
+            Ok(bound) => bound,
+            Err(LowerError::CatalogDeclined(reason)) => return Ok(Binding::Native(reason)),
+            Err(LowerError::Invalid(error)) => return Err(error),
+        };
+        if lowering.context.warnings.warning_cnt != 0 {
+            return Err(diagnostic("literal decoding requires native diagnostics"));
+        }
+        Ok(Binding::Bound(bound))
+    }
+}
+
+/// A TiKV executor's FieldType describes the SQL result. It does not
+/// guarantee the native working scale or any of its nine words.
+fn column_layout(ty: SqlType) -> PhysicalLayout {
+    if matches!(ty.kind, SqlKind::Decimal { .. }) {
+        PhysicalLayout::DecimalIntermediate(DecimalIntermediateLayout::Words)
+    } else {
+        PhysicalLayout::Default
+    }
+}
+
+/// The declared columns of the Projection `desc`, whose outputs are `bound`.
+/// Only the last Projection's columns cross the writer boundary. Inspect the
+/// actual child field for a column reference and the bound layout for every
+/// result, including branch expressions.
+pub(crate) fn projection_fields(
+    desc: &Projection,
+    native: &[FieldType],
+    bound: &[BoundExpression],
+    id: &str,
+) -> Result<Binding<Vec<FieldType>>> {
+    let result = desc
+        .get_exprs()
+        .iter()
+        .map(|e| {
+            if e.get_tp() == ExprType::ColumnRef {
+                let slot = e.get_val().read_i64().map_err(diagnostic)?;
+                let index = usize::try_from(slot).map_err(diagnostic)?;
+                return native
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| diagnostic("unknown native output slot"));
+            }
+            Ok(e.get_field_type().clone())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (field, expression) in result.iter().zip(bound) {
+        if let Err(decline) =
+            host_binding().check_output(&wire(field), expression.physical_layout())
+        {
+            record_reason(id, || decline.to_string());
+            return Ok(Binding::Native("K11".into()));
+        }
+    }
+    attempt(id);
+    Ok(Binding::Bound(result))
 }
 
 fn unsigned_json_cast(expr: &Expr) -> bool {
@@ -1463,16 +1711,8 @@ fn upstream_import(
         sql_type: declared.0,
         nullable: declared.1,
     };
-    let layout = if matches!(declared.0.kind, SqlKind::Decimal { .. }) {
-        PhysicalLayout::DecimalIntermediate(DecimalIntermediateLayout::Words)
-    } else {
-        PhysicalLayout::Default
-    };
-    let layouts = [layout];
-    let expected = LogicalSchema::new(std::slice::from_ref(&field))
-        .and_then(|schema| schema.with_layouts(&layouts))
-        .map_err(diagnostic)?
-        .arrow_field(0)
+    let expected = column_layout(declared.0)
+        .arrow_field(field)
         .map_err(diagnostic)?;
     Ok(match (bound.data_type(), expected.data_type()) {
         (actual, expected_type)
@@ -1496,7 +1736,8 @@ fn upstream_import(
 /// an explicit `CastIntAsInt` to the reading column's declaration, so the
 /// call takes the BIGINT (or BIGINT UNSIGNED) it was planned with. A slot
 /// forwarded as an output stays BOOLEAN; the fragment root writes it as 0/1.
-fn cast_boolean_arguments<'e>(exprs: &'e [Expr], slots: &[usize]) -> Cow<'e, [Expr]> {
+/// An input of a breaker (`inputs`) is an argument itself.
+fn cast_boolean_arguments<'e>(exprs: &'e [Expr], slots: &[usize], inputs: bool) -> Cow<'e, [Expr]> {
     fn reads(expr: &Expr, slots: &[usize]) -> bool {
         expr.get_tp() == ExprType::ColumnRef
             && expr
@@ -1505,6 +1746,14 @@ fn cast_boolean_arguments<'e>(exprs: &'e [Expr], slots: &[usize]) -> Cow<'e, [Ex
                 .ok()
                 .and_then(|slot| usize::try_from(slot).ok())
                 .is_some_and(|slot| slots.contains(&slot))
+    }
+    fn cast(column: &Expr) -> Expr {
+        let mut cast = Expr::default();
+        cast.set_tp(ExprType::ScalarFunc);
+        cast.set_sig(ScalarFuncSig::CastIntAsInt);
+        cast.set_field_type(column.get_field_type().clone());
+        cast.set_children(vec![column.clone()].into());
+        cast
     }
     fn wrap(expr: &Expr, slots: &[usize]) -> Option<Expr> {
         if expr.get_tp() != ExprType::ScalarFunc {
@@ -1517,12 +1766,7 @@ fn cast_boolean_arguments<'e>(exprs: &'e [Expr], slots: &[usize]) -> Cow<'e, [Ex
             .map(|child| {
                 if reads(child, slots) {
                     changed = true;
-                    let mut cast = Expr::default();
-                    cast.set_tp(ExprType::ScalarFunc);
-                    cast.set_sig(ScalarFuncSig::CastIntAsInt);
-                    cast.set_field_type(child.get_field_type().clone());
-                    cast.set_children(vec![child.clone()].into());
-                    cast
+                    cast(child)
                 } else if let Some(rewritten) = wrap(child, slots) {
                     changed = true;
                     rewritten
@@ -1540,7 +1784,16 @@ fn cast_boolean_arguments<'e>(exprs: &'e [Expr], slots: &[usize]) -> Cow<'e, [Ex
     if slots.is_empty() {
         return Cow::Borrowed(exprs);
     }
-    let rewritten: Vec<_> = exprs.iter().map(|expr| wrap(expr, slots)).collect();
+    let rewritten: Vec<_> = exprs
+        .iter()
+        .map(|expr| {
+            if inputs && reads(expr, slots) {
+                Some(cast(expr))
+            } else {
+                wrap(expr, slots)
+            }
+        })
+        .collect();
     if rewritten.iter().all(Option::is_none) {
         return Cow::Borrowed(exprs);
     }
@@ -1553,8 +1806,16 @@ fn cast_boolean_arguments<'e>(exprs: &'e [Expr], slots: &[usize]) -> Cow<'e, [Ex
     )
 }
 
+/// One stage bound over a scan, as the tests inspect it.
+#[cfg(test)]
+pub(crate) struct BoundInputs {
+    pub(crate) bound: Vec<BoundExpression>,
+    pub(crate) inputs: InputColumns,
+    pub(crate) source: SourceColumns,
+}
+
+#[cfg(test)]
 impl BoundInputs {
-    #[cfg(test)]
     pub(crate) fn new(
         exprs: &[Expr],
         native: &[FieldType],
@@ -1575,427 +1836,59 @@ impl BoundInputs {
         id: &str,
         predicate: bool,
     ) -> Result<Binding<Self>> {
-        Ok(
-            match Self::admit(exprs, native, config, statement, id, predicate)? {
-                Binding::Bound(admitted) => Binding::Bound(admitted.finish(id)),
-                Binding::Native(reason) => Binding::Native(reason),
-            },
-        )
-    }
-
-    /// Every refusal of [`Self::bind`], in its order, and the bound
-    /// expressions. Names are not made here.
-    pub(crate) fn admit(
-        exprs: &[Expr],
-        native: &[FieldType],
-        config: Arc<EvalConfig>,
-        statement: &RequestStatement,
-        id: &str,
-        predicate: bool,
-    ) -> Result<Binding<AdmittedInputs>> {
-        Self::admit_after(exprs, native, None, config, statement, id, predicate)
-    }
-
-    /// [`Self::admit`] for a stage that reads the outputs of a preceding
-    /// Projection of its fragment, which `upstream` lists as bound. Each
-    /// referenced slot is imported with that type and nullability
-    /// ([`upstream_import`]); a BOOLEAN slot an argument reads is cast
-    /// explicitly ([`cast_boolean_arguments`]).
-    pub(crate) fn admit_after(
-        exprs: &[Expr],
-        native: &[FieldType],
-        upstream: Option<&[FieldRef]>,
-        config: Arc<EvalConfig>,
-        statement: &RequestStatement,
-        id: &str,
-        predicate: bool,
-    ) -> Result<Binding<AdmittedInputs>> {
-        if let Some(decline) = uncarried(exprs, native) {
-            record_decline(id, &decline);
-            return Ok(Binding::Native("K11".into()));
-        }
-        let statement = statement.context()?;
-        let mut columns = Vec::new();
-        for expr in exprs {
-            // Native RPN visits expressions in declaration order. Only
-            // offsets within one expression are sorted and deduplicated.
-            let start = columns.len();
-            referenced(expr, native, &mut columns)?;
-            columns[start..].sort_by_key(|(slot, _)| *slot);
-        }
-        let slots: Vec<_> = columns.iter().map(|(slot, _)| *slot).collect();
-        let fields: Vec<_> = slots
-            .iter()
-            .map(|&slot| {
-                native
-                    .get(slot)
-                    .cloned()
-                    .ok_or_else(|| diagnostic("unknown source slot"))
-            })
-            .collect::<Result<_>>()?;
-        let mut logical: Vec<_> = columns
-            .iter()
-            .zip(&fields)
-            .map(|((_, declared), field)| (*declared, wire(field).declared_nullable()))
-            .collect();
-        let mut boolean_slots = Vec::new();
-        if let Some(upstream) = upstream {
-            for ((slot, _), input) in columns.iter().zip(&mut logical) {
-                let bound = upstream
-                    .get(*slot)
-                    .ok_or_else(|| diagnostic("unknown upstream slot"))?;
-                if let Some(imported) = upstream_import(*slot, *input, bound)? {
-                    input.0 = imported;
-                    boolean_slots.push(*slot);
-                }
-                input.1 = bound.is_nullable();
-            }
-        }
-        let exprs = cast_boolean_arguments(exprs, &boolean_slots);
-        let exprs: &[Expr] = &exprs;
-        let lf = Self::fields(&logical);
-        // A TiKV executor's FieldType describes the SQL result. It does not
-        // guarantee the native working scale or any of its nine words.
-        let layouts = lf
-            .iter()
-            .map(|field| {
-                if matches!(field.sql_type.kind, SqlKind::Decimal { .. }) {
-                    PhysicalLayout::DecimalIntermediate(DecimalIntermediateLayout::Words)
-                } else {
-                    PhysicalLayout::Default
-                }
-            })
-            .collect::<Box<[_]>>();
-        let schema = LogicalSchema::new(&lf)
-            .and_then(|schema| schema.with_layouts(&layouts))
-            .map_err(diagnostic)?;
-        let mut lowering = Lowering {
+        let mut inputs = InputColumns::default();
+        let scope = Scope {
             native,
-            context: input_context(Arc::clone(&config)),
-        };
-        let bound = exprs
-            .iter()
-            .map(|e| -> LowerResult<_> {
-                // Native TiKV separates scalar JSON truth from vector JSON
-                // truth. The common predicate has only one truth contract.
-                if predicate && matches!(declared_type(e, native)?.kind, SqlKind::Json(_)) {
-                    attempt(id);
-                    return Err(diagnostic(
-                        "bare JSON predicates have distinct native scalar and vector truth rules",
-                    )
-                    .into());
-                }
-                lower(
-                    e,
-                    schema,
-                    &columns,
-                    id,
-                    predicate,
-                    statement.settings(),
-                    &mut lowering,
-                )
-            })
-            .collect::<LowerResult<Vec<_>>>();
-        let bound = match bound {
-            Ok(bound) => bound,
-            Err(LowerError::CatalogDeclined(reason)) => return Ok(Binding::Native(reason)),
-            Err(LowerError::Invalid(error)) => return Err(error),
-        };
-        if lowering.context.warnings.warning_cnt != 0 {
-            return Err(diagnostic("literal decoding requires native diagnostics"));
-        }
-        let arrow = (0..lf.len())
-            .map(|index| schema.arrow_field(index).map_err(diagnostic))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Binding::Bound(AdmittedInputs {
-            statement,
-            slots,
-            native: fields,
-            context: lowering.context,
-            arrow,
-            bound,
-            logical,
-            layouts,
-        }))
-    }
-
-    pub(crate) fn fields(logical: &[(SqlType, bool)]) -> Vec<LogicalField<'static>> {
-        logical
-            .iter()
-            .enumerate()
-            .map(|(i, (sql_type, nullable))| LogicalField {
-                id: i as u64,
-                name: "",
-                sql_type: *sql_type,
-                nullable: *nullable,
-            })
-            .collect()
-    }
-
-    pub(crate) fn logical_schema<'a>(
-        &'a self,
-        fields: &'a [LogicalField<'a>],
-    ) -> Result<LogicalSchema<'a>> {
-        LogicalSchema::new(fields)
-            .and_then(|schema| schema.with_layouts(&self.layouts))
-            .map_err(diagnostic)
-    }
-
-    /// The statement snapshot the program evaluates under.
-    pub(crate) fn statement(&self) -> Arc<StatementContext> {
-        self.typed.statement.clone()
-    }
-    pub(crate) fn reporter(
-        &self,
-    ) -> impl Fn(
-        usize,
-        ConditionLevel,
-        RenderedCondition<'_>,
-    ) -> std::result::Result<(), KernelError>
-    + Send
-    + Sync
-    + 'static {
-        let conditions = self.typed.conditions.clone();
-        #[cfg(feature = "testexport")]
-        let observer = self.typed.observer.clone();
-        move |_, level, report| {
-            let error = render(report).ok_or(KernelError::TypeMismatch)?;
-            #[cfg(feature = "testexport")]
-            if let Some(watch) = &observer {
-                if let Some((message, code)) = error.evaluation_message() {
-                    let state = std::str::from_utf8(&report.template.sqlstate)
-                        .map_err(|_| KernelError::TypeMismatch)?;
-                    static SEQUENCE: std::sync::atomic::AtomicU64 =
-                        std::sync::atomic::AtomicU64::new(0);
-                    let order = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    watch.lock().unwrap().sql_conditions.push((
-                        order,
-                        format!("{level:?}"),
-                        code,
-                        state.to_owned(),
-                        message.to_owned(),
-                        report.byte_args.iter().map(|arg| arg.to_vec()).collect(),
-                    ));
-                }
-            }
-            let mut observed = conditions.lock().unwrap();
-            match level {
-                ConditionLevel::Warning => observed.warnings.append_warning(error),
-                ConditionLevel::Error => observed.error = Some(error),
-            }
-            Ok(())
-        }
-    }
-}
-
-impl AdmittedInputs {
-    /// Build what only the chosen route reads: the Arrow input schema, whose
-    /// names are made here, and the program's own condition sink.
-    pub(crate) fn finish(self, _id: &str) -> BoundInputs {
-        let arrow: Vec<_> = self
-            .arrow
-            .into_iter()
-            .zip(&self.slots)
-            .enumerate()
-            .map(|(i, (field, slot))| field.with_name(format!("col_{slot}_{i}")))
-            .collect();
-        let conditions = Arc::new(Mutex::new(Conditions {
-            warnings: self.context.cfg.empty_warnings(),
-            error: None,
-        }));
-        let typed = TypedInputs {
-            statement: self.statement,
-            columns: SourceColumns {
-                slots: self.slots,
-                native: self.native,
-                context: self.context,
-            },
-            conditions,
-            #[cfg(feature = "testexport")]
-            observer: crate::tiforth_projection_test::lookup(_id),
-        };
-        BoundInputs {
-            typed,
-            arrow: Arc::new(Schema::new(arrow)),
-            bound: self.bound,
-            logical: self.logical,
-            layouts: self.layouts,
-        }
-    }
-}
-
-/// The decision of [`Plan::check_for_runner`]: the inputs are admitted, every
-/// result passed the writer's output check and the attempt is recorded.
-/// [`Self::build`] builds the projection.
-pub(crate) struct CheckedResolved {
-    inputs: AdmittedInputs,
-    result: Vec<FieldType>,
-}
-
-impl CheckedResolved {
-    /// Build the chosen route: the input schema and condition sink, then the
-    /// projection with its effect order, binding the admitted expressions
-    /// once.
-    pub(crate) fn build(
-        self,
-        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
-        id: &str,
-    ) -> Result<Plan> {
-        #[cfg(test)]
-        crate::tiforth_construction_test::projection_build();
-        #[cfg(test)]
-        let legacy = crate::tiforth_construction_test::legacy();
-        #[cfg(not(test))]
-        let legacy = false;
-        let Self { inputs, result } = self;
-        let mut inputs = inputs.finish(id);
-        // The program owns the bound trees; the old order cloned them.
-        let bound = if legacy {
-            inputs.bound.clone()
-        } else {
-            std::mem::take(&mut inputs.bound)
-        };
-        let outputs: Vec<_> = bound
-            .into_iter()
-            .enumerate()
-            .map(|(i, b)| (format!("out_{i}"), b))
-            .collect();
-        let lf = BoundInputs::fields(&inputs.logical);
-        let schema = inputs.logical_schema(&lf)?;
-        let memory = quota.into().host();
-        let output_nullable: Vec<_> = result
-            .iter()
-            .map(|field| wire(field).declared_nullable())
-            .collect();
-        let built = if legacy {
-            ProjectionOperator::build_bound(&outputs, schema, memory, 0, &output_nullable)
-                .map(|pipe| pipe.with_output_effect_order(OutputEffectOrder::RowMajor))
-        } else {
-            ProjectionOperator::build_bound_ordered(
-                &outputs,
-                schema,
-                memory,
-                0,
-                &output_nullable,
-                OutputEffectOrder::RowMajor,
-            )
-        };
-        let pipe = built
-            .map_err(diagnostic)?
-            .with_config(
-                ExpressionConfig::default()
-                    .context(inputs.statement())
-                    .diagnostics(inputs.reporter()),
-            )
-            .map_err(diagnostic)?;
-        Ok(Plan {
-            input: inputs.arrow,
-            slots: inputs.typed.slots().to_vec(),
-            result,
-            typed: Some(inputs.typed),
-            pipe: BoundPipe::Projection(pipe),
-        })
-    }
-}
-
-impl Plan {
-    #[cfg(test)]
-    pub(crate) fn bind_resolved(
-        desc: &Projection,
-        native: &[FieldType],
-        quota: Arc<MemoryQuota>,
-        config: Arc<EvalConfig>,
-        id: &str,
-    ) -> Result<Self> {
-        let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
-        Self::try_bind_resolved(desc, native, quota, config, &settings, id)?
-            .ok_or_else(|| diagnostic("catalog declined the projection"))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn try_bind_resolved(
-        desc: &Projection,
-        native: &[FieldType],
-        quota: Arc<MemoryQuota>,
-        config: Arc<EvalConfig>,
-        settings: &StatementSettings,
-        id: &str,
-    ) -> Result<Option<Self>> {
-        let statement = RequestStatement::new(settings.clone());
-        Self::bind_for_runner(desc, native, quota, config, &statement, id).map(Binding::into_option)
-    }
-
-    /// [`Self::check_for_runner`], then [`CheckedResolved::build`]: the
-    /// runner decides the alias route between the two.
-    #[cfg(test)]
-    pub(crate) fn bind_for_runner(
-        desc: &Projection,
-        native: &[FieldType],
-        quota: impl Into<crate::tiforth_memory::OperatorMemory>,
-        config: Arc<EvalConfig>,
-        statement: &RequestStatement,
-        id: &str,
-    ) -> Result<Binding<Self>> {
-        Ok(
-            match Self::check_for_runner(desc, native, None, config, statement, id)? {
-                Binding::Bound(checked) => Binding::Bound(checked.build(quota, id)?),
-                Binding::Native(reason) => Binding::Native(reason),
-            },
-        )
-    }
-
-    /// Every refusal of the runner's resolved projection in its order, with its
-    /// side effects (the recorded reason, the attempt). Builds nothing.
-    /// `upstream`: the bound outputs of a preceding Projection of the same
-    /// fragment ([`BoundInputs::admit_after`]).
-    pub(crate) fn check_for_runner(
-        desc: &Projection,
-        native: &[FieldType],
-        upstream: Option<&[FieldRef]>,
-        config: Arc<EvalConfig>,
-        statement: &RequestStatement,
-        id: &str,
-    ) -> Result<Binding<CheckedResolved>> {
-        let inputs = match BoundInputs::admit_after(
-            desc.get_exprs(),
-            native,
-            upstream,
-            config,
+            aliases: None,
+            upstream: None,
+            config: &config,
             statement,
             id,
-            false,
-        )? {
-            Binding::Bound(inputs) => inputs,
-            Binding::Native(reason) => return Ok(Binding::Native(reason)),
         };
-        let result = desc
-            .get_exprs()
+        let role = if predicate {
+            Role::Predicate
+        } else {
+            Role::Output
+        };
+        Ok(match inputs.bind(exprs, &scope, role)? {
+            Binding::Bound(bound) => Binding::Bound(Self {
+                bound,
+                inputs,
+                source: SourceColumns::new(native.into(), config),
+            }),
+            Binding::Native(reason) => Binding::Native(reason),
+        })
+    }
+
+    pub(crate) fn slots(&self) -> Vec<usize> {
+        self.inputs.columns.iter().map(|c| c.slot).collect()
+    }
+
+    /// Every column of `rows`, each one activated right before it is read.
+    pub(crate) fn arrays(
+        &mut self,
+        columns: &mut LazyBatchColumnVec,
+        rows: &[usize],
+        memory: &HostMemory,
+        mut direct: Option<&mut crate::tiforth_direct::DirectPage>,
+    ) -> Result<Vec<ArrayRef>> {
+        self.inputs
+            .columns
             .iter()
-            .map(|e| {
-                if e.get_tp() == ExprType::ColumnRef {
-                    let slot = e.get_val().read_i64().map_err(diagnostic)?;
-                    let index = usize::try_from(slot).map_err(diagnostic)?;
-                    return native
-                        .get(index)
-                        .cloned()
-                        .ok_or_else(|| diagnostic("unknown native output slot"));
-                }
-                Ok(e.get_field_type().clone())
+            .zip(&self.inputs.arrow)
+            .map(|(column, arrow)| {
+                let slot = column.slot;
+                self.source.activate(slot, rows, direct.as_deref_mut())?;
+                self.source.array(
+                    slot,
+                    arrow,
+                    &mut columns[slot],
+                    rows,
+                    memory,
+                    direct.as_deref(),
+                )
             })
-            .collect::<Result<Vec<_>>>()?;
-        // Only the final projection columns cross the writer boundary.
-        // Inspect the actual child field for a column reference and the
-        // bound layout for every result, including branch expressions.
-        for (field, expression) in result.iter().zip(&inputs.bound) {
-            if let Err(decline) =
-                host_binding().check_output(&wire(field), expression.physical_layout())
-            {
-                record_reason(id, || decline.to_string());
-                return Ok(Binding::Native("K11".into()));
-            }
-        }
-        attempt(id);
-        Ok(Binding::Bound(CheckedResolved { inputs, result }))
+            .collect()
     }
 }
 

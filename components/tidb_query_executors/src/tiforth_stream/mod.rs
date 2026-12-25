@@ -2,9 +2,8 @@
 
 //! TiForth's streaming pipes in TiKV. The request's own future runs them:
 //! `PushRun` hands page `k` to task `k % tasks` and runs that task until it
-//! asks for its next page. Output leaves in source page order, and a task's
-//! host state for its page (inputs, warnings, receipts) is never shared with
-//! another page.
+//! asks for its next page, so one page is in flight and output leaves in
+//! source page order.
 pub(crate) mod linear;
 #[cfg(all(test, feature = "testexport"))]
 mod locate;
@@ -16,20 +15,21 @@ use std::{
 };
 
 use arrow_schema::ArrowError;
-use broken_pipeline::{OpOutput, SharedPipeOp, TaskContext};
+use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext};
 #[cfg(test)]
 use tiforth_pipeline::types::Page;
 use tiforth_pipeline::{
     push::{PushRun, Turn},
-    types::{Batch, TiForthTypes},
+    types::Batch,
 };
+
+use crate::tiforth_count::product::{Error as RunError, Types};
 
 /// The most tasks a fragment compiles with
 /// (`server.end-point-tiforth-task-count`).
 pub(crate) const MAX_TASKS: usize = 16;
 
-type Output = Result<OpOutput<Batch>, ArrowError>;
-type Context = TaskContext<TiForthTypes>;
+type Output = Result<OpOutput<Batch>, RunError>;
 
 fn invalid(s: &str) -> ArrowError {
     ArrowError::ComputeError(s.into())
@@ -39,48 +39,15 @@ fn invalid(s: &str) -> ArrowError {
 pub(crate) struct Delivery {
     pub pages: Vec<Batch>,
     // A row failure can follow pages already delivered.
-    pub error: Option<ArrowError>,
+    pub error: Option<RunError>,
     #[cfg(feature = "testexport")]
     pub finished: bool,
 }
 
-pub(crate) struct Fragment(PushRun<TiForthTypes>);
+pub(crate) struct Fragment(PushRun<Types>);
 
 impl Fragment {
-    #[cfg(test)]
-    pub fn new(pipe: SharedPipeOp<TiForthTypes>, tasks: NonZeroUsize) -> Self {
-        Self::with_pipes(
-            vec![pipe],
-            tasks,
-            #[cfg(feature = "testexport")]
-            &[],
-        )
-    }
-
-    fn with_pipes(
-        pipes: Vec<SharedPipeOp<TiForthTypes>>,
-        tasks: NonZeroUsize,
-        #[cfg(feature = "testexport")] observers: &[(
-            usize,
-            &crate::tiforth_projection_test::Observer,
-        )],
-    ) -> Self {
-        #[cfg(all(test, feature = "testexport"))]
-        let pipes = {
-            let probe = observers
-                .iter()
-                .find_map(|(_, watch)| watch.lock().unwrap().stream.clone());
-            probe::observe(pipes, &probe)
-        };
-        #[cfg(feature = "testexport")]
-        for &(index, watch) in observers {
-            let mut trace = watch.lock().unwrap();
-            trace.opens.push(pipes[index].name().to_owned());
-            trace.selection_fragments.push((
-                tasks.get(),
-                pipes.iter().map(|pipe| pipe.name().to_owned()).collect(),
-            ));
-        }
+    pub(crate) fn new(pipes: Vec<SharedPipeOp<Types>>, tasks: NonZeroUsize) -> Self {
         Self(PushRun::new(
             "TiKV streaming DAG",
             (),
@@ -107,7 +74,7 @@ impl Fragment {
         page: Option<Batch>,
         last: bool,
         pages: &mut Vec<Batch>,
-    ) -> Result<(), ArrowError> {
+    ) -> Result<(), RunError> {
         self.0.push(page, last)?;
         // The caller checks the request's deadline before every scan page.
         while let Turn::Output(page) = self.0.turn(|| Ok(true))? {
@@ -117,7 +84,7 @@ impl Fragment {
     }
 
     #[cfg(test)]
-    pub fn push(&mut self, page: Option<Page>, last: bool) -> Result<Delivery, ArrowError> {
+    pub fn push(&mut self, page: Option<Page>, last: bool) -> Result<Delivery, RunError> {
         let mut delivery = self.feed(page.map(Batch::all), last);
         match delivery.error.take() {
             Some(error) => Err(error),
@@ -130,7 +97,6 @@ impl Fragment {
 mod tests {
     use arrow_array::{Int64Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
-    use broken_pipeline::PipeOperator;
 
     use super::*;
 
@@ -138,11 +104,11 @@ mod tests {
     #[derive(Default)]
     struct Tag(Mutex<Vec<(usize, i64)>>);
 
-    impl PipeOperator<TiForthTypes> for Tag {
+    impl PipeOperator<Types> for Tag {
         fn name(&self) -> &str {
             "tag"
         }
-        fn pipe(&self, _: &Context, task: usize, input: Option<Batch>) -> Output {
+        fn pipe(&self, _: &TaskContext<Types>, task: usize, input: Option<Batch>) -> Output {
             let page = input.ok_or_else(|| invalid("missing page"))?;
             let first = page
                 .page()
@@ -166,7 +132,7 @@ mod tests {
     fn pages_go_to_tasks_in_turn_and_leave_in_source_order() {
         let tag = Arc::new(Tag::default());
         let tasks = NonZeroUsize::new(4).unwrap();
-        let mut fragment = Fragment::new(tag.clone(), tasks);
+        let mut fragment = Fragment::new(vec![tag.clone()], tasks);
         let mut delivered = Vec::new();
         for k in 0..10 {
             // An empty page is not a page: it neither runs nor takes a turn.
@@ -201,7 +167,7 @@ mod tests {
     #[test]
     fn an_empty_last_page_finishes_every_task() {
         let tag = Arc::new(Tag::default());
-        let mut fragment = Fragment::new(tag.clone(), NonZeroUsize::new(3).unwrap());
+        let mut fragment = Fragment::new(vec![tag.clone()], NonZeroUsize::new(3).unwrap());
         let first = fragment.push(Some(page(0)), false).unwrap();
         assert_eq!(first.pages.len(), 1);
         // Tasks 1 and 2 never received a page; the end is their first input.
@@ -214,11 +180,11 @@ mod tests {
     /// input row. Resume once, after the downstream LIMIT has had its turn.
     struct Prefix(tiforth_types::DeferredError);
 
-    impl PipeOperator<TiForthTypes> for Prefix {
+    impl PipeOperator<Types> for Prefix {
         fn name(&self) -> &str {
             "prefix"
         }
-        fn pipe(&self, _: &Context, _: usize, input: Option<Batch>) -> Output {
+        fn pipe(&self, _: &TaskContext<Types>, _: usize, input: Option<Batch>) -> Output {
             match input {
                 Some(batch) => Ok(OpOutput::SourcePipeHasMore(
                     batch
@@ -227,7 +193,7 @@ mod tests {
                         .with_deferred_error(Some(self.0.clone())),
                 )),
                 None if self.0.is_settled() => Ok(OpOutput::PipeSinkNeedsMore),
-                None => Err(self.0.take()),
+                None => Err(self.0.take().into()),
             }
         }
     }
@@ -239,13 +205,12 @@ mod tests {
         for last in [false, true] {
             for count in [1, 2, 3] {
                 let raised = DeferredError::new(invalid("row 2"));
-                let mut pipe = Fragment::with_pipes(
+                let mut pipe = Fragment::new(
                     vec![
                         Arc::new(Prefix(raised.clone())),
                         Arc::new(Limit::new(0, count)),
                     ],
                     NonZeroUsize::new(2).unwrap(),
-                    &[],
                 );
                 let input = page(10);
                 let output = pipe.feed(Some(Batch::input(input.clone())), last);

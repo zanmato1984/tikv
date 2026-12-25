@@ -107,7 +107,7 @@ fn bound_over_columns(
     let watch = observe(&id);
     let config = Arc::new(EvalConfig::default());
     let statement = RequestStatement::new(statement_settings(&config).unwrap());
-    let binding = BoundInputs::admit(exprs, native, config, &statement, &id, false).unwrap();
+    let binding = BoundInputs::bind(exprs, native, config, &statement, &id, false).unwrap();
     assert!(matches!(binding, Binding::Bound(_)), "{name}");
     let trace = watch.trace.lock().unwrap();
     trace.resolved_arguments.clone()

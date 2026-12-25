@@ -127,13 +127,7 @@ fn bridge<Source: BatchExecutor>(
     projection.set_exprs(outputs.into());
     Plan::bind_resolved(&projection, fields, quota.clone(), config.clone(), id)
         .unwrap()
-        .build(
-            source,
-            id,
-            projection.get_exprs(),
-            quota.clone(),
-            config.clone(),
-        )
+        .build(source)
         .expect("valid pipeline")
 }
 
@@ -156,7 +150,7 @@ fn run_decimal_projection(
     let observer = observe(tag);
     let mut projection = Plan::bind_resolved(desc, fields, quota.clone(), config.clone(), tag)
         .unwrap()
-        .build(source, tag, desc.get_exprs(), quota.clone(), config.clone())
+        .build(source)
         .unwrap();
     let batch = block_on(projection.next_batch(rows));
     let trace = observer.trace.lock().unwrap();
@@ -748,13 +742,7 @@ fn wire_literals_match_native_working_words_and_binary_json() {
     let quota = Arc::new(MemoryQuota::new(4096));
     let mut enabled = Plan::bind_resolved(&desc, &[], quota.clone(), config.clone(), id)
         .unwrap()
-        .build(
-            source(),
-            id,
-            desc.get_exprs(),
-            quota.clone(),
-            config.clone(),
-        )
+        .build(source())
         .expect("valid pipeline");
     assert_eq!(native.schema(), enabled.schema());
     let original = block_on(native.next_batch(2));
@@ -1448,15 +1436,7 @@ fn working_decimal_branches_preserve_skipped_diagnostics() {
         )
         .unwrap()
         .expect("skipped diagnostic keeps the projection in TiForth");
-        let mut enabled = plan
-            .build(
-                native_source(),
-                &tag,
-                desc.get_exprs(),
-                quota.clone(),
-                config.clone(),
-            )
-            .unwrap();
+        let mut enabled = plan.build(native_source()).unwrap();
         let batch = block_on(enabled.next_batch(1));
         assert_eq!(
             decimals(&batch, 0)[0].unwrap().to_string(),
@@ -1575,15 +1555,7 @@ fn working_decimal_case_keeps_implicit_byte_truth_in_a_later_condition() {
         )
         .unwrap()
         .expect("a later WHEN can report during implicit byte truth conversion");
-        let mut projection = plan
-            .build(
-                source(first),
-                &tag,
-                desc.get_exprs(),
-                quota.clone(),
-                config.clone(),
-            )
-            .unwrap();
+        let mut projection = plan.build(source(first)).unwrap();
         let output = block_on(projection.next_batch(1));
         assert_eq!(decimals(&output, 0)[0].unwrap().to_string(), result);
         assert_eq!(output.warnings.warning_cnt, warnings);
@@ -1832,13 +1804,7 @@ fn decimal_division_preserves_the_quotient_for_nested_comparisons() {
                     trace.trace.lock().unwrap()
                 )
             })
-            .build(
-                source(),
-                &id,
-                descriptor.get_exprs(),
-                quota.clone(),
-                config.clone(),
-            )
+            .build(source())
             .unwrap();
             let enabled = block_on(enabled.next_batch(1));
             assert_eq!(trace.trace.lock().unwrap().opens.len(), 1, "{id}");

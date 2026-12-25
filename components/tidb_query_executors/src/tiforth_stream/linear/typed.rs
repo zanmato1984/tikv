@@ -213,9 +213,7 @@ fn two_selections(
         let mut desc = Selection::default();
         desc.set_conditions(vec![condition].into());
         assert!(matches!(
-            builder
-                .selection(slot, id, &desc, config.clone(), &statement)
-                .unwrap(),
+            builder.selection(slot, id, &desc, &statement).unwrap(),
             Binding::Bound(())
         ));
     }
@@ -335,7 +333,6 @@ fn typed_nonnull_pages_keep_their_validity_binding_across_survivor_runs() {
             &crate::runner::routes::Routes::new(true, None),
         )
         .expect("valid pipeline");
-    let declared = selected.input.clone();
     for rows in [&[0, 2, 4][..], &[0, 2][..], &[1, 2][..]] {
         let a = block_on(native.next_batch(32));
         let b = block_on(selected.next_batch(32));
@@ -364,8 +361,8 @@ fn typed_nonnull_pages_keep_their_validity_binding_across_survivor_runs() {
         })
         .collect();
     assert_eq!(layouts.len(), 3);
-    assert_eq!(layouts[0], declared);
-    assert_eq!(layouts[2], declared);
+    let declared = &layouts[0];
+    assert_eq!(layouts[2], *declared);
     assert_eq!(declared.fields().len(), 2);
     assert!(declared.fields().iter().all(|f| !f.is_nullable()));
     assert_eq!(layouts[1].fields().len(), 2);

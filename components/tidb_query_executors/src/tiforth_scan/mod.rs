@@ -908,6 +908,19 @@ impl Staged {
         }
     }
 
+    /// The bytes cell `row` was staged as (variable layout). Its value never
+    /// has more.
+    fn cell_len(&self, row: usize) -> usize {
+        match self.cells.tags().get(row) {
+            None => 0,
+            Some(tag) if tag & KIND == DEFAULT => self.default.len(),
+            Some(_) => {
+                let (start, end) = self.span(row);
+                end - start
+            }
+        }
+    }
+
     /// The bytes storage held for cell `row`, as the `in` receipt counts
     /// them: a row v2 payload's width, 8 for an integer word, a datum's
     /// length, and nothing for NULL and the default.
@@ -957,6 +970,44 @@ impl Staged {
 struct Slot {
     target: ScanTarget,
     staged: Staged,
+}
+
+/// The rows of each Arrow page of a scan page, as (first row, rows).
+type Ranges = SmallVec<[(usize, usize); 1]>;
+
+/// Divide a page of `rows` rows where the cells of a variable-width column
+/// can exceed `limit`, the offsets of an Arrow page. Every column has the
+/// same ranges.
+fn divide(slots: &[Option<Slot>], rows: usize, limit: usize) -> Ranges {
+    let mut large: SmallVec<[(&Staged, usize); 1]> = slots
+        .iter()
+        .flatten()
+        .filter(|slot| slot.target.decode.is_some() && !slot.staged.word)
+        .map(|slot| &slot.staged)
+        .filter(|staged| {
+            let defaults = staged.default.len().saturating_mul(rows);
+            staged.bytes.len().saturating_add(defaults) > limit
+        })
+        .map(|staged| (staged, 0))
+        .collect();
+    let mut ranges = Ranges::new();
+    let mut start = 0;
+    let len = if large.is_empty() { 0 } else { rows };
+    for row in 0..len {
+        let full = large
+            .iter()
+            .any(|(staged, used)| used + staged.cell_len(row) > limit);
+        if full && row > start {
+            ranges.push((start, row - start));
+            start = row;
+            large.iter_mut().for_each(|(_, used)| *used = 0);
+        }
+        for (staged, used) in &mut large {
+            *used += staged.cell_len(row);
+        }
+    }
+    ranges.push((start, rows - start));
+    ranges
 }
 
 /// The sink of a scan whose columns a TiForth chain reads
@@ -1122,6 +1173,7 @@ impl ArrowSink for ScanSink {
                 _ => None,
             })
             .collect();
+        let ranges = divide(&pending, rows, self.part_limit);
         let input = Demand {
             aliases: None,
             spare: Some(self.spare.clone()),
@@ -1141,13 +1193,16 @@ impl ArrowSink for ScanSink {
             #[cfg(test)]
             decoded: Vec::new(),
         };
-        let part = Part {
-            start: 0,
-            len: rows,
-            columns: vec![None; stored.len()],
-        };
+        let parts: SmallVec<[Part; 1]> = ranges
+            .into_iter()
+            .map(|(start, len)| Part {
+                start,
+                len,
+                columns: vec![None; stored.len()],
+            })
+            .collect();
         let classes = vec![None; stored.len()];
-        let mut page = DirectPage::new(rows, vec![part], stored.into(), classes.into(), claims);
+        let mut page = DirectPage::new(rows, parts, stored.into(), classes.into(), claims);
         page.demand = Some(input);
         self.handle.publish(page);
         None
@@ -1195,15 +1250,16 @@ impl Demand {
                 .collect(),
         );
     }
+    /// Decode the `active` rows of a column among the `len` rows from
+    /// `start`, an Arrow page of the scan page. The rows before were decoded
+    /// or given up; those after keep their cells.
     pub(crate) fn activate(
         &mut self,
         index: usize,
-        active: &[usize],
+        active: impl Iterator<Item = usize>,
+        (start, len): (usize, usize),
         ctx: &mut EvalContext,
     ) -> Result<Option<Decoded>> {
-        if active.is_empty() {
-            return Ok(None);
-        }
         let index = self.aliases.as_ref().map_or(index, |a| a[index]);
         let Some(slot) = self
             .slots
@@ -1213,15 +1269,15 @@ impl Demand {
             return Ok(None);
         };
         let slot = slot.as_mut().unwrap();
-        let rows = self.rows;
-        if slot.staged.len() < rows {
+        let rows = start + len;
+        if slot.staged.len() < self.rows {
             return Err(other_err!("TiForth scan: incomplete column {}", index));
         }
         // Reuse the admitted tag buffer for the bitmap. The high bit is
         // free in every staging tag. Visits can repeat or run backwards.
         const LIVE: u8 = 0x80;
-        for &row in active {
-            if row >= rows {
+        for row in active {
+            if !(start..rows).contains(&row) {
                 return Err(other_err!("TiForth scan: row outside the page"));
             }
             slot.staged.cells.tags_mut()[row] |= LIVE;
@@ -1249,7 +1305,8 @@ impl Demand {
             .capture
             .as_ref()
             .map(|_| tikv_util::time::Instant::now());
-        let converted = convert(slot, rows, ctx, &self.memory, self.part_limit);
+        let range = [(start, len)];
+        let converted = convert(slot, rows, ctx, &self.memory, &range, self.part_limit);
         #[cfg(any(test, feature = "testexport"))]
         if let Some(timer) = timer {
             self.receipt.ns += timer.saturating_elapsed().as_nanos() as u64;
@@ -1265,8 +1322,7 @@ impl Demand {
     }
 }
 
-/// One physical column, before intersection with existing page breaks.
-/// Keep the common fixed-width and one-page cases inline.
+/// One physical column, by the first row of each part of the page.
 pub(crate) struct Decoded {
     pub(crate) parts: SmallVec<[(usize, ArrayRef); 1]>,
     pub(crate) classes: Option<Arc<[u8]>>,
@@ -1279,6 +1335,7 @@ fn convert(
     rows: usize,
     ctx: &mut EvalContext,
     memory: &HostMemory,
+    ranges: &[(usize, usize)],
     part_limit: usize,
 ) -> Result<(Decoded, Option<(usize, Error)>)> {
     let (pending, mut failure) = decode::column(
@@ -1290,50 +1347,44 @@ fn convert(
         memory,
     )?;
     let mut limit = failure.as_ref().map_or(rows, |(row, _)| *row);
+    if let decode::Pending::Var(column) = &pending {
+        // Only a cell in a part of its own can exceed the limit.
+        if slot.staged.bytes.len().max(slot.staged.default.len()) > part_limit {
+            if let Some(row) = (0..limit).find(|&row| column.units(row) > part_limit) {
+                limit = row;
+                failure = Some((
+                    row,
+                    other_err!(
+                        "TiForth scan: a cell of {} bytes exceeds the Arrow offsets of a page",
+                        column.units(row)
+                    ),
+                ));
+            }
+        }
+    }
+    let valid = ranges
+        .iter()
+        .take_while(|(start, _)| *start == 0 || *start < limit)
+        .map(|&(start, len)| (start, len.min(limit - start)));
     let mut parts = SmallVec::new();
     let mut classes = None;
     match pending {
         decode::Pending::Fixed(array) => {
-            let array = if array.len() == limit {
-                array
-            } else {
-                array.slice(0, limit)
-            };
-            parts.push((0, array));
+            for (start, len) in valid {
+                parts.push(if len == array.len() {
+                    (start, array.clone())
+                } else {
+                    (start, array.slice(start, len))
+                });
+            }
         }
         decode::Pending::Var(column) => {
-            let mut start = 0;
-            let mut used = 0;
-            for row in 0..limit {
-                let units = column.units(row);
-                if units > part_limit {
-                    limit = row;
-                    failure = Some((
-                        row,
-                        other_err!(
-                            "TiForth scan: a cell of {} bytes exceeds the Arrow offsets of a page",
-                            units
-                        ),
-                    ));
-                    break;
-                }
-                if used + units > part_limit {
-                    parts.push((
-                        start,
-                        column.build(&slot.staged, start, row - start, memory)?,
-                    ));
-                    start = row;
-                    used = 0;
-                }
-                used += units;
-            }
-            if limit > start {
-                parts.push((
-                    start,
-                    column.build(&slot.staged, start, limit - start, memory)?,
-                ));
-            } else if parts.is_empty() {
-                parts.push((0, column.empty()));
+            for (start, len) in valid {
+                parts.push(if len == 0 {
+                    (start, column.empty())
+                } else {
+                    (start, column.build(&slot.staged, start, len, memory)?)
+                });
             }
             classes = column.classes.map(|mut c| {
                 c.truncate(limit);

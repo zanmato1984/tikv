@@ -2,114 +2,34 @@
 
 //! Bind a Projection pipe and encode its output at a native consumer.
 mod binary;
-mod bind;
 mod column_values;
 mod dual;
 pub(crate) mod resolved;
-use std::{num::NonZeroUsize, sync::Arc};
+#[cfg(test)]
+use std::sync::Arc;
 
 use arrow_array::{
     Array, BinaryArray, BooleanArray, Decimal128Array, Decimal256Array, Float64Array, RecordBatch,
 };
-use arrow_schema::{DataType, Schema};
-pub(crate) use binary::BinaryLocate;
-pub(crate) use bind::Plan;
-use broken_pipeline::SharedPipeOp;
+use arrow_schema::DataType;
+#[cfg(test)]
+use arrow_schema::Schema;
 pub(crate) use column_values::{
     civil_cell, civil_column, civil_time, coefficient, decimal_digits, fitted_decimal, json_cell,
     working_decimal, working_decimal_cell,
 };
-pub(crate) use dual::{DualLocate, check_dual_locate};
+pub(crate) use dual::{DualLocate, DualProjection, check_dual_locate};
 use tidb_query_common::{Result, error::Error};
 use tidb_query_datatype::codec::{
     batch::{LazyBatchColumn, LazyBatchColumnVec},
     data_type::{ChunkedVec, ChunkedVecSized, Real, VectorValue},
     mysql::Duration as NativeDuration,
 };
-use tiforth_operator::{TiForthTypes, projection::Projection as ProjectionOperator};
 use tiforth_types::{DecimalIntermediateLayout, IntegerStorage, binary_json::JsonEncoding};
 use tipb::FieldType;
 
 #[cfg(test)]
 use crate::interface::BatchExecutor;
-
-enum BoundPipe {
-    Projection(ProjectionOperator<TiForthTypes>),
-    Dual(dual::DualProjection),
-}
-
-impl BoundPipe {
-    /// A program that enters TiForth's ordered lane (invocation services
-    /// with a host statement or a suspendable call) runs on one task.
-    fn tasks(&self, tasks: NonZeroUsize) -> NonZeroUsize {
-        let ordered = match self {
-            Self::Projection(op) => op.requires_ordered_lane(),
-            Self::Dual(_) => false,
-        };
-        if ordered { NonZeroUsize::MIN } else { tasks }
-    }
-
-    /// The fields of the pages it emits for an input matching its
-    /// declaration, as bound.
-    fn output_fields(&self) -> Vec<arrow_schema::FieldRef> {
-        match self {
-            Self::Projection(op) => op.output_schema().fields().to_vec(),
-            Self::Dual(op) => op.output_schema().fields().to_vec(),
-        }
-    }
-
-    fn share(self) -> SharedPipeOp<TiForthTypes> {
-        match self {
-            Self::Projection(op) => Arc::new(op),
-            Self::Dual(op) => Arc::new(op),
-        }
-    }
-}
-
-/// The route a Projection binder chose. Every refusal has run; nothing is
-/// built until the runner knows the stream does not alias the columns.
-pub(crate) enum Decision {
-    Locate(BinaryLocate),
-    Dual(DualLocate),
-    Integer(bind::Checked),
-    Resolved(resolved::CheckedResolved),
-}
-
-impl Decision {
-    /// The specialized binders, in the runner's order: LOCATE over one
-    /// literal, the LOCATE pair, then the integer plan.
-    pub(crate) fn specialized(
-        desc: &tipb::Projection,
-        input: &[FieldType],
-        statement: &tiforth_functions::statement::StatementSettings,
-    ) -> Option<Self> {
-        if let Some(locate) = BinaryLocate::inspect(desc, input, statement) {
-            return Some(Self::Locate(locate));
-        }
-        if let Some(dual) = check_dual_locate(desc, input, statement) {
-            return Some(Self::Dual(dual));
-        }
-        Plan::check(desc, input, statement).map(Self::Integer)
-    }
-
-    /// Build exactly the chosen route. A LOCATE plan takes the descriptor,
-    /// as it did when its decision built it. `None`: an integer plan whose
-    /// bound trees did not compile, which its decision rules out.
-    pub(crate) fn build(
-        self,
-        desc: &mut tipb::Projection,
-        input: &[FieldType],
-        quota: &crate::tiforth_memory::OperatorMemory,
-        id: &str,
-    ) -> Result<Option<Plan>> {
-        Ok(match self {
-            Self::Locate(locate) => Some(locate.build(std::mem::take(desc), quota.clone())?),
-            Self::Dual(dual) => Some(dual.build(quota.clone())),
-            Self::Integer(checked) => checked.build(desc, input, quota.clone()),
-            Self::Resolved(checked) => Some(checked.build(quota.clone(), id)?),
-        })
-    }
-}
 
 /// Whether an expression reads a slot that the preceding Projection of the
 /// same fragment (`upstream`) bound as BOOLEAN.
@@ -134,60 +54,49 @@ pub(crate) fn diagnostic(error: impl std::fmt::Display) -> Error {
     other_err!("TiForth projection: {}", error)
 }
 
+/// A fragment of one Projection over the scan, for tests.
+#[cfg(test)]
+pub(crate) struct Plan(crate::tiforth_stream::linear::Builder);
+
+#[cfg(test)]
 impl Plan {
-    /// The bound output fields: the actual type and nullability of each slot
-    /// a later stage of the same fragment reads.
-    pub(crate) fn output_fields(&self) -> Vec<arrow_schema::FieldRef> {
-        self.pipe.output_fields()
+    pub(crate) fn bind_resolved(
+        desc: &tipb::Projection,
+        native: &[FieldType],
+        quota: Arc<tikv_util::memory::MemoryQuota>,
+        config: Arc<tidb_query_datatype::expr::EvalConfig>,
+        id: &str,
+    ) -> Result<Self> {
+        let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+        Self::try_bind_resolved(desc, native, quota, config, &settings, id)?
+            .ok_or_else(|| diagnostic("catalog declined the projection"))
     }
 
-    pub(crate) fn into_pipe(
-        self,
-        _id: &str,
-        tasks: &mut NonZeroUsize,
-    ) -> (
-        Arc<Schema>,
-        Vec<usize>,
-        Vec<FieldType>,
-        SharedPipeOp<TiForthTypes>,
-        Option<resolved::TypedInputs>,
-    ) {
-        let pipe = self.pipe;
-        #[cfg(feature = "testexport")]
-        let pipe = match pipe {
-            BoundPipe::Dual(mut dual) => {
-                dual.observe(crate::tiforth_projection_test::lookup(_id));
-                BoundPipe::Dual(dual)
-            }
-            other => other,
-        };
-        *tasks = pipe.tasks(*tasks);
-        (
-            self.input,
-            self.slots,
-            self.result,
-            pipe.share(),
-            self.typed,
-        )
+    pub(crate) fn try_bind_resolved(
+        desc: &tipb::Projection,
+        native: &[FieldType],
+        quota: Arc<tikv_util::memory::MemoryQuota>,
+        config: Arc<tidb_query_datatype::expr::EvalConfig>,
+        settings: &tiforth_functions::statement::StatementSettings,
+        id: &str,
+    ) -> Result<Option<Self>> {
+        let mut builder = crate::tiforth_stream::linear::Builder::new(
+            native,
+            config,
+            crate::tiforth_memory::host_memory(quota),
+            std::num::NonZeroUsize::MIN,
+        );
+        let statement = crate::tiforth_resolved::RequestStatement::new(settings.clone());
+        let binding = builder.projection(0, id, desc, &statement)?;
+        Ok(binding.into_option().map(|()| Self(builder)))
     }
 
-    #[cfg(test)]
     pub(crate) fn build<Src: BatchExecutor>(
         self,
         src: Src,
-        id: &str,
-        exprs: &[tipb::Expr],
-        quota: Arc<tikv_util::memory::MemoryQuota>,
-        config: Arc<tidb_query_datatype::expr::EvalConfig>,
     ) -> Result<crate::tiforth_stream::linear::Stream<Src>> {
-        let mut builder = crate::tiforth_stream::linear::Builder::new(
-            src.schema(),
-            config,
-            crate::tiforth_memory::host_memory(quota),
-            NonZeroUsize::MIN,
-        );
-        builder.projection(0, id, self, exprs);
-        builder.finish(src, None, &crate::runner::routes::Routes::new(true, None))
+        let routes = crate::runner::routes::Routes::new(true, None);
+        self.0.finish(src, None, &routes)
     }
 }
 
@@ -336,9 +245,6 @@ pub(crate) fn output_columns(
         .collect::<Result<Vec<_>>>()
         .map(Into::into)
 }
-
-#[cfg(test)]
-pub(crate) use binary::locate_projection;
 
 #[cfg(test)]
 mod output_tests {

@@ -170,13 +170,7 @@ fn both(
     let observer = observe(tag);
     let mut product = Plan::bind_resolved(&desc, fields, quota.clone(), config.clone(), tag)
         .unwrap()
-        .build(
-            source(fields, columns(), &config),
-            tag,
-            desc.get_exprs(),
-            quota.clone(),
-            config.clone(),
-        )
+        .build(source(fields, columns(), &config))
         .expect("valid pipeline");
     let actual = block_on(product.next_batch(64));
     assert_eq!(product.schema(), native.schema());

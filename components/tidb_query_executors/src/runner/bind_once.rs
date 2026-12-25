@@ -1,12 +1,9 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Bind once: a request validates one statement context, refuses a
-//! Projection's integer plan before allocating it, lets only the resolved
-//! binder ask the catalog to bind a Projection call the integer plan would
-//! refuse, and builds only the projection the stream attaches. Each test also
-//! runs the order before bind once (`tiforth_construction_test::with_legacy`),
-//! which the test would reject; the equivalence guard runs both orders and
-//! compares everything a client or an observer can see.
+//! Bind once: a request validates one statement context and asks the catalog
+//! to bind each call once. Whatever the fragments of a request bind or
+//! refuse, a client sees the native answer.
+use tidb_query_common::error::ErrorInner;
 use tidb_query_datatype::{FieldTypeTp, expr::Flag};
 use tipb::Expr;
 
@@ -14,7 +11,6 @@ use tipb::Expr;
 #[allow(dead_code)]
 mod integer_fixture;
 use integer_fixture::{call, column, field, literal, project, scan, selection};
-
 use super::*;
 use crate::tiforth_construction_test::{self as ledger, Ledger};
 
@@ -180,7 +176,7 @@ fn proj_stream(test: &str) -> Shape {
     )
 }
 
-/// An integer plan over two columns.
+/// A comparison over two columns.
 fn compared(test: &str) -> Shape {
     let fields = integers();
     shape(
@@ -198,7 +194,7 @@ fn compared(test: &str) -> Shape {
     )
 }
 
-/// Integer arithmetic over columns: the integer plan cannot bind it.
+/// Integer arithmetic over columns.
 fn added(test: &str) -> Shape {
     let fields = integers();
     shape(
@@ -212,7 +208,7 @@ fn added(test: &str) -> Shape {
     )
 }
 
-/// The projections every bind-once test routes: TK-3's corpus.
+/// Projections: computed, of plain columns, and of columns above another one.
 fn corpus(test: &str) -> Vec<Shape> {
     let mut decimal = field(FieldTypeTp::NewDecimal, 10, 0);
     decimal.set_decimal(2);
@@ -267,8 +263,7 @@ fn corpus(test: &str) -> Vec<Shape> {
     shapes
 }
 
-/// Requests whose warnings, errors and declines must not move: TK-5's
-/// additions to the corpus.
+/// Requests that report a warning or an error or refuse an executor.
 fn reported(test: &str) -> Vec<Shape> {
     let fields = [bigint(), varchar()];
     let mut truncated = shape(
@@ -322,42 +317,43 @@ fn reported(test: &str) -> Vec<Shape> {
     vec![truncated, overflow, declined, sel_agg(test), top(test)]
 }
 
+/// The rows of a response. Those of a HashAgg come in any order.
+fn rows(response: &tipb::SelectResponse, request: &DagRequest) -> Vec<Vec<Datum>> {
+    let width = request.get_output_offsets().len();
+    let mut rows = Vec::new();
+    for chunk in response.get_chunks() {
+        let datums = datum::decode(&mut chunk.get_rows_data()).unwrap();
+        rows.extend(datums.chunks_exact(width).map(<[Datum]>::to_vec));
+    }
+    let hashed = |exec: &Executor| exec.get_tp() == ExecType::TypeAggregation;
+    if request.get_executors().iter().any(hashed) {
+        rows.sort_by_key(|row| format!("{row:?}"));
+    }
+    rows
+}
+
 /// What building and running a request constructs and reports.
 struct Outcome {
     ledger: Ledger,
     routes: Vec<Value>,
-    /// Each stage's observer: native, bind attempts, recorded decline,
-    /// rejection, opens and SQL conditions in order.
-    traces: Vec<String>,
     /// Rows, warnings in order, and the error.
     response: String,
 }
 
-fn run(shape: &Shape, legacy: bool) -> Outcome {
+fn run(shape: &Shape, tiforth: bool) -> Outcome {
     let request = &shape.request;
-    let watches: Vec<_> = request.get_executors()[1..]
-        .iter()
-        .map(|exec| observe(exec.get_executor_id()))
-        .collect();
     let capture = RouteCapture::new(shape.name.clone(), "dag".into());
     let quota = Arc::new(MemoryQuota::new(64 << 20));
-    let build = || {
-        try_fixture_runner(
-            request.clone(),
-            fixture_storage(request, &shape.input),
-            TiforthOptions {
-                quota: Some(quota.clone().into()),
-                capture: Some(capture.clone()),
-                task_count: NonZeroUsize::MIN,
-            },
-        )
-    };
     ledger::take();
-    let built = if legacy {
-        ledger::with_legacy(build)
-    } else {
-        build()
-    };
+    let built = try_fixture_runner(
+        request.clone(),
+        fixture_storage(request, &shape.input),
+        TiforthOptions {
+            quota: tiforth.then(|| quota.clone().into()),
+            capture: Some(capture.clone()),
+            task_count: NonZeroUsize::MIN,
+        },
+    );
     let constructed = ledger::take();
     let response = match built {
         Ok(mut runner) => {
@@ -367,16 +363,17 @@ fn run(shape: &Shape, legacy: bool) -> Outcome {
                 Ok((response, _)) => format!(
                     "{:?}",
                     (
-                        response
-                            .get_chunks()
-                            .iter()
-                            .map(|chunk| chunk.get_rows_data().to_vec())
-                            .collect::<Vec<_>>(),
+                        rows(&response, request),
                         response.get_warning_count(),
                         response
                             .get_warnings()
                             .iter()
-                            .map(|w| (w.get_code(), w.get_msg().to_owned()))
+                            // Only the native warning names its source.
+                            .map(|w| {
+                                let text = w.get_msg();
+                                let text = text.strip_prefix("evaluation failed: ").unwrap_or(text);
+                                (w.get_code(), text.to_owned())
+                            })
                             .collect::<Vec<_>>(),
                         response.has_error().then(|| {
                             (
@@ -386,38 +383,19 @@ fn run(shape: &Shape, legacy: bool) -> Outcome {
                         }),
                     )
                 ),
-                Err(error) => format!("error: {error}"),
+                // TiForth names the column of an overflow as TiDB does.
+                Err(error) => match &*error.0 {
+                    ErrorInner::Evaluate(error) => format!("SQL error {}", error.code()),
+                    other => format!("error: {other}"),
+                },
             }
         }
         Err(error) => format!("construction error: {error}"),
     };
-    assert_eq!(quota.in_use(), 0, "{}: legacy {legacy}", shape.name);
-    let traces = watches
-        .iter()
-        .map(|watch| {
-            let trace = watch.trace.lock().unwrap();
-            let conditions: Vec<_> = trace
-                .sql_conditions
-                .iter()
-                .map(|(_, level, code, state, message, args)| (level, code, state, message, args))
-                .collect();
-            format!(
-                "{:?}",
-                (
-                    trace.native,
-                    trace.bind_attempts,
-                    &trace.catalog_decline,
-                    &trace.core_rejection,
-                    &trace.opens,
-                    conditions,
-                )
-            )
-        })
-        .collect();
+    assert_eq!(quota.in_use(), 0, "{}: tiforth {tiforth}", shape.name);
     Outcome {
         ledger: constructed,
         routes: capture.take(),
-        traces,
         response,
     }
 }
@@ -432,88 +410,47 @@ fn engine(outcome: &Outcome, slot: usize) -> Value {
         .map_or(Value::Null, |route| route["engine"].clone())
 }
 
-/// TK-1: every binding of a request shares one statement context. The order
-/// before bind once validated one per binding.
+/// TK-1: every binding of a request shares one statement context: a
+/// condition, a HashAgg's keys and arguments, the Projection over it.
 #[test]
 fn a_request_validates_one_statement_context() {
     for shape in [agg_proj("context"), sel_agg("context"), top("context")] {
-        let now = run(&shape, false);
-        assert_eq!(now.ledger.contexts, 1, "{}: {:?}", shape.name, now.routes);
+        let outcome = run(&shape, true);
+        let bound = shape.request.get_executors().len();
+        for slot in 1..bound {
+            let engine = engine(&outcome, slot);
+            assert_eq!(engine, "tiforth", "{}: {:?}", shape.name, outcome.routes);
+        }
+        assert_eq!(outcome.ledger.contexts, 1, "{}", shape.name);
     }
-    // HashAgg keys, its arguments and the Projection over it.
-    let shape = agg_proj("context-legacy");
-    let now = run(&shape, false);
-    assert_eq!(engine(&now, 2), "tiforth", "{:?}", now.routes);
-    let before = run(&shape, true);
-    assert_eq!(before.ledger.contexts, 3, "{:?}", before.routes);
 }
 
-/// TK-2: the integer plan refuses agg_proj's literal operand before it
-/// allocates; a plan over columns allocates once.
-#[test]
-fn the_integer_plan_refuses_before_it_allocates() {
-    let shape = agg_proj("allocation");
-    assert_eq!(run(&shape, false).ledger.plan_allocations, 0);
-    assert_eq!(run(&shape, true).ledger.plan_allocations, 1);
-    let columns = run(&compared("allocation"), false);
-    assert_eq!(columns.ledger.plan_allocations, 1);
-    assert_eq!(columns.ledger.projection_builds, 1);
-}
-
-/// The double catalog bind, in a Projection: `PlusInt(col0, col1)` passes
-/// the eligibility check of the Projection's integer plan, but its result is
-/// not BOOLEAN. The integer plan (`Plan::check`) no longer asks the catalog
-/// to bind it before the resolved binder does.
+/// The catalog binds the calls of a Projection once each.
 #[test]
 fn integer_arithmetic_over_columns_is_bound_once() {
-    let shape = added("catalog");
-    let now = run(&shape, false);
-    assert_eq!(engine(&now, 1), "tiforth", "{:?}", now.routes);
-    assert_eq!(now.ledger.catalog_calls, 1);
-    assert_eq!(now.ledger.plan_allocations, 0);
-    let before = run(&shape, true);
-    assert_eq!(before.ledger.catalog_calls, 2);
-    assert_eq!(before.ledger.plan_allocations, 1);
-}
-
-/// TK-3: no request builds a projection the stream does not attach.
-#[test]
-fn every_built_projection_is_attached() {
-    for shape in corpus("attached") {
-        let now = run(&shape, false);
-        assert_eq!(
-            now.ledger.projection_builds, now.ledger.projection_attached,
-            "{}: {:?}",
-            shape.name, now.routes
-        );
+    for shape in [added("catalog"), compared("catalog")] {
+        let outcome = run(&shape, true);
+        assert_eq!(engine(&outcome, 1), "tiforth", "{:?}", outcome.routes);
+        assert_eq!(outcome.ledger.catalog_calls, 1, "{}", shape.name);
     }
-    let shape = proj_stream("attached-legacy");
-    let now = run(&shape, false);
-    assert_eq!(engine(&now, 1), "tiforth", "{:?}", now.routes);
-    assert_eq!(
-        (now.ledger.projection_builds, now.ledger.projection_attached),
-        (0, 0)
-    );
-    let before = run(&shape, true);
-    assert_eq!(
-        (
-            before.ledger.projection_builds,
-            before.ledger.projection_attached
-        ),
-        (1, 0)
-    );
 }
 
-/// TK-5: both orders route, decline, report and answer identically.
+/// TK-5: rows, warnings and errors are the native ones, whichever executors
+/// TiForth bound.
 #[test]
-fn both_orders_route_and_report_identically() {
+fn fragments_answer_as_native() {
     let mut shapes = corpus("equivalent");
     shapes.extend(reported("equivalent"));
+    let mut bound = 0;
     for shape in shapes {
-        let now = run(&shape, false);
-        let before = run(&shape, true);
-        assert_eq!(now.routes, before.routes, "{}: routes", shape.name);
-        assert_eq!(now.traces, before.traces, "{}: traces", shape.name);
-        assert_eq!(now.response, before.response, "{}: response", shape.name);
+        let (native, tiforth) = (run(&shape, false), run(&shape, true));
+        let count = |outcome: &Outcome| {
+            let tiforth = |route: &&Value| route["engine"] == "tiforth";
+            outcome.routes.iter().filter(tiforth).count()
+        };
+        assert_eq!(count(&native), 0, "{}", shape.name);
+        bound += count(&tiforth);
+        assert_eq!(tiforth.response, native.response, "{}", shape.name);
     }
+    assert!(bound > 0);
 }

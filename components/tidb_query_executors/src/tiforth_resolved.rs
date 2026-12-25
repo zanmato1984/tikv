@@ -183,13 +183,6 @@ impl RequestStatement {
     /// settings are the same, so a per-binder context would fail the same
     /// way at the same step.
     pub(crate) fn context(&self) -> tidb_query_common::Result<Arc<StatementContext>> {
-        #[cfg(test)]
-        if crate::tiforth_construction_test::legacy() {
-            crate::tiforth_construction_test::context();
-            return StatementContext::try_from(self.settings.clone())
-                .map(Arc::new)
-                .map_err(|error| crate::tiforth_projection::diagnostic(format!("{error:?}")));
-        }
         self.context
             .get_or_init(|| {
                 #[cfg(test)]

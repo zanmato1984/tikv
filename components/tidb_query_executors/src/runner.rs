@@ -69,7 +69,11 @@ use routes::{Engine, Routes};
 
 pub use crate::tiforth_memory::OperatorQuota;
 use crate::{
-    interface::ArrowOutput, tiforth_memory::OperatorMemory, tiforth_projection::resolved::Binding,
+    interface::ArrowOutput,
+    tiforth_count::{AggregateKind, CountHead, CountPlan},
+    tiforth_memory::OperatorMemory,
+    tiforth_projection::resolved::Binding,
+    tiforth_stream::linear::Builder,
     tiforth_wire::ResponseEncoder,
 };
 
@@ -549,7 +553,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
     // Limit executor use this flag to check if its src is table/index scan.
     // Performance enhancement for plan like: limit 1 -> table/index scan.
     let mut is_src_scan_executor = true;
-    let mut stream: Option<crate::tiforth_stream::linear::Builder> = None;
+    let mut stream: Option<Builder> = None;
 
     let mut executor: Box<dyn BatchExecutor<StorageStats = S::Statistics>> = match first_ed.get_tp()
     {
@@ -730,42 +734,18 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                 let mut reason: std::borrow::Cow<'static, str> = "switch_off".into();
 
                 let mut bound = false;
-                if let Some((quota, settings)) = expression_quota.zip(statement.as_ref()) {
+                if let Some((quota, statement)) = expression_quota.zip(statement.as_ref()) {
+                    let new = stream.is_none();
+                    let builder = stream.get_or_insert_with(|| {
+                        Builder::new(executor.schema(), config.clone(), quota.host(), tasks)
+                    });
                     let desc = ed.get_selection();
-                    let schema = stream
-                        .as_ref()
-                        .map_or_else(|| executor.schema(), |plan| plan.schema());
-                    if desc.has_child() || !desc.get_rpn_conditions().is_empty() {
-                        reason = "K28".into();
-                    } else if crate::tiforth_projection::resolved::requires_native_typed_value(
-                        desc.get_conditions(),
-                        schema,
-                        &config,
-                    ) {
-                        reason = "K12".into();
-                    } else {
-                        let new = stream.is_none();
-                        let plan = stream.get_or_insert_with(|| {
-                            crate::tiforth_stream::linear::Builder::new(
-                                executor.schema(),
-                                config.clone(),
-                                quota.host(),
-                                tasks,
-                            )
-                        });
-                        match plan.selection(
-                            summary_slot_index,
-                            observer_id,
-                            desc,
-                            config.clone(),
-                            settings,
-                        )? {
-                            Binding::Bound(()) => bound = true,
-                            Binding::Native(code) => {
-                                reason = code;
-                                if new {
-                                    stream = None;
-                                }
+                    match builder.selection(summary_slot_index, observer_id, desc, statement)? {
+                        Binding::Bound(()) => bound = true,
+                        Binding::Native(code) => {
+                            reason = code;
+                            if new {
+                                stream = None;
                             }
                         }
                     }
@@ -808,33 +788,6 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
             ExecType::TypeProjection => {
                 EXECUTOR_COUNT_METRICS.batch_projection.inc();
                 let mut reason = "switch_off".into();
-                // The descriptor is owned here: a decision borrows it, and
-                // a LOCATE build or the native executor takes it.
-                let mut desc = ed.take_projection();
-
-                let schema = stream
-                    .as_ref()
-                    .map_or_else(|| executor.schema(), |plan| plan.schema());
-                let upstream = stream.as_ref().and_then(|plan| plan.upstream());
-                // 1. Decide. Every binder runs its refusals; none builds. A
-                // specialized binder imports each slot as its FieldType
-                // declares, so a BOOLEAN upstream slot goes to the resolved
-                // binder, which reads it as bound.
-                let decision = match (expression_quota, &statement) {
-                    (Some(_), Some(statement))
-                        if !crate::tiforth_projection::reads_boolean_upstream(
-                            desc.get_exprs(),
-                            upstream,
-                        ) =>
-                    {
-                        crate::tiforth_projection::Decision::specialized(
-                            &desc,
-                            schema,
-                            statement.settings(),
-                        )
-                    }
-                    _ => None,
-                };
                 let observer_id = ed.get_executor_id();
                 #[cfg(feature = "testexport")]
                 let observer_id = observed_stages
@@ -842,139 +795,17 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                     .and_then(|stages| stages.get(&summary_slot_index))
                     .map(String::as_str)
                     .unwrap_or(observer_id);
-                let decision = match (decision, expression_quota.zip(statement.as_ref())) {
-                    (None, Some((_, statement))) => {
-                        let binding = if desc.has_child() || !desc.get_rpn_exprs().is_empty() {
-                            Binding::Native("K28".into())
-                        } else if crate::tiforth_projection::resolved::requires_native_typed_value(
-                            desc.get_exprs(),
-                            schema,
-                            &config,
-                        ) {
-                            Binding::Native("K12".into())
-                        } else {
-                            match crate::tiforth_projection::Plan::check_for_runner(
-                                &desc,
-                                schema,
-                                upstream,
-                                config.clone(),
-                                statement,
-                                observer_id,
-                            )? {
-                                Binding::Bound(checked) => Binding::Bound(
-                                    crate::tiforth_projection::Decision::Resolved(checked),
-                                ),
-                                Binding::Native(code) => Binding::Native(code),
-                            }
-                        };
-                        match binding {
-                            Binding::Bound(decision) => Some(decision),
-                            Binding::Native(code) => {
-                                reason = code;
-                                None
-                            }
-                        }
-                    }
-                    (decision, _) => decision,
-                };
-                // The order before bind once built the chosen route here,
-                // before the stream could alias its columns.
-                #[cfg(test)]
-                let (decision, prebuilt) = match (decision, expression_quota) {
-                    (Some(chosen), Some(quota)) if crate::tiforth_construction_test::legacy() => {
-                        match chosen.build(&mut desc, schema, quota, observer_id)? {
-                            Some(plan) => (None, Some(plan)),
-                            // Only an integer plan builds nothing. The order
-                            // before bind once then fell through to the
-                            // resolved binder, which bound and built at once.
-                            None => {
-                                use crate::tiforth_projection::{
-                                    Plan, resolved::requires_native_typed_value,
-                                };
-                                let statement = statement
-                                    .as_ref()
-                                    .expect("a specialized decision has a statement");
-                                let binding =
-                                    if desc.has_child() || !desc.get_rpn_exprs().is_empty() {
-                                        Binding::Native("K28".into())
-                                    } else if requires_native_typed_value(
-                                        desc.get_exprs(),
-                                        schema,
-                                        &config,
-                                    ) {
-                                        Binding::Native("K12".into())
-                                    } else {
-                                        Plan::bind_for_runner(
-                                            &desc,
-                                            schema,
-                                            quota.clone(),
-                                            config.clone(),
-                                            statement,
-                                            observer_id,
-                                        )?
-                                    };
-                                match binding {
-                                    Binding::Bound(plan) => (None, Some(plan)),
-                                    Binding::Native(code) => {
-                                        reason = code;
-                                        (None, None)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    (decision, _) => (decision, None),
-                };
-                // 2. Route, then 3. build exactly the chosen route.
-                #[cfg(test)]
-                let routed = decision.is_some() || prebuilt.is_some();
-                #[cfg(not(test))]
-                let routed = decision.is_some();
+                let desc = ed.get_projection();
                 let mut bound = false;
-                if routed {
-                    let quota = expression_quota.expect("a bound projection has memory");
+                if let Some((quota, statement)) = expression_quota.zip(statement.as_ref()) {
                     let new = stream.is_none();
                     let builder = stream.get_or_insert_with(|| {
-                        crate::tiforth_stream::linear::Builder::new(
-                            executor.schema(),
-                            config.clone(),
-                            quota.host(),
-                            tasks,
-                        )
+                        Builder::new(executor.schema(), config.clone(), quota.host(), tasks)
                     });
-                    if builder.aliases(summary_slot_index, observer_id, desc.get_exprs()) {
-                        bound = true;
-                    } else {
-                        #[cfg(test)]
-                        let plan = match prebuilt {
-                            Some(plan) => Some(plan),
-                            None => match decision {
-                                Some(chosen) => {
-                                    chosen.build(&mut desc, builder.schema(), quota, observer_id)?
-                                }
-                                None => None,
-                            },
-                        };
-                        #[cfg(not(test))]
-                        let plan = match decision {
-                            Some(chosen) => {
-                                chosen.build(&mut desc, builder.schema(), quota, observer_id)?
-                            }
-                            None => None,
-                        };
-                        debug_assert!(plan.is_some(), "a checked projection did not build");
-                        if let Some(plan) = plan {
-                            builder.projection(
-                                summary_slot_index,
-                                observer_id,
-                                plan,
-                                desc.get_exprs(),
-                            );
-                            bound = true;
-                        } else {
-                            // A checked integer plan that did not build: keep
-                            // the stage native, as a refused descriptor.
-                            reason = "K28".into();
+                    match builder.projection(summary_slot_index, observer_id, desc, statement)? {
+                        Binding::Bound(()) => bound = true,
+                        Binding::Native(code) => {
+                            reason = code;
                             if new {
                                 stream = None;
                             }
@@ -1007,7 +838,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                         BatchProjectionExecutor::new(
                             config.clone(),
                             executor,
-                            desc.take_exprs().into(),
+                            ed.take_projection().take_exprs().into(),
                         )?
                         .collect_summary(summary_slot_index),
                     )
@@ -1017,7 +848,6 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                 if ed.get_aggregation().get_group_by().is_empty()
                     || ed.get_tp() == ExecType::TypeStreamAgg =>
             {
-                use crate::tiforth_count::{AggregateKind, BlockingPlan};
                 let scalar = ed.get_aggregation().get_group_by().is_empty();
                 let kind = if scalar {
                     EXECUTOR_COUNT_METRICS.batch_simple_aggr.inc();
@@ -1027,26 +857,24 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                     AggregateKind::Ordered
                 };
                 let id = ed.get_executor_id();
+                let new = stream.is_none();
                 let binding = match aggregate_quota.zip(statement.as_ref()) {
                     None => Binding::Native("switch_off".into()),
-                    Some((quota, settings)) => BlockingPlan::bind_aggregate(
-                        kind,
-                        ed.get_aggregation(),
-                        stream
-                            .as_ref()
-                            .map_or_else(|| executor.schema(), |builder| builder.schema()),
-                        config.clone(),
-                        settings,
-                        quota.clone(),
-                        stream
-                            .as_ref()
-                            .map_or(tasks, |builder| builder.input_tasks()),
-                        id,
-                        request_budget(),
-                    )?,
+                    Some((quota, statement)) => stream
+                        .get_or_insert_with(|| {
+                            Builder::new(executor.schema(), config.clone(), quota.host(), tasks)
+                        })
+                        .aggregate(
+                            kind,
+                            (summary_slot_index, stage_tp, id),
+                            ed.get_aggregation(),
+                            statement,
+                            quota,
+                            request_budget(),
+                        )?,
                 };
                 match binding {
-                    Binding::Bound(plan) => {
+                    Binding::Bound(()) => {
                         engine = Engine::Tiforth;
                         #[cfg(feature = "testexport")]
                         if let Some(watch) = crate::tiforth_projection_test::lookup(id) {
@@ -1056,18 +884,11 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                                 .opens
                                 .push(if scalar { "scalar_agg" } else { "ordered_agg" }.into());
                         }
-                        stream = Some(crate::tiforth_stream::linear::Builder::after_blocker(
-                            summary_slot_index,
-                            stage_tp,
-                            plan,
-                            id,
-                            stream.take(),
-                        ));
                         direct_stage = true;
                         executor
                     }
                     Binding::Native(reason) => {
-                        if let Some(child) = stream.take() {
+                        if let Some(child) = stream.take().filter(|_| !new) {
                             executor = child.finish_dag(executor, chain.as_mut(), &routes)?;
                         }
                         engine = Engine::Native(reason);
@@ -1103,20 +924,15 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                 let aggregation = ed.get_aggregation();
                 // The one-word fast path is an optimization. Other supported
                 // shapes (including paged COUNT) use the general HashAgg.
-                let count_shape = crate::tiforth_count::CountPlan::one_word(
-                    aggregation,
-                    stream
-                        .as_ref()
-                        .map_or_else(|| executor.schema(), |builder| builder.schema()),
-                );
                 let count = match unpaged_quota.zip(statement.as_ref()) {
-                    Some((quota, settings)) if count_shape && stream.is_none() => {
-                        crate::tiforth_count::CountPlan::bind_request(
+                    Some((quota, statement))
+                        if stream.is_none()
+                            && CountPlan::one_word(aggregation, executor.schema()) =>
+                    {
+                        CountPlan::bind_request(
                             aggregation,
-                            stream
-                                .as_ref()
-                                .map_or_else(|| executor.schema(), |builder| builder.schema()),
-                            settings.settings(),
+                            executor.schema(),
+                            statement.settings(),
                             ed.get_executor_id(),
                         )?
                         .map(|plan| (quota, plan))
@@ -1134,41 +950,33 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                     }
                     // Hold the aggregate until the result channel is known.
                     // Its consumers bind against its logical TiKV slots.
-                    stream = Some(crate::tiforth_stream::linear::Builder::after_count(
+                    let count = CountHead::new(plan, quota.clone(), tasks, request_budget())?;
+                    stream = Some(Builder::after_count(
                         summary_slot_index,
-                        plan,
+                        count,
                         config.clone(),
-                        quota.clone(),
-                        stream
-                            .as_ref()
-                            .map_or(tasks, |builder| builder.input_tasks()),
-                        request_budget(),
-                    ));
+                    )?);
                     direct_stage = true;
                     executor
                 } else {
+                    let new = stream.is_none();
                     let grouped = match aggregate_quota.zip(statement.as_ref()) {
-                        Some((quota, settings)) => {
-                            crate::tiforth_count::BlockingPlan::bind_aggregate(
-                                crate::tiforth_count::AggregateKind::Hash,
+                        Some((quota, statement)) => stream
+                            .get_or_insert_with(|| {
+                                Builder::new(executor.schema(), config.clone(), quota.host(), tasks)
+                            })
+                            .aggregate(
+                                AggregateKind::Hash,
+                                (summary_slot_index, stage_tp, ed.get_executor_id()),
                                 aggregation,
-                                stream
-                                    .as_ref()
-                                    .map_or_else(|| executor.schema(), |builder| builder.schema()),
-                                config.clone(),
-                                settings,
-                                quota.clone(),
-                                stream
-                                    .as_ref()
-                                    .map_or(tasks, |builder| builder.input_tasks()),
-                                ed.get_executor_id(),
+                                statement,
+                                quota,
                                 request_budget(),
-                            )?
-                        }
+                            )?,
                         None => Binding::Native("switch_off".into()),
                     };
                     match grouped {
-                        Binding::Bound(plan) => {
+                        Binding::Bound(()) => {
                             engine = Engine::Tiforth;
                             EXECUTOR_COUNT_METRICS.batch_tiforth_hash_agg.inc();
                             #[cfg(feature = "testexport")]
@@ -1177,18 +985,11 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                             {
                                 watch.lock().unwrap().opens.push("hash_agg".into());
                             }
-                            stream = Some(crate::tiforth_stream::linear::Builder::after_blocker(
-                                summary_slot_index,
-                                stage_tp,
-                                plan,
-                                ed.get_executor_id(),
-                                stream.take(),
-                            ));
                             direct_stage = true;
                             executor
                         }
                         Binding::Native(reason) => {
-                            if let Some(child) = stream.take() {
+                            if let Some(child) = stream.take().filter(|_| !new) {
                                 executor = child.finish_dag(executor, chain.as_mut(), &routes)?;
                             }
                             engine = Engine::Native(reason);
@@ -1254,12 +1055,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                 if ordinary && statement.is_some() {
                     let quota = expression_quota.expect("a bound limit has memory");
                     let builder = stream.get_or_insert_with(|| {
-                        crate::tiforth_stream::linear::Builder::new(
-                            executor.schema(),
-                            config.clone(),
-                            quota.host(),
-                            tasks,
-                        )
+                        Builder::new(executor.schema(), config.clone(), quota.host(), tasks)
                     });
                     builder.limit(
                         summary_slot_index,
@@ -1334,28 +1130,27 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
             ExecType::TypeTopN => {
                 EXECUTOR_COUNT_METRICS.batch_top_n.inc();
 
+                let new = stream.is_none();
                 let plan = match aggregate_quota.zip(statement.as_ref()) {
-                    Some((quota, settings)) if ed.get_top_n().get_partition_by().is_empty() => {
-                        crate::tiforth_count::BlockingPlan::bind_top_n(
-                            ed.get_top_n(),
-                            stream
-                                .as_ref()
-                                .map_or_else(|| executor.schema(), |builder| builder.schema()),
-                            config.clone(),
-                            settings,
-                            quota.clone(),
-                            stream
-                                .as_ref()
-                                .map_or(tasks, |builder| builder.input_tasks()),
-                            ed.get_executor_id(),
-                            request_budget(),
-                        )?
+                    Some((quota, statement)) if ed.get_top_n().get_partition_by().is_empty() => {
+                        stream
+                            .get_or_insert_with(|| {
+                                Builder::new(executor.schema(), config.clone(), quota.host(), tasks)
+                            })
+                            .top_n(
+                                summary_slot_index,
+                                ed.get_executor_id(),
+                                ed.get_top_n(),
+                                statement,
+                                quota,
+                                request_budget(),
+                            )?
                     }
                     Some(_) => Binding::Native("K26".into()),
                     None => Binding::Native("K26".into()),
                 };
                 match plan {
-                    Binding::Bound(plan) => {
+                    Binding::Bound(()) => {
                         engine = Engine::Tiforth;
                         #[cfg(feature = "testexport")]
                         if let Some(watch) =
@@ -1363,18 +1158,11 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                         {
                             watch.lock().unwrap().opens.push("top_n".into());
                         }
-                        stream = Some(crate::tiforth_stream::linear::Builder::after_blocker(
-                            summary_slot_index,
-                            stage_tp,
-                            plan,
-                            ed.get_executor_id(),
-                            stream.take(),
-                        ));
                         direct_stage = true;
                         executor
                     }
                     Binding::Native(reason) => {
-                        if let Some(child) = stream.take() {
+                        if let Some(child) = stream.take().filter(|_| !new) {
                             executor = child.finish_dag(executor, chain.as_mut(), &routes)?;
                         }
                         engine = Engine::Native(reason);

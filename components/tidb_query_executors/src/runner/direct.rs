@@ -451,8 +451,8 @@ fn projection_reads_integers_from_row_format() {
     assert_eq!(watch.grants(GATHER), 0);
 }
 
-/// A TiForth Selection below the Projection reads the same decoded columns;
-/// only the visit list changes when survivors reach the Projection.
+/// A TiForth Selection below the Projection shares the columns it decoded:
+/// each one is decoded once per scan page, also the one both of them read.
 #[test]
 fn selection_and_projection_share_decoded_columns() {
     let fields = fields();
@@ -477,23 +477,28 @@ fn selection_and_projection_share_decoded_columns() {
     let output = crate::tiforth_projection_test::observe(output_id);
     let (rows, watch) = both(request, width, false);
     assert!(!rows.is_empty() && rows.len() < ROWS as usize);
-    assert!(watch.grants(DIRECT) > 0);
-    assert_eq!(watch.grants(GATHER), 0);
-    // Column 1 is the filter's sole input. Every output page that read
-    // it must reference the same allocation, even on sparse batches.
-    // Weak pointers keep the allocation identities distinct after close
-    // without retaining any buffers against the statement quota.
+    let mut plain = dag(
+        vec![scan(&fields), project(evaluated_columns(&fields))],
+        (0..width as u32).collect(),
+    );
+    plain.mut_executors()[1].set_executor_id("direct plain output".into());
+    let (_, plain) = both(plain, width, false);
     let filter = filter.trace.lock().unwrap();
     let output = output.trace.lock().unwrap();
-    assert!(!output.stage_inputs.is_empty());
-    for columns in &output.stage_inputs {
-        assert!(
-            filter
-                .stage_inputs
-                .iter()
-                .any(|page| page[0].ptr_eq(&columns[1]))
-        );
-    }
+    // The filter decodes its column of every page; the Projection the others
+    // of a page with survivors.
+    let (pages, kept) = (filter.stage_inputs.len(), output.stage_inputs.len());
+    assert!(0 < kept && kept < pages);
+    let columns = plain.grants(DIRECT) / pages;
+    assert!(columns > 1);
+    assert_eq!(watch.grants(DIRECT), pages + kept * (columns - 1));
+    assert!(filter.stage_inputs.iter().all(|page| page.len() == 1));
+    assert!(
+        output
+            .stage_inputs
+            .iter()
+            .all(|page| page.len() == width - 1)
+    );
     assert_eq!(watch.grants(DATUM_VALUES), 0);
 }
 

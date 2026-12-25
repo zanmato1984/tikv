@@ -10,18 +10,18 @@ use super::*;
 
 #[derive(Debug, Default)]
 pub(crate) struct Probe {
-    pub calls: Vec<(usize, String, Weak<dyn PipeOperator<TiForthTypes>>)>,
+    pub calls: Vec<(usize, String, Weak<dyn PipeOperator<Types>>)>,
 }
 
 pub(crate) type Watch = Arc<Mutex<Probe>>;
 
-struct Observed(SharedPipeOp<TiForthTypes>, Watch);
+struct Observed(SharedPipeOp<Types>, Watch);
 
-impl PipeOperator<TiForthTypes> for Observed {
+impl PipeOperator<Types> for Observed {
     fn name(&self) -> &str {
         self.0.name()
     }
-    fn pipe(&self, ctx: &Context, task: usize, input: Option<Batch>) -> Output {
+    fn pipe(&self, ctx: &TaskContext<Types>, task: usize, input: Option<Batch>) -> Output {
         self.1
             .lock()
             .unwrap()
@@ -32,21 +32,21 @@ impl PipeOperator<TiForthTypes> for Observed {
     fn has_drain(&self) -> bool {
         self.0.has_drain()
     }
-    fn drain(&self, ctx: &Context, task: usize) -> Output {
+    fn drain(&self, ctx: &TaskContext<Types>, task: usize) -> Output {
         self.0.drain(ctx, task)
     }
-    fn implicit_source(&self) -> Option<SharedSourceOp<TiForthTypes>> {
+    fn implicit_source(&self) -> Option<SharedSourceOp<Types>> {
         self.0.implicit_source()
     }
 }
 
 pub(super) fn observe(
-    pipes: Vec<SharedPipeOp<TiForthTypes>>,
+    pipes: Vec<SharedPipeOp<Types>>,
     watch: &Option<Watch>,
-) -> Vec<SharedPipeOp<TiForthTypes>> {
+) -> Vec<SharedPipeOp<Types>> {
     let Some(watch) = watch else { return pipes };
     pipes
         .into_iter()
-        .map(|pipe| Arc::new(Observed(pipe, watch.clone())) as SharedPipeOp<TiForthTypes>)
+        .map(|pipe| Arc::new(Observed(pipe, watch.clone())) as SharedPipeOp<Types>)
         .collect()
 }

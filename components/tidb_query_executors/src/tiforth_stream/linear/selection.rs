@@ -339,25 +339,24 @@ fn invalid_second_condition_declines_the_complete_request() {
         let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
         let mut candidate = Builder::new(
             &fields,
-            config.clone(),
+            config,
             crate::tiforth_memory::host_memory(quota.clone()),
             NonZeroUsize::MIN,
         );
-        let accepted = matches!(
-            candidate.selection(
-                0,
-                "",
-                spec,
-                config,
-                &crate::tiforth_resolved::RequestStatement::new(settings),
-            ),
-            Ok(Binding::Bound(()))
+        let bound = candidate.selection(
+            0,
+            "",
+            spec,
+            &crate::tiforth_resolved::RequestStatement::new(settings),
         );
-        if !accepted {
-            assert!(candidate.nodes.is_empty());
-            assert!(candidate.stages.is_empty());
+        if matches!(bound, Ok(Binding::Bound(()))) {
+            return true;
         }
-        accepted
+        assert!(candidate.nodes.is_empty());
+        assert!(candidate.steps.is_empty());
+        // An error fails the request; after a refusal the builder goes on.
+        assert_eq!(candidate.mark(), if bound.is_ok() { 0 } else { 2 });
+        false
     };
     let good = pair_binding([2, 3]);
     assert!(accepts(&good));
@@ -430,18 +429,22 @@ fn nonnull_pair_binds_original_and_evaluates_a_physical_null_in_tiforth() {
     );
     src.schema[2].set_flag(FieldTypeFlag::NOT_NULL.bits());
     let quota = Arc::new(MemoryQuota::new(64 << 20));
-    let mut selected = select(
+    let plan = selection_for_test(
         &desc,
-        src,
+        src.schema(),
         quota.clone(),
         Arc::new(EvalConfig::default()),
         "nonnull-wire",
         NonZeroUsize::MIN,
     )
     .unwrap();
-    assert!(!selected.input.field(2).is_nullable());
-    assert_eq!(selected.nodes.len(), 1);
-    assert_eq!(selected.nodes[0].typed.len(), 2);
+    assert_eq!(plan.nodes.len(), 1);
+    let input = &plan.segments[0].input;
+    let nonnull = input.columns.iter().position(|column| column.slot == 2);
+    assert!(!input.arrow[nonnull.unwrap()].is_nullable());
+    let mut selected = plan
+        .finish(src, None, &crate::runner::routes::Routes::new(true, None))
+        .unwrap();
     let result = block_on(selected.next_batch(32));
     assert_eq!(result.logical_rows, [1]);
     assert_eq!(result.is_drained.unwrap(), BatchExecIsDrain::Drain);
@@ -607,10 +610,7 @@ fn one_task_resumes_for_real_pages_and_continues_the_same_second_input() {
             );
         }
         let trace = observation.trace.lock().unwrap();
-        assert_eq!(
-            trace.selection_fragments,
-            [(1, vec!["selection".into(), "selection".into()])]
-        );
+        assert_eq!(trace.selection_fragments, [(1, vec!["selection".into()])]);
         assert_eq!(trace.ordered_inputs, [(4, 4), (2, 2)]);
         assert_eq!(trace.pipe_inputs, 2);
         // A page's survivors leave in one offer (#187): no continuation.
@@ -625,7 +625,7 @@ fn one_task_resumes_for_real_pages_and_continues_the_same_second_input() {
 
 #[cfg(feature = "testexport")]
 #[test]
-fn two_bp_tasks_share_the_complete_bound_selection_and_both_compiled_functions() {
+fn two_bp_tasks_share_the_complete_bound_selection() {
     use crate::tiforth_projection_test::observe;
     let one = &[8, 2][..];
     let two = &[8, 4][..];
@@ -644,9 +644,6 @@ fn two_bp_tasks_share_the_complete_bound_selection_and_both_compiled_functions()
     }
     batches.last_mut().unwrap().is_drained = Ok(BatchExecIsDrain::Drain);
     let source = MockExecutor::new(vec![FieldTypeTp::LongLong.into(); 4], batches);
-    // Two parallel pipes each admit a continuation slot per task
-    // (expression_program/parked.rs). Run under the normal host quota,
-    // then separately exercise the 4 KiB budget of the old single pipe.
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let id = "two-task-binding";
     let observation = observe(id);
@@ -661,15 +658,11 @@ fn two_bp_tasks_share_the_complete_bound_selection_and_both_compiled_functions()
         NonZeroUsize::new(2).unwrap(),
     )
     .unwrap();
-    assert_eq!(plan.stages.len(), 2);
     assert_eq!(plan.nodes.len(), 1);
     // One bind per condition and one attempt for the whole descriptor.
     // Neither constructing the task group nor feeding the two lanes binds again.
     let binds = observation.trace.lock().unwrap().bind_attempts;
-    assert_eq!(binds, plan.stages.len() + 1);
-    let a = Arc::downgrade(&plan.stages[0]);
-    let b = Arc::downgrade(&plan.stages[1]);
-    assert!(!a.ptr_eq(&b));
+    assert_eq!(binds, 3);
     let mut selected = plan
         .finish(
             source,
@@ -686,25 +679,20 @@ fn two_bp_tasks_share_the_complete_bound_selection_and_both_compiled_functions()
     assert_eq!(trace.pipe_inputs, 2);
     assert_eq!(trace.continuations, 0);
     assert_eq!(trace.bind_attempts, binds);
-    assert_eq!(
-        trace.selection_fragments,
-        [(2, vec!["selection".into(), "selection".into()])]
-    );
+    assert_eq!(trace.selection_fragments, [(2, vec!["selection".into()])]);
     let probe = watch.lock().unwrap();
-    for lane in [0, 1] {
-        let calls: Vec<_> = probe.calls.iter().filter(|c| c.0 == lane).collect();
-        assert_eq!(calls.len(), 2);
-        assert!(calls[0].2.ptr_eq(&a));
-        assert!(calls[1].2.ptr_eq(&b));
-    }
+    let lanes: Vec<_> = probe.calls.iter().map(|call| call.0).collect();
+    assert_eq!(lanes, [0, 1]);
+    let pipe = probe.calls[0].2.clone();
+    assert!(probe.calls[1].2.ptr_eq(&pipe));
     drop(probe);
     drop(trace);
     drop(selected);
-    assert!(a.upgrade().is_none() && b.upgrade().is_none());
+    assert!(pipe.upgrade().is_none());
     assert_eq!(quota.in_use(), 0);
 
+    // Two tasks also fit the 4 KiB budget of one.
     let quota = Arc::new(MemoryQuota::new(4096));
-    let watch = crate::tiforth_count_test::observe_first_page(&quota);
     let src = raw_source(
         [&[one; 3], &[two; 3], &[one, two, one], &[two; 3]],
         &[2, 1, 0, 2],
@@ -720,21 +708,8 @@ fn two_bp_tasks_share_the_complete_bound_selection_and_both_compiled_functions()
     )
     .unwrap();
     let result = block_on(op.next_batch(64));
-    assert!(result.logical_rows.is_empty());
-    assert!(
-        result
-            .is_drained
-            .unwrap_err()
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("denied")
-    );
-    let denied = watch.denial().unwrap();
-    assert_eq!(
-        denied.site,
-        ::tiforth_memory::SiteId::engine(::tiforth_memory::EngineSpace::Core, 0x490e)
-    );
-    assert!(denied.in_use + denied.layout.charge() > quota.capacity());
+    assert_eq!(result.logical_rows, [2, 0, 2]);
+    assert_eq!(result.is_drained.unwrap(), BatchExecIsDrain::Drain);
     drop(op);
     assert_eq!(quota.in_use(), 0);
 }
@@ -1115,7 +1090,6 @@ fn nonnull_pages_keep_their_validity_binding_across_survivor_runs() {
         NonZeroUsize::MIN,
     )
     .unwrap();
-    let declared = selected.input.clone();
     for rows in &expected {
         let result = block_on(selected.next_batch(32));
         assert_eq!(&result.logical_rows, rows);
@@ -1129,13 +1103,12 @@ fn nonnull_pages_keep_their_validity_binding_across_survivor_runs() {
     assert_eq!(trace.pipe_inputs, 3);
     // Each page's survivors leave in one offer (#187): nothing parks.
     assert_eq!(trace.continuations, 0);
-    // The binding changes exactly at the page boundaries: A and C use the
-    // declared layout and program, B the lazily adapted one.
-    assert_eq!(trace.input_layouts.len(), 3);
-    assert_eq!(trace.input_layouts[0], (0, declared.clone()));
-    assert_eq!(trace.input_layouts[2], (0, declared.clone()));
-    let (lane, relaxed) = &trace.input_layouts[1];
-    assert_eq!(*lane, 0);
+    // The binding changes exactly at the page boundaries: A and C have the
+    // declared layout, B the adapted one.
+    let [(0, declared), (0, relaxed), (0, last)] = &trace.input_layouts[..] else {
+        panic!("{:?}", trace.input_layouts);
+    };
+    assert_eq!(declared, last);
     assert_eq!(declared.fields().len(), 2);
     assert!(declared.fields().iter().all(|f| !f.is_nullable()));
     assert!(relaxed.field(0).is_nullable());
@@ -1313,13 +1286,9 @@ fn a_nested_first_predicate_preserves_the_valid_prefix() {
         )
         .unwrap()
         .unwrap();
-        let fields = BoundInputs::fields(&inputs.logical);
-        let logical = inputs.logical_schema(&fields).unwrap();
         let predicate = &inputs.bound[0];
         assert_eq!(predicate.may_report(), nested);
         assert_eq!(predicate.result_type().sql_type.kind, SqlKind::Boolean);
-        // Both trees can be compiled by a general Selection.
-        SelectionPlan::compile_local(std::slice::from_ref(predicate), logical).unwrap();
         let mut desc = Selection::default();
         desc.set_conditions(vec![comparison].into());
         let src = MockExecutor::new(

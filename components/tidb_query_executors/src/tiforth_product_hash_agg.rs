@@ -33,7 +33,6 @@ pub(crate) enum Error {
     Operator(AggregateError),
     Expression(ProgramError),
     Ordering(OrderingError),
-    Protocol(&'static str),
     /// An operator output broke the BP protocol
     /// (`PipelineTypes::protocol_error`).
     ProtocolViolation(String),
@@ -50,12 +49,17 @@ impl std::fmt::Display for Error {
             Self::Operator(error) => error.fmt(f),
             Self::Expression(error) => error.fmt(f),
             Self::Ordering(error) => error.fmt(f),
-            Self::Protocol(error) => f.write_str(error),
             Self::ProtocolViolation(message) => {
                 write!(f, "operator protocol violation: {message}")
             }
             Self::Run(error) => error.fmt(f),
         }
+    }
+}
+
+impl From<arrow_schema::ArrowError> for Error {
+    fn from(error: arrow_schema::ArrowError) -> Self {
+        Self::Stream(error)
     }
 }
 

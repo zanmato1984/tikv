@@ -143,8 +143,9 @@ pub(crate) struct Part {
 }
 
 /// The claimed columns of one scan page. A variable-width column whose
-/// bytes overflow Arrow's i32 offsets splits the page into several Arrow
-/// pages (`parts`) over consecutive rows.
+/// bytes can overflow Arrow's i32 offsets divides the page, for all of its
+/// columns, into several Arrow pages (`parts`) over consecutive rows. The
+/// scan divides it once, from the cells it staged.
 pub(crate) struct DirectPage {
     pub(crate) demand: Option<crate::tiforth_scan::Demand>,
     rows: usize,
@@ -161,7 +162,7 @@ pub(crate) struct DirectPage {
 impl DirectPage {
     pub(crate) fn new(
         rows: usize,
-        parts: Vec<Part>,
+        parts: impl Into<SmallVec<[Part; 1]>>,
         stored: Arc<[Option<Arc<Staged>>]>,
         classes: Arc<[Option<Arc<[u8]>>]>,
         claims: Arc<Claims>,
@@ -195,61 +196,42 @@ impl DirectPage {
         }
     }
 
-    /// A newly decoded variable column can add page boundaries. Intersect
-    /// them with existing slices, never copying an already-imported buffer.
+    /// Decode the column of `slot` for the `active` rows, in each Arrow page
+    /// that holds some of them and has not decoded it yet.
     pub(crate) fn activate(
         &mut self,
         slot: usize,
         active: &[usize],
         ctx: &mut tidb_query_datatype::expr::EvalContext,
     ) -> Result<()> {
-        if self.has(slot) {
-            return Ok(());
-        }
         let Some(demand) = &mut self.demand else {
             return Ok(());
         };
-        let Some(column) = demand.activate(slot, active, ctx)? else {
-            return Ok(());
-        };
-        if column.classes.is_some() {
-            Arc::make_mut(&mut self.classes)[slot] = column.classes;
-        }
-        if let [(_, array)] = column.parts.as_slice() {
-            for target in &mut self.parts {
-                target.columns[slot] = Some(if target.len == self.rows {
-                    array.clone()
-                } else {
-                    array.slice(target.start, target.len)
+        for part in &mut self.parts {
+            let range = part.start..part.start + part.len;
+            let mut rows = active.iter().copied().filter(|row| range.contains(row));
+            let mut rows = rows.by_ref().peekable();
+            if part.columns[slot].is_some() || rows.peek().is_none() {
+                continue;
+            }
+            let Some(column) = demand.activate(slot, rows, (part.start, part.len), ctx)? else {
+                return Ok(());
+            };
+            if let Some(classes) = column.classes {
+                let decoded = &mut Arc::make_mut(&mut self.classes)[slot];
+                *decoded = Some(match decoded.take() {
+                    None => classes,
+                    Some(before) => {
+                        let (_, classes) = classes.split_at(part.start);
+                        before.iter().chain(classes).copied().collect()
+                    }
                 });
             }
-            return Ok(());
-        }
-        let mut parts = SmallVec::new();
-        let mut start = 0;
-        let mut slices = column.parts.into_iter();
-        let (mut base, mut next) = slices.next().expect("decoded column");
-        while start < self.rows {
-            let previous = self.part_of(start).expect("existing page");
-            if start == base + next.len() {
-                (base, next) = slices.next().expect("remaining decoded rows");
+            for (start, array) in column.parts {
+                debug_assert_eq!((part.start, part.len), (start, array.len()));
+                part.columns[slot] = Some(array);
             }
-            let end = (previous.start + previous.len).min(base + next.len());
-            let len = end - start;
-            let mut columns: Vec<_> = previous
-                .columns
-                .iter()
-                .map(|c| c.as_ref().map(|c| c.slice(start - previous.start, len)))
-                .collect();
-            columns[slot] = Some(next.slice(start - base, len));
-            parts.push(Part {
-                start,
-                len,
-                columns,
-            });
-            start = end;
         }
-        self.parts = parts;
         Ok(())
     }
 
@@ -257,11 +239,12 @@ impl DirectPage {
         self.rows
     }
 
-    /// Whether `slot` is decoded: a reader takes it from this page.
+    /// Whether `slot` is decoded for the rows activated: a reader takes it
+    /// from this page.
     pub fn has(&self, slot: usize) -> bool {
         self.parts
-            .first()
-            .is_some_and(|part| matches!(part.columns.get(slot), Some(Some(_))))
+            .iter()
+            .any(|part| matches!(part.columns.get(slot), Some(Some(_))))
     }
 
     /// The decoded column of `slot`, when the page is one Arrow page.
@@ -277,7 +260,14 @@ impl DirectPage {
         self.parts.len() > 1
     }
 
+    /// The row after the Arrow page that holds `row`.
+    pub(crate) fn part_end(&self, row: usize) -> usize {
+        self.part_of(row)
+            .map_or(self.rows, |part| part.start + part.len)
+    }
+
     /// The Arrow pages, as (first row, rows).
+    #[cfg(test)]
     pub fn ranges(&self) -> Vec<(usize, usize)> {
         self.parts
             .iter()
@@ -346,14 +336,8 @@ impl DirectPage {
         let parts = self
             .parts
             .iter()
-            .map(|part| match part.columns.get(slot) {
-                Some(Some(column)) => Ok((part.start, column)),
-                _ => Err(other_err!(
-                    "TiForth scan input: column {} is not decoded",
-                    slot
-                )),
-            })
-            .collect::<Result<SmallVec<[(usize, &ArrayRef); 1]>>>()?;
+            .filter_map(|part| Some((part.start, part.columns.get(slot)?.as_ref()?)))
+            .collect::<SmallVec<[(usize, &ArrayRef); 1]>>();
         if let [(_, array)] = parts.as_slice() {
             let identity =
                 rows.len() == array.len() && rows.iter().enumerate().all(|(i, &row)| i == row);

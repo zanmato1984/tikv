@@ -158,11 +158,11 @@ fn two_tasks_share_the_bound_scan_pipeline() {
     assert_eq!(trace.selection_fragments[0].0, 2);
     assert_eq!(
         trace.selection_fragments[0].1,
-        ["selection", "projection", "limit"],
+        ["selection and projection", "limit"],
         "the table DAG must share one compiled pipeline",
     );
     assert_eq!(tasks, [0, 1, 0, 1]);
-    for name in ["selection", "projection", "limit"] {
+    for name in ["selection and projection", "limit"] {
         let mut calls = observed.calls.iter().filter(|(_, op, _)| op == name);
         let (first, _, shared) = calls.next().unwrap();
         let mut both = false;
@@ -245,7 +245,7 @@ fn a_sparse_index_resumes_after_the_scanned_batch_in_both_directions() {
     for (width, pipes) in fragments {
         assert_eq!(
             pipes,
-            &["selection", "projection", "limit"][..width - 1],
+            &["selection and projection", "limit"][..width - 2],
             "one compiled pipeline per resumed index request",
         );
     }

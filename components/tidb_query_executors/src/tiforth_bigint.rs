@@ -40,11 +40,6 @@ pub(crate) fn column_offset(expr: &Expr) -> Option<usize> {
     usize::try_from(expr.get_val().read_i64().ok()?).ok()
 }
 
-pub(crate) fn column_slot(expr: &Expr, input: &[FieldType]) -> Option<usize> {
-    let slot = column_offset(expr)?;
-    (integer_type(input.get(slot)?)? == integer_type(expr.get_field_type())?).then_some(slot)
-}
-
 /// The Arrow schema of an input page built from `arrays`, relaxing only the
 /// NOT NULL fields that hold a stored NULL.
 pub(crate) fn observed_schema(declared: &Arc<Schema>, arrays: &[ArrayRef]) -> Arc<Schema> {
@@ -143,7 +138,7 @@ mod tests {
     use arrow_schema::DataType;
     use tidb_query_datatype::{
         codec::{
-            batch::{LazyBatchColumn, LazyBatchColumnVec},
+            batch::LazyBatchColumn,
             data_type::VectorValue,
             datum::{Datum, DatumEncoder},
         },
@@ -154,27 +149,19 @@ mod tests {
     use super::*;
 
     fn input(
-        column: LazyBatchColumn,
+        mut column: LazyBatchColumn,
         rows: &[usize],
         field: &Field,
         memory: &tiforth_memory::HostMemory,
     ) -> ArrayRef {
         use crate::tiforth_projection::resolved::SourceColumns;
-        let mut reader = SourceColumns {
-            slots: vec![0],
-            native: vec![
-                match field.data_type() {
-                    DataType::Int64 => FieldTypeTp::LongLong,
-                    _ => FieldTypeTp::Long,
-                }
-                .into(),
-            ],
-            context: EvalContext::default(),
+        let native = match field.data_type() {
+            DataType::Int64 => FieldTypeTp::LongLong,
+            _ => FieldTypeTp::Long,
         };
-        let mut columns = LazyBatchColumnVec::from(vec![column]);
-        let schema = Schema::new(vec![field.clone()]);
+        let mut reader = SourceColumns::new([native.into()].into(), Arc::default());
         reader
-            .array(0, &mut columns, rows, &schema, memory, None)
+            .array(0, field, &mut column, rows, memory, None)
             .unwrap()
     }
 
