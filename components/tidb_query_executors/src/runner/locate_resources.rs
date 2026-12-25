@@ -27,9 +27,10 @@ fn dual_locate_refunds_first_input_when_second_is_denied() {
     let rows = case.input.len();
 
     // Phase A admits each claimed column at its first cell
-    // (`tiforth_scan::Staged::reserve_page`): tags (1 B) and words (8 B) per
-    // row for the MEDIUMINT start, whose v1 datums fit in the word; tags,
-    // ends (8 B) and the 11 B estimate per row for each VARBINARY.
+    // (`tiforth_scan::Staged::reserve_page`): one block of tags (1 B) and
+    // words (8 B) per row for the MEDIUMINT start, whose v1 datums fit in the
+    // word; one of tags and ends (8 B) and the 11 B estimate per row for each
+    // VARBINARY.
     // The scan's own choice of layout for each column.
     let words: Vec<bool> = scan_fields(&case.dag)
         .iter()
@@ -134,7 +135,7 @@ fn dual_locate_refunds_first_input_when_second_is_denied() {
             memory.grants(crate::tiforth_scan::STAGING),
             words
                 .iter()
-                .map(|&word| if word { 2 } else { 3 })
+                .map(|&word| if word { 1 } else { 2 })
                 .sum::<usize>()
         );
         assert_eq!(memory.grants(crate::tiforth_scan::OFFSETS), 1);

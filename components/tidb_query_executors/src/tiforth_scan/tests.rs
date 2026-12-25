@@ -1193,9 +1193,9 @@ fn decoded(native: &FieldType, config: &Arc<EvalConfig>) -> ScanTarget {
 }
 
 /// TS-1: a page admits each claimed column's buffers once, at its first
-/// cell: the tags and words of a word column, the tags, ends and native's
-/// estimate of the bytes of a variable one. A later page of no more rows
-/// admits nothing; a larger one admits its buffers once more. A word
+/// cell: one block of tags and words for a word column, one of tags and ends
+/// and native's estimate of the bytes for a variable one. A later page of no
+/// more rows admits nothing; a larger one admits its buffers once more. A word
 /// column's arena is admitted once, at the first datum a word cannot hold;
 /// variable bytes grow only where a `Vec` of native's estimate would.
 #[test]
@@ -1209,22 +1209,22 @@ fn a_page_admits_each_column_once() {
         let (handle, mut sink) = sink_of(decoded(&native, &config), memory);
         let cells = word_cells(&mut ctx, C);
         stage(&mut sink, C, &cells).unwrap();
-        assert_eq!(host.staging(), [C, 8 * C]);
+        assert_eq!(host.staging(), [9 * C]);
         recycle(&handle, &mut sink, C, &mut ctx);
         stage(&mut sink, C, &cells).unwrap();
-        assert_eq!(host.staging(), [C, 8 * C]);
+        assert_eq!(host.staging(), [9 * C]);
         recycle(&handle, &mut sink, C, &mut ctx);
         let cells = word_cells(&mut ctx, 2 * C);
         stage(&mut sink, 2 * C, &cells).unwrap();
-        assert_eq!(host.staging(), [C, 8 * C, 2 * C, 16 * C]);
-        assert_eq!(staged_of(&sink).ends.capacity(), 0);
+        assert_eq!(host.staging(), [9 * C, 18 * C]);
+        assert_eq!(staged_of(&sink).bytes.capacity(), 0);
     }
 
-    // v1 datums a word holds: two admissions, and no arena.
+    // v1 datums a word holds: one admission, and no arena.
     let (host, memory) = CountingHost::new(usize::MAX / 2);
     let (_handle, mut sink) = sink_of(decoded(&bigint(), &config), memory);
     stage(&mut sink, C, &small_datums(&mut ctx, C)).unwrap();
-    assert_eq!(host.staging(), [C, 8 * C]);
+    assert_eq!(host.staging(), [9 * C]);
     assert_eq!(staged_of(&sink).bytes.capacity(), 0);
 
     // A 9-byte datum (an INT-flag key, a v1 DATETIME) adds the arena once,
@@ -1246,7 +1246,7 @@ fn a_page_admits_each_column_once() {
                 }
             }
             stage(&mut sink, C, &cells).unwrap();
-            assert_eq!(host.staging(), [C, 8 * C, 11 * C], "{every}");
+            assert_eq!(host.staging(), [9 * C, 11 * C], "{every}");
         }
     }
 
@@ -1260,14 +1260,14 @@ fn a_page_admits_each_column_once() {
             .map(|i| Cell::V2(vec![b'a' + (i % 26) as u8; len]))
             .collect();
         stage(&mut sink, C, &cells).unwrap();
-        let mut expected = vec![C, 8 * C, 11 * C];
+        let mut expected = vec![9 * C, 11 * C];
         expected.extend(
             vec_growths(&cells, 11 * C)
                 .into_iter()
                 .map(|(_, size)| size),
         );
         assert_eq!(host.staging(), expected, "{len}");
-        assert_eq!(expected.len() > 3, len > 11);
+        assert_eq!(expected.len() > 2, len > 11);
     }
 }
 
@@ -1778,7 +1778,7 @@ fn datums_across_the_word_boundary() {
         stage(&mut sink, cells.len(), &cells).unwrap();
         let staged = staged_of(&sink);
         let kinds: Vec<u8> = (0..cells.len())
-            .map(|row| staged.tags[row] & KIND)
+            .map(|row| staged.cells.tags()[row] & KIND)
             .collect();
         assert_eq!(
             kinds,
@@ -1838,12 +1838,12 @@ fn a_larger_page_reserves_exactly_its_capacity() {
     let mut ctx = EvalContext::new(config.clone());
     let varchar = field(FieldTypeTp::VarChar, 64, 0, FieldTypeFlag::empty());
     let long = key(&mut ctx, Datum::I64(-3));
-    // Tags, words and the arena of a word page; tags, ends and bytes of a
-    // variable page: 1, 8 and 11 bytes a row each.
+    // Tags with words and the arena of a word page; tags with ends and the
+    // bytes of a variable page: 9 and 11 bytes a row each.
     let admitted = |pages: &[usize]| -> Vec<usize> {
         pages
             .iter()
-            .flat_map(|&rows| [rows, 8 * rows, 11 * rows])
+            .flat_map(|&rows| [9 * rows, 11 * rows])
             .collect()
     };
     for (native, word) in [(bigint(), true), (varchar, false)] {
@@ -1866,7 +1866,7 @@ fn a_larger_page_reserves_exactly_its_capacity() {
             };
             stage(&mut sink, rows, &cells).unwrap();
             assert_eq!(host.staging(), admitted(&pages), "{word} {rows}");
-            assert_eq!(staged_of(&sink).tags.capacity(), capacity, "{word} {rows}");
+            assert_eq!(staged_of(&sink).cells.capacity, capacity, "{word} {rows}");
             recycle(&handle, &mut sink, rows, &mut ctx);
         }
     }
@@ -1893,10 +1893,14 @@ fn a_datum_past_the_short_reference() {
         stage(&mut sink, cells.len(), &cells).unwrap();
         let staged = staged_of(&sink);
         let kinds: Vec<u8> = (0..cells.len())
-            .map(|row| staged.tags[row] & KIND)
+            .map(|row| staged.cells.tags()[row] & KIND)
             .collect();
         assert_eq!(kinds, [INLINE, DATUM, INLINE], "{name}");
-        assert_eq!(u64::from_le_bytes(staged.words[1]) & LONG, LONG, "{name}");
+        assert_eq!(
+            u64::from_le_bytes(staged.cells.word(1)) & LONG,
+            LONG,
+            "{name}"
+        );
         assert_eq!(staged.bytes.len(), 8 + len, "{name}");
         assert!(matches!(staged.source(1), Source::Datum(d) if d == long.as_slice()));
         assert_eq!(staged.stored_len(1), len, "{name}");

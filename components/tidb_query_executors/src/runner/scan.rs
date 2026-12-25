@@ -1115,7 +1115,7 @@ fn staging_request(fields: &[FieldType]) -> DagRequest {
 fn scan_pages_admit_each_column_once() {
     let fields = staging_fields();
     let request = staging_request(&fields);
-    let per_page = 2 * 3 + 1 + 3;
+    let per_page = 3 + 1 + 2;
     // 32 rows fill the first batch; the next, empty, page admits nothing.
     let entries = staging_entries(&fields, C as i64, None, staging_value);
     let outcome = both(&request, &entries, table_range(), None);
@@ -1127,8 +1127,8 @@ fn scan_pages_admit_each_column_once() {
 }
 
 /// TR-2: a refused staging admission is one of a page's reservations: its
-/// tags, its words or ends, or its arena or bytes at 11 bytes a row, never
-/// a growth step. The request fails with 8001 and every grant comes back.
+/// tags with its words or ends at 9 bytes a row, or its arena or bytes at 11,
+/// never a growth step. The request fails with 8001 and every grant comes back.
 #[test]
 fn scan_quota_refusals_are_page_reservations() {
     let fields = staging_fields();
@@ -1154,11 +1154,11 @@ fn scan_quota_refusals_are_page_reservations() {
         let denial = grants.denial().expect("a refusal");
         if denial.site == STAGING {
             let size = denial.layout.layout().size();
-            assert!([C, 8 * C, 11 * C].contains(&size), "{capacity}: {size}");
+            assert!([9 * C, 11 * C].contains(&size), "{capacity}: {size}");
             sizes.insert(size);
         }
     }
-    assert_eq!(sizes.into_iter().collect::<Vec<_>>(), [C, 8 * C, 11 * C]);
+    assert_eq!(sizes.into_iter().collect::<Vec<_>>(), [9 * C, 11 * C]);
 }
 
 /// TR-3 (F3's precedence, both ways): row 5's TINYINT payload has an
@@ -1256,7 +1256,7 @@ fn page_reservation_refusal_precedes_a_later_scan_error() {
                     // A quota that admits the page keeps admitting it.
                     assert_eq!(first_scanned, None, "{capacity}");
                     if site == STAGING {
-                        assert!([C, 8 * C, 11 * C].contains(&size), "{capacity}: {size}");
+                        assert!([9 * C, 11 * C].contains(&size), "{capacity}: {size}");
                     }
                 }
             }
