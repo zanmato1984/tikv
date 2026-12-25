@@ -4495,14 +4495,14 @@ mod tests {
         assert!(claimed.sink.publish(pairs.len(), &mut ctx).is_none());
         let page = handle.take(pairs.len()).unwrap().unwrap();
         for (slot, field) in template.schema.iter().enumerate() {
-            let (stored, base) = page.stored(slot).expect("every column is claimed");
+            let stored = page.stored(slot).expect("every column is claimed");
             for row in 0..pairs.len() {
                 let mut expected = Vec::new();
                 native_columns[slot]
                     .encode(row, field, &mut ctx, &mut expected)
                     .unwrap();
                 let mut actual = Vec::new();
-                stored.write_datum(base + row, field, &mut actual).unwrap();
+                stored.write_datum(row, field, &mut actual).unwrap();
                 assert_eq!(actual, expected, "slot {slot} row {row}");
             }
         }

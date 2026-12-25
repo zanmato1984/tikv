@@ -13,8 +13,8 @@ testexport = []
 arrow-array = "=60.2.0"
 arrow-buffer = "=60.2.0"
 arrow-schema = "=60.2.0"
-broken-pipeline = { git = "https://github.com/zanmato1984/broken-pipeline-rs", rev = "061e559f884692b659a2539853acefb4359b06b8" }
-broken-pipeline-schedule = { git = "https://github.com/zanmato1984/broken-pipeline-rs", rev = "061e559f884692b659a2539853acefb4359b06b8" }
+broken-pipeline = { git = "https://github.com/zanmato1984/broken-pipeline-rs", rev = "44479ace5d5e44cdab6ce2aa371fe5a5a5ca0e32" }
+broken-pipeline-schedule = { git = "https://github.com/zanmato1984/broken-pipeline-rs", rev = "44479ace5d5e44cdab6ce2aa371fe5a5a5ca0e32" }
 # TiForth: the sibling checkout ../tiforth that tiforth/prepare.sh links.
 tiforth-operator = { path = "../../../tiforth/crates/tiforth-operator" }
 tiforth-functions = { path = "../../../tiforth/crates/tiforth-functions" }
