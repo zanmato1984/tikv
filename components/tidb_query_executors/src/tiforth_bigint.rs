@@ -5,7 +5,9 @@
 use std::sync::Arc;
 
 use arrow_array::ArrayRef;
-use arrow_schema::{Field, Schema};
+use arrow_schema::Field;
+#[cfg(feature = "testexport")]
+use arrow_schema::Schema;
 use codec::prelude::NumberDecoder;
 use tidb_query_common::Result;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
@@ -42,6 +44,7 @@ pub(crate) fn column_offset(expr: &Expr) -> Option<usize> {
 
 /// The Arrow schema of an input page built from `arrays`, relaxing only the
 /// NOT NULL fields that hold a stored NULL.
+#[cfg(feature = "testexport")]
 pub(crate) fn observed_schema(declared: &Arc<Schema>, arrays: &[ArrayRef]) -> Arc<Schema> {
     let relax = |field: &Field, array: &ArrayRef| !field.is_nullable() && array.null_count() != 0;
     if !declared

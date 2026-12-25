@@ -1019,6 +1019,7 @@ fn ordered_pair_checks_the_first_comparison_on_final_survivors() {
 // Raft #refine task #17: a page keeps the validity binding it started with.
 // Page B stores a NULL in NOT NULL `left` (so it is relaxed and binds the
 // physical program). Pages A and C use the declared schema.
+#[cfg(feature = "testexport")]
 fn validity_pages() -> Vec<[Vec<Option<i64>>; 4]> {
     let page = |left: Vec<Option<i64>>, right: Vec<Option<i64>>| {
         let rows = left.len();
@@ -1050,6 +1051,7 @@ fn nonnull_less() -> Selection {
 }
 
 /// Native TiKV Selection over the same pages, one result per page.
+#[cfg(feature = "testexport")]
 fn native_validity_rows() -> Vec<Vec<usize>> {
     let pages = validity_pages();
     let count = pages.len();

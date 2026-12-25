@@ -11,6 +11,7 @@ use tipb::Expr;
 #[allow(dead_code)]
 mod integer_fixture;
 use integer_fixture::{call, column, field, literal, project, scan, selection};
+
 use super::*;
 use crate::tiforth_construction_test::{self as ledger, Ledger};
 

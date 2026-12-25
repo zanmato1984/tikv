@@ -92,7 +92,7 @@ pub struct TiforthOptions {
 
 /// The task count the host-parity harness replays with: the environment
 /// variable `TIFORTH_TIKV_TASK_COUNT`, otherwise one task.
-#[cfg(test)]
+#[cfg(all(test, feature = "testexport"))]
 pub(crate) fn harness_task_count() -> NonZeroUsize {
     std::env::var("TIFORTH_TIKV_TASK_COUNT")
         .ok()

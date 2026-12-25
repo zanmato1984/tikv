@@ -39,7 +39,7 @@ use tipb::AggFunctionMode;
 use tipb::{Aggregation, Expr, ExprType, FieldType};
 
 use self::{
-    product::{Error as HashAggError, Types as HashAggTypes},
+    product::Types as HashAggTypes,
     run::{Run, Step},
 };
 use crate::{
@@ -244,10 +244,12 @@ impl<Src> CountExec<Src> {
         let CountHead {
             plan,
             aggregate,
+            #[cfg(feature = "testexport")]
             quota,
             input,
             tasks,
             budget,
+            ..
         } = head;
         let memory = compiled.memory;
         let declared = declared.unwrap_or_else(|| {
@@ -693,13 +695,12 @@ mod tests {
             assert!(deadline.check().is_err());
             assert!(matches!(next.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
         }
-        assert!(matches!(
-            exec.run().unwrap().turn(),
-            Err(HashAggError::Deadline(_))
-        ));
+        // The deadline ended the run, which released what it held. It has no
+        // result to give after that.
+        assert_eq!(quota.in_use(), 0);
+        assert!(exec.run().unwrap().turn().is_err());
         assert_eq!(exec.src.results.len(), 127);
         drop(exec);
-        assert_eq!(quota.in_use(), 0);
     }
 
     #[test]

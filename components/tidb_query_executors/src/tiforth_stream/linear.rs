@@ -65,12 +65,9 @@ use tipb::{ExecType, Expr, ExprType, FieldType, Selection};
 use watch::{Role as Watched, Watch};
 
 use super::*;
-#[cfg(feature = "testexport")]
-use crate::tiforth_projection_test::{Observer, lookup};
 use crate::{
     interface::*,
     runner::routes::Routes,
-    tiforth_bigint::observed_schema,
     tiforth_count::{BlockingExec, BlockingHead, CountExec, CountHead, host_output_schema},
     tiforth_direct::{DirectChain, DirectColumns, DirectPage},
     tiforth_projection::{
@@ -82,6 +79,11 @@ use crate::{
     },
     tiforth_resolved::RequestStatement,
     tiforth_wire::WriteBack,
+};
+#[cfg(feature = "testexport")]
+use crate::{
+    tiforth_bigint::observed_schema,
+    tiforth_projection_test::{Observer, lookup},
 };
 
 /// The executors that read one page.

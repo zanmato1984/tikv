@@ -28,7 +28,7 @@ use tidb_query_datatype::codec::{
 use tiforth_types::{DecimalIntermediateLayout, IntegerStorage, binary_json::JsonEncoding};
 use tipb::FieldType;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "testexport"))]
 use crate::interface::BatchExecutor;
 
 /// Whether an expression reads a slot that the preceding Projection of the
@@ -55,10 +55,10 @@ pub(crate) fn diagnostic(error: impl std::fmt::Display) -> Error {
 }
 
 /// A fragment of one Projection over the scan, for tests.
-#[cfg(test)]
+#[cfg(all(test, feature = "testexport"))]
 pub(crate) struct Plan(crate::tiforth_stream::linear::Builder);
 
-#[cfg(test)]
+#[cfg(all(test, feature = "testexport"))]
 impl Plan {
     pub(crate) fn bind_resolved(
         desc: &tipb::Projection,

@@ -2,6 +2,9 @@
 
 //! What tests observe of a running fragment. The stages run one after
 //! another on the thread that polls the request.
+#[cfg(test)]
+use arrow_array::{cast::AsArray, types::Int64Type};
+
 use super::*;
 use crate::tiforth_projection_test::Observer;
 
@@ -135,6 +138,13 @@ impl Watch {
                     .map(|column| column.get_buffer_memory_size())
                     .sum();
                 trace.projection_input = Some((schema(), batch.len(), bytes));
+                #[cfg(test)]
+                {
+                    trace.projection_values = columns
+                        .iter()
+                        .filter_map(|column| column.as_primitive_opt::<Int64Type>()?.iter().next())
+                        .collect();
+                }
             }
             _ => {}
         }

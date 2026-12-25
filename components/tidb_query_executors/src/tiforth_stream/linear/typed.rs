@@ -10,7 +10,9 @@ use tipb::ScalarFuncSig;
 use tipb_helper::ExprDefBuilder as Expr;
 
 use super::*;
-use crate::{BatchSelectionExecutor, util::mock_executor::MockExecutor};
+#[cfg(feature = "testexport")]
+use crate::BatchSelectionExecutor;
+use crate::util::mock_executor::MockExecutor;
 
 fn typed_nonnull(
     signature: ScalarFuncSig,

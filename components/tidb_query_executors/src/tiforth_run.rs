@@ -58,9 +58,11 @@ impl Run {
     /// another request.
     pub(crate) async fn next(&mut self) -> Result<Step> {
         loop {
-            self.budget.checkpoint().await?;
             return match self.turn().map_err(failure)? {
-                Turn::Yielded => continue,
+                Turn::Yielded => {
+                    self.budget.give_way().await;
+                    continue;
+                }
                 Turn::NeedsInput => Ok(Step::Input),
                 Turn::Output(page) => materialize(&page, &self.memory)
                     .map(|page| Step::Output(Some(page)))
@@ -72,10 +74,8 @@ impl Run {
 
     pub(super) fn turn(&mut self) -> std::result::Result<Turn, RunError> {
         let budget = &self.budget;
-        self.run.turn(|| {
-            budget.check().map_err(RunError::Deadline)?;
-            Ok(budget.in_slice())
-        })
+        self.run
+            .turn(|| budget.proceed().map_err(RunError::Deadline))
     }
 }
 

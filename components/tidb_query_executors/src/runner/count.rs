@@ -254,27 +254,16 @@ pub(super) fn run() -> Vec<Value> {
     // byte and one 8-byte word per row, 9 KiB, with every v1 datum (2 or 3
     // bytes) held in its word. That staging and the decoded page stay live
     // while the hash aggregation admits the page's groups. A new group
-    // (`Lane::consume_rows`) first pushes its key into HostWordIndex's u64
-    // buffer (0xa622), then appends a COUNT state and then a representative
-    // slot (GROUP_VALUES, 0xa624); each buffer doubles. At the 129th group
-    // the 32 KiB budget admits the key buffer's and the COUNT states' growth
-    // to 256, and refuses the representatives' growth from 128 to 256 slots
-    // of 16 bytes (an `Arc` and a row index).
-    //
-    // The pin holds in a narrow window. Let H be the quota left before the
-    // 129th group. The key buffer grows (2 080 B, then its old 1 056 B
-    // backing is released), the COUNT states grow alike, and the
-    // representatives' 4 128 B is refused: 3 104 <= H < 6 176. H was below
-    // 3 616 while the aggregation's three lists of row numbers were blocks of
-    // their own; one block of 32-bit numbers takes 2 116 B less for this
-    // page, so H is now in 5 220..5 732. A decrease of more than 444 B in
-    // what is live before the 129th group (the decoded page, the staging, the
-    // operator's state) can move the refusal past the representatives; an
-    // increase of more than 2 116 B can move it to the COUNT states (0xa626).
+    // (`Lane::admit_words`) pushes its key into HostWordIndex's u64 buffer
+    // (0xa622), which is where a BIGINT key's value stays, and then a COUNT
+    // state (0xa626); each buffer doubles. At the 257th group the 32 KiB
+    // budget admits the key buffer's growth to 512 and refuses the states'.
     // Multiple tasks build separate partial tables.
     if crate::runner::harness_task_count().get() == 1 {
-        assert_eq!(denied.site, tiforth_operator::hash_agg::GROUP_VALUES_SITE);
-        let next_charge = 256 * 16 + tiforth_functions::gather::OVERHEAD;
+        use ::tiforth_memory::{EngineSpace, SiteId};
+        let states = SiteId::engine(EngineSpace::Core, 0xa626);
+        assert_eq!(denied.site, states);
+        let next_charge = 512 * 8 + tiforth_functions::gather::OVERHEAD;
         assert_eq!(denied.layout.charge(), next_charge);
     }
     assert_eq!(denied.attempts, 1);

@@ -1209,7 +1209,7 @@ impl SourceColumns {
                 }
             } else if validity.is_none() {
                 // A stored NULL under a NOT NULL declaration keeps its
-                // validity bit; see tiforth_bigint::observed_schema.
+                // validity bit; the stage that reads it relaxes its field.
                 let mut map = BitmapLayout::try_new(rows.len(), 0)
                     .and_then(|l| l.try_allocate(memory, VALID))
                     .map_err(|e| diagnostic(format!("{e:?}")))?;
@@ -1284,7 +1284,7 @@ fn integer_input<T: IntegerWord>(
             }
         } else if validity.is_none() {
             // A stored NULL under a NOT NULL declaration keeps its
-            // validity bit; see tiforth_bigint::observed_schema.
+            // validity bit; the stage that reads it relaxes its field.
             let mut map = BitmapLayout::try_new(rows.len(), 0)
                 .and_then(|l| l.try_allocate(memory, VALID))
                 .map_err(|e| diagnostic(format!("{e:?}")))?;

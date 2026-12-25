@@ -277,7 +277,7 @@ pub(super) fn set_prefix(bitmap: &mut [u8], valid: usize) {
 
 /// Decode `limit` rows into one admitted buffer of `T`. The validity bitmap
 /// is admitted at the first NULL. A stored NULL under a NOT NULL declaration
-/// keeps its bit; the reader relaxes its field (`observed_schema`).
+/// keeps its bit; the stage that reads it relaxes its field.
 fn fixed<T: arrow_buffer::ArrowNativeType>(
     limit: usize,
     site: SiteId,

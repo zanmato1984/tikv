@@ -1033,15 +1033,12 @@ fn projection_imports_only_referenced_columns() {
         .collect();
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let expected = [
-        (vec![(1, 3)], vec!["col_1", "col_3"]),
-        (
-            vec![(0, 1), (2, 3)],
-            vec!["col_0", "col_1", "col_2", "col_3"],
-        ),
+        (vec![(1, 3)], vec![1, 3]),
+        (vec![(0, 1), (2, 3)], vec![0, 1, 2, 3]),
     ];
     let mut bytes = vec![];
-    for (pairs, names) in expected {
-        let id = format!("projection-referenced/{}", names.len());
+    for (pairs, read) in expected {
+        let id = format!("projection-referenced/{}", read.len());
         let exprs = pairs
             .iter()
             .map(|&(a, b)| call(LtInt, column(a, &fs), column(b, &fs)))
@@ -1086,11 +1083,14 @@ fn projection_imports_only_referenced_columns() {
         assert_eq!(records, 32, "{id}");
         let trace = watch.trace.lock().unwrap();
         assert_eq!(trace.opens, ["projection"], "{id}");
+        // Column `c` of the first row holds `c`.
+        let first_row: Vec<_> = read.iter().map(|&c| Some(c)).collect();
         let (schema, page_rows, page_bytes) = trace.projection_input.clone().expect("first page");
-        assert_eq!(schema.fields().len(), names.len(), "{id}");
+        assert_eq!(schema.fields().len(), read.len(), "{id}");
         assert_eq!(page_rows, 32, "{id}");
         // 32 BIGINT values per imported column, no validity bitmap.
-        assert_eq!(page_bytes, names.len() * 32 * 8, "{id}");
+        assert_eq!(page_bytes, read.len() * 32 * 8, "{id}");
+        assert_eq!(trace.projection_values, first_row, "{id}");
         bytes.push(page_bytes);
         drop(trace);
         drop(runner);

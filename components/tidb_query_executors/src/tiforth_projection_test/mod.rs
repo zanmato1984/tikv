@@ -68,6 +68,9 @@ pub struct Trace {
     /// The Arrow schema, rows and buffer bytes of the first input page the
     /// TiForth Projection imports.
     pub projection_input: Option<(arrow_schema::SchemaRef, usize, usize)>,
+    /// The first row of that page's BIGINT columns.
+    #[cfg(test)]
+    pub projection_values: Vec<Option<i64>>,
 }
 impl Trace {
     pub(crate) fn observe_projection(

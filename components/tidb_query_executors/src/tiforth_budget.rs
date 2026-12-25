@@ -26,46 +26,40 @@ struct Slice {
 
 #[derive(Clone, Default)]
 pub(crate) struct Budget {
-    deadline: Option<Deadline>,
+    /// The deadline on the clock that times a slice, so that one reading
+    /// answers for both.
+    ends: Option<Instant>,
     slice: Arc<Mutex<Slice>>,
 }
 
 impl Budget {
     pub(crate) fn new(deadline: Option<Deadline>) -> Self {
         Self {
-            deadline,
+            ends: deadline.map(|deadline| Instant::now() + deadline.remaining_duration()),
             ..Self::default()
         }
     }
 
-    pub(super) fn check(&self) -> Result<(), DeadlineError> {
-        if let Some(deadline) = self.deadline {
-            deadline.check()?;
+    /// Whether the worker may go on before it looks at other requests. An
+    /// error once the request is past its deadline.
+    pub(super) fn proceed(&self) -> Result<bool, DeadlineError> {
+        let now = Instant::now();
+        if self.ends.is_some_and(|ends| ends <= now) {
+            return Err(DeadlineError);
         }
-        Ok(())
+        let started = *self.slice.lock().unwrap().started.get_or_insert(now);
+        Ok(now.saturating_duration_since(started) < TIME_SLICE)
     }
 
-    /// Whether the worker may go on before it looks at other requests.
-    pub(super) fn in_slice(&self) -> bool {
-        let mut slice = self.slice.lock().unwrap();
-        let started = slice.started.get_or_insert_with(Instant::now);
-        started.saturating_elapsed() < TIME_SLICE
-    }
-
-    /// Yield the worker once the slice has ended. The next slice starts
-    /// only when the worker runs this request again.
-    pub(super) async fn checkpoint(&self) -> Result<(), DeadlineError> {
-        self.check()?;
-        if self.in_slice() {
-            return Ok(());
-        }
+    /// Yield the worker: the slice has ended. The next one starts only when
+    /// the worker runs this request again.
+    pub(super) async fn give_way(&self) {
         #[cfg(test)]
         self.set_yielding(true);
         yatp::task::future::reschedule().await;
         #[cfg(test)]
         self.set_yielding(false);
         self.slice.lock().unwrap().started = Some(Instant::now());
-        self.check()
     }
 }
 

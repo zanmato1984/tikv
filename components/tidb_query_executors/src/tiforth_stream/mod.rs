@@ -16,7 +16,7 @@ use std::{
 
 use arrow_schema::ArrowError;
 use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext};
-#[cfg(test)]
+#[cfg(all(test, feature = "testexport"))]
 use tiforth_pipeline::types::Page;
 use tiforth_pipeline::{
     push::{PushRun, Turn},
@@ -83,7 +83,7 @@ impl Fragment {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "testexport"))]
     pub fn push(&mut self, page: Option<Page>, last: bool) -> Result<Delivery, RunError> {
         let mut delivery = self.feed(page.map(Batch::all), last);
         match delivery.error.take() {
