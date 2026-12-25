@@ -186,7 +186,6 @@ fn scanned(
         converted(&sink, cells.len(), &mut ctx, part_limit).map_err(|e| e.to_string())?;
     let rows = failure.as_ref().map_or(cells.len(), |(row, _)| *row);
     let parts: Vec<_> = column
-        .parts
         .into_iter()
         .map(|(start, array)| Part {
             start,
@@ -198,7 +197,6 @@ fn scanned(
         rows,
         parts,
         Arc::from([None]),
-        Arc::from([column.classes]),
         handle.claims().unwrap().clone(),
     );
     let failure = failure.map(|(row, error)| (row, error.to_string()));
@@ -263,10 +261,6 @@ fn same_selected(name: &str, target: &ScanTarget, cells: &[Cell], config: &Arc<E
         let actual = selected
             .select(0, rows, data_type, &mut ctx)
             .map_err(|e| e.to_string());
-        if matches!(decoder.kind, Kind::Bytes { classes: true }) {
-            assert!(actual.unwrap().is_none(), "{name}");
-            continue;
-        }
         let actual = actual.map(|array| array.expect("a selected read"));
         match (&actual, &expected) {
             (Ok(actual), Ok(expected)) => {
@@ -886,55 +880,22 @@ fn stored_cells_write_native_datums() {
     let (page, failure) = scanned(target, &cells, &config, PART_LIMIT, memory()).unwrap();
     assert!(failure.is_none());
     assert!(!page.has(0));
-    let (stored, base) = page.stored(0).unwrap();
+    let stored = page.stored(0).unwrap();
     for (row, cell) in cells.iter().enumerate() {
         let mut datum = Vec::new();
-        stored.write_datum(base + row, &native, &mut datum).unwrap();
+        stored.write_datum(row, &native, &mut datum).unwrap();
         assert_eq!(datum, native_datum(&native, cell), "row {row}");
     }
     // An integer word writes as a decoded integer column does.
     let handle = field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::UNSIGNED);
     let target = ScanTarget::stored(&handle).unwrap();
     let (page, _) = scanned(target, &[Cell::Int(-1)], &config, PART_LIMIT, memory()).unwrap();
-    let (stored, base) = page.stored(0).unwrap();
+    let stored = page.stored(0).unwrap();
     let mut datum = Vec::new();
-    stored.write_datum(base, &handle, &mut datum).unwrap();
+    stored.write_datum(0, &handle, &mut datum).unwrap();
     let mut expected = Vec::new();
     expected.write_evaluable_datum_int(-1, true).unwrap();
     assert_eq!(datum, expected);
-}
-
-/// The single-row read of a typed Selection compares each row's native
-/// datum flag: compact bytes for a payload or an exact compact datum, NULL,
-/// or another flag.
-#[test]
-fn string_classes_follow_native_datums() {
-    let config = config();
-    let mut ctx = EvalContext::new(config.clone());
-    let native = field(FieldTypeTp::VarChar, 20, 0, FieldTypeFlag::empty());
-    let cells = vec![
-        v2(&mut ctx, &native, Some(b"a".to_vec())),
-        value(&mut ctx, Datum::Bytes(b"b".to_vec())),
-        key(&mut ctx, Datum::Bytes(b"c".to_vec())),
-        Cell::Null,
-        Cell::Default(datum::DATUM_DATA_NULL.to_vec()),
-    ];
-    let field = imported(&native, &[], &config).1;
-    let target = ScanTarget::decode(&native, field).unwrap();
-    let (page, _) = scanned(target, &cells, &config, PART_LIMIT, memory()).unwrap();
-    let classes: Vec<_> = (0..cells.len()).map(|row| page.class(0, row)).collect();
-    assert_eq!(
-        classes,
-        [
-            Some(datum::COMPACT_BYTES_FLAG),
-            Some(datum::COMPACT_BYTES_FLAG),
-            Some(decode::OTHER_CLASS),
-            Some(datum::NIL_FLAG),
-            Some(datum::NIL_FLAG),
-        ]
-    );
-    assert_eq!(page.value_len(0, 1), Some(1));
-    assert_eq!(page.row(1).class(0, 0), Some(datum::COMPACT_BYTES_FLAG));
 }
 
 /// An index key column awaiting its restored value: the staged key datum is
@@ -1091,6 +1052,51 @@ fn a_selected_read_decodes_only_its_rows() {
     let receipts = capture.take_boundary();
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0].bytes, stored as u64);
+}
+
+/// A selected read takes string cells too, from any one Arrow page of a
+/// divided page, and leaves the page's other cells to a later read.
+#[test]
+fn a_selected_read_takes_strings_of_a_divided_page() {
+    let config = config();
+    let mut ctx = EvalContext::new(config.clone());
+    for tp in [FieldTypeTp::VarChar, FieldTypeTp::String, FieldTypeTp::Blob] {
+        let native = field(tp, 20, 0, FieldTypeFlag::empty());
+        let bytes = |i: usize| (i != 3).then(|| vec![b'a' + i as u8; 4]);
+        let cells: Vec<Cell> = (0..7)
+            .map(|i| match bytes(i) {
+                Some(bytes) => v2(&mut ctx, &native, Some(bytes)),
+                None => Cell::Null,
+            })
+            .collect();
+        let arrow = imported(&native, &[], &config).1;
+        let data_type = arrow.data_type().clone();
+        let target = ScanTarget::decode(&native, arrow).unwrap();
+        let (handle, sink) = sink_of(target, memory());
+        let mut sink = sink.with_part_limit(10);
+        stage(&mut sink, 7, &cells).unwrap();
+        assert!(sink.publish(7, &mut ctx).is_none());
+        let mut page = handle.take(7).unwrap().unwrap();
+        assert_eq!(page.ranges(), [(0, 2), (2, 3), (5, 2)], "{tp:?}");
+        let check = |array: ArrayRef, rows: &[usize]| {
+            let expected: BinaryArray = rows.iter().map(|&row| bytes(row)).collect();
+            assert_eq!(array.as_ref(), &expected as &dyn Array, "{tp:?} {rows:?}");
+        };
+        for rows in [&[2, 4][..], &[3], &[6]] {
+            let array = page.select(0, rows, &data_type, &mut ctx).unwrap();
+            check(array.expect("a selected read"), rows);
+        }
+        // Rows of two Arrow pages, or all rows of one.
+        for rows in [&[1, 2][..], &[0, 1]] {
+            let array = page.select(0, rows, &data_type, &mut ctx).unwrap();
+            assert!(array.is_none(), "{tp:?} {rows:?}");
+        }
+        // The first and the last Arrow page, without the one between them.
+        page.activate(0, &[0], &mut ctx).unwrap();
+        page.activate(0, &[5, 6], &mut ctx).unwrap();
+        let rows = [0, 5, 6];
+        check(page.read(0, &rows, &data_type, &memory()).unwrap(), &rows);
+    }
 }
 
 /// A claimed column stays unreadable through first use, including a gather.
@@ -1478,10 +1484,10 @@ fn each_row_v2_word_is_decoded_once() {
         stage(&mut sink, N, &cells).unwrap();
         assert!(sink.publish(N, &mut ctx).is_none());
         let page = handle.take(N).unwrap().unwrap();
-        let (stored, base) = page.stored(0).unwrap();
+        let stored = page.stored(0).unwrap();
         for (row, cell) in cells.iter().enumerate() {
             let mut datum = Vec::new();
-            stored.write_datum(base + row, &native, &mut datum).unwrap();
+            stored.write_datum(row, &native, &mut datum).unwrap();
             assert_eq!(datum, native_datum(&native, cell), "{name} row {row}");
         }
         assert_eq!(decodes(), N, "{name}");
@@ -1927,10 +1933,10 @@ fn datums_across_the_word_boundary() {
         stage(&mut sink, cells.len(), &cells).unwrap();
         assert!(sink.publish(cells.len(), &mut ctx).is_none());
         let page = handle.take(cells.len()).unwrap().unwrap();
-        let (stored, base) = page.stored(0).unwrap();
+        let stored = page.stored(0).unwrap();
         for (row, cell) in cells.iter().enumerate() {
             let mut datum = Vec::new();
-            stored.write_datum(base + row, &native, &mut datum).unwrap();
+            stored.write_datum(row, &native, &mut datum).unwrap();
             assert_eq!(datum, native_datum(&native, cell), "{name} row {row}");
         }
 
@@ -2055,10 +2061,10 @@ fn a_datum_past_the_short_reference() {
         stage(&mut sink, cells.len(), &cells).unwrap();
         assert!(sink.publish(cells.len(), &mut ctx).is_none());
         let page = handle.take(cells.len()).unwrap().unwrap();
-        let (stored, base) = page.stored(0).unwrap();
+        let stored = page.stored(0).unwrap();
         for (row, cell) in cells.iter().enumerate() {
             let mut datum = Vec::new();
-            stored.write_datum(base + row, &native, &mut datum).unwrap();
+            stored.write_datum(row, &native, &mut datum).unwrap();
             assert_eq!(datum, native_datum(&native, cell), "{name} row {row}");
         }
     }

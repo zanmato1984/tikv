@@ -17,7 +17,7 @@
 //! its child returns, and a Selection puts them back for its parent.
 use std::sync::{Arc, Mutex, OnceLock};
 
-use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, RecordBatchOptions};
+use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, FieldRef, Schema};
 use smallvec::SmallVec;
 use tidb_query_common::Result;
@@ -149,13 +149,9 @@ pub(crate) struct Part {
 pub(crate) struct DirectPage {
     pub(crate) demand: Option<crate::tiforth_scan::Demand>,
     rows: usize,
-    /// The scan page's row of row 0 (a slice of the page).
-    base: usize,
     parts: SmallVec<[Part; 1]>,
     /// The stored cells of each slot only the response encoder reads.
     stored: Arc<[Option<Arc<Staged>>]>,
-    /// For a string column, each row's native datum flag.
-    classes: Arc<[Option<Arc<[u8]>>]>,
     claims: Arc<Claims>,
 }
 
@@ -164,16 +160,13 @@ impl DirectPage {
         rows: usize,
         parts: impl Into<SmallVec<[Part; 1]>>,
         stored: Arc<[Option<Arc<Staged>>]>,
-        classes: Arc<[Option<Arc<[u8]>>]>,
         claims: Arc<Claims>,
     ) -> Self {
         Self {
             demand: None,
             rows,
-            base: 0,
             parts: parts.into(),
             stored,
-            classes,
             claims,
         }
     }
@@ -183,7 +176,6 @@ impl DirectPage {
             part.columns = offsets.iter().map(|&i| part.columns[i].take()).collect();
         }
         self.stored = offsets.iter().map(|&i| self.stored[i].clone()).collect();
-        self.classes = offsets.iter().map(|&i| self.classes[i].clone()).collect();
         self.claims = Arc::new(Claims {
             root: self.claims.root,
             targets: offsets
@@ -217,17 +209,7 @@ impl DirectPage {
             let Some(column) = demand.activate(slot, rows, (part.start, part.len), ctx)? else {
                 return Ok(());
             };
-            if let Some(classes) = column.classes {
-                let decoded = &mut Arc::make_mut(&mut self.classes)[slot];
-                *decoded = Some(match decoded.take() {
-                    None => classes,
-                    Some(before) => {
-                        let (_, classes) = classes.split_at(part.start);
-                        before.iter().chain(classes).copied().collect()
-                    }
-                });
-            }
-            for (start, array) in column.parts {
+            for (start, array) in column {
                 debug_assert_eq!((part.start, part.len), (start, array.len()));
                 part.columns[slot] = Some(array);
             }
@@ -312,26 +294,10 @@ impl DirectPage {
         (row < part.start + part.len).then_some(part)
     }
 
-    /// The flag of the datum native's raw column would hold at `row` of a
-    /// decoded VARCHAR, VARBINARY or CHAR slot.
-    pub fn class(&self, slot: usize, row: usize) -> Option<u8> {
-        let classes = self.classes.get(slot)?.as_ref()?;
-        classes.get(self.base + row).copied()
-    }
-
-    /// The bytes of row `row` of a decoded Binary slot.
-    pub fn value_len(&self, slot: usize, row: usize) -> Option<usize> {
-        let part = self.part_of(row)?;
-        let column = part.columns.get(slot)?.as_ref()?;
-        let bytes = column.as_any().downcast_ref::<BinaryArray>()?;
-        Some(bytes.value_length(row - part.start) as usize)
-    }
-
-    /// The stored cells of a slot only the encoder reads, and the row of
-    /// row 0 among them.
-    pub fn stored(&self, slot: usize) -> Option<(&Staged, usize)> {
-        let stored = self.stored.get(slot)?.as_ref()?;
-        Some((stored.as_ref(), self.base))
+    /// The stored cells of a slot only the encoder reads.
+    #[cfg(test)]
+    pub fn stored(&self, slot: usize) -> Option<&Staged> {
+        self.stored.get(slot)?.as_deref()
     }
 
     /// Rows `rows` of slot `slot` as `data_type`. The decoded array itself
@@ -374,53 +340,6 @@ impl DirectPage {
             }
         }
         crate::tiforth_scan::gather(&parts, rows, data_type, memory)
-    }
-
-    /// The page of the single physical row `row` (zero-copy slices).
-    pub fn row(&self, row: usize) -> DirectPage {
-        self.row_range(row, 1)
-    }
-
-    /// The page of physical rows `offset..offset + len` (zero-copy slices).
-    pub fn row_range(&self, offset: usize, len: usize) -> DirectPage {
-        let end = offset + len;
-        let mut parts: SmallVec<[Part; 1]> = self
-            .parts
-            .iter()
-            .filter_map(|part| {
-                let from = part.start.max(offset);
-                let to = (part.start + part.len).min(end);
-                (from < to).then(|| Part {
-                    start: from - offset,
-                    len: to - from,
-                    columns: part
-                        .columns
-                        .iter()
-                        .map(|c| c.as_ref().map(|c| c.slice(from - part.start, to - from)))
-                        .collect(),
-                })
-            })
-            .collect();
-        if parts.is_empty() {
-            parts.push(Part {
-                start: 0,
-                len: 0,
-                columns: self.parts[0]
-                    .columns
-                    .iter()
-                    .map(|c| c.as_ref().map(|c| c.slice(0, 0)))
-                    .collect(),
-            });
-        }
-        DirectPage {
-            demand: None,
-            rows: len,
-            base: self.base + offset,
-            parts,
-            stored: self.stored.clone(),
-            classes: self.classes.clone(),
-            claims: self.claims.clone(),
-        }
     }
 
     /// The response of a Selection at the DAG root: `rows`, the physical
@@ -480,7 +399,7 @@ impl DirectPage {
                 batch: Arc::new(batch),
                 rows: (!all).then(|| selected.into()),
                 stored: Some(StoredCells {
-                    first: self.base + part.start,
+                    first: part.start,
                     slots: self.stored.clone(),
                 }),
             });

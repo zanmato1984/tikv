@@ -271,11 +271,7 @@ enum Kind {
         fields: Fields,
     },
     Duration,
-    /// Bytes; `classes` records each row's native datum flag for the
-    /// single-row read of a Selection (`unary_warning_input`).
-    Bytes {
-        classes: bool,
-    },
+    Bytes,
     Json,
     Vector {
         item: FieldRef,
@@ -435,12 +431,7 @@ impl Kind {
                 {
                     return None;
                 }
-                Kind::Bytes {
-                    classes: matches!(
-                        tp,
-                        FieldTypeTp::VarChar | FieldTypeTp::VarString | FieldTypeTp::String
-                    ),
-                }
+                Kind::Bytes
             }
             _ => return None,
         })
@@ -1270,8 +1261,7 @@ impl ArrowSink for ScanSink {
                 columns: vec![None; stored.len()],
             })
             .collect();
-        let classes = vec![None; stored.len()];
-        let mut page = DirectPage::new(rows, parts, stored.into(), classes.into(), claims);
+        let mut page = DirectPage::new(rows, parts, stored.into(), claims);
         page.demand = Some(input);
         self.handle.publish(page);
         None
@@ -1400,8 +1390,7 @@ impl Demand {
 
     /// Decode just `rows` of a column, as `data_type`: rows of one Arrow page
     /// of the scan page, in ascending order. Unlike [`Self::activate`] it
-    /// keeps every cell. `None` when the column needs more than that: another
-    /// integer width, or the datum flag of every row.
+    /// keeps every cell. `None` when the column is another integer width.
     pub(crate) fn select(
         &mut self,
         index: usize,
@@ -1413,10 +1402,7 @@ impl Demand {
         let Some(slot) = self.slots.get(index).and_then(Option::as_ref) else {
             return Ok(None);
         };
-        let selectable = |decoder: &Decoder| {
-            decoder.field.data_type() == data_type
-                && !matches!(decoder.kind, Kind::Bytes { classes: true })
-        };
+        let selectable = |decoder: &Decoder| decoder.field.data_type() == data_type;
         if !slot.target.decode.as_ref().is_some_and(selectable) {
             return Ok(None);
         }
@@ -1440,7 +1426,7 @@ impl Demand {
             self.receipt.bytes += stored.sum::<u64>();
         }
         match converted {
-            Ok((mut column, None)) => Ok(column.parts.pop().map(|(_, array)| array)),
+            Ok((mut column, None)) => Ok(column.pop().map(|(_, array)| array)),
             Ok((_, Some((_, error)))) | Err(error) => {
                 self.spare = None;
                 Err(error)
@@ -1450,10 +1436,7 @@ impl Demand {
 }
 
 /// One physical column, by the first row of each part of the page.
-pub(crate) struct Decoded {
-    pub(crate) parts: SmallVec<[(usize, ArrayRef); 1]>,
-    pub(crate) classes: Option<Arc<[u8]>>,
-}
+pub(crate) type Decoded = SmallVec<[(usize, ArrayRef); 1]>;
 
 /// The codec exposes a valid prefix for differential tests. A bound
 /// expression rejects the batch on any failure, including a late part.
@@ -1497,7 +1480,6 @@ fn convert(
         .take_while(|(start, _)| *start == 0 || *start < limit)
         .map(|&(start, len)| (start, len.min(limit - start)));
     let mut parts = SmallVec::new();
-    let mut classes = None;
     match pending {
         decode::Pending::Fixed(array) => {
             for (start, len) in valid {
@@ -1516,11 +1498,7 @@ fn convert(
                     (start, column.build(&slot.staged, start, len, memory)?)
                 });
             }
-            classes = column.classes.map(|mut c| {
-                c.truncate(limit);
-                Arc::from(c)
-            });
         }
     }
-    Ok((Decoded { parts, classes }, failure))
+    Ok((parts, failure))
 }

@@ -19,14 +19,12 @@ use arrow_array::{
 };
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer, i256};
 use arrow_schema::DataType;
-use codec::prelude::NumberDecoder;
 use tidb_query_common::{Result, error::Error};
 use tidb_query_datatype::{
     FieldTypeAccessor, FieldTypeTp,
     codec::{
         self as datatype_codec,
         data_type::Real,
-        datum,
         datum_codec::{
             DatumPayloadDecoder, decode_bytes_datum, decode_date_time_datum, decode_decimal_datum,
             decode_duration_datum, decode_int_datum, decode_json_datum, decode_real_datum,
@@ -65,9 +63,6 @@ pub(super) struct VarColumn {
     kind: VarKind,
     data_type: DataType,
     cells: Vec<VarCell>,
-    /// The flag of each row's native datum, for a VARCHAR, VARBINARY or CHAR
-    /// column (`unary_warning_input::page_fits`).
-    pub(super) classes: Option<Vec<u8>>,
 }
 
 enum VarCell {
@@ -81,9 +76,6 @@ enum VarCell {
     /// Bytes decoded from a datum (vector lanes: little-endian f32).
     Owned(Vec<u8>),
 }
-
-/// The flag of a native datum that is neither NULL nor exact compact bytes.
-pub(crate) const OTHER_CLASS: u8 = 0xff;
 
 fn not_stored(native: &FieldType) -> Error {
     other_err!(
@@ -219,10 +211,9 @@ pub(super) fn column(
             let array = DurationNanosecondArray::new(fixed.values, fixed.nulls);
             Ok((Pending::Fixed(Arc::new(array)), fixed.failed))
         }
-        Kind::Bytes { classes } => Ok(variable(
+        Kind::Bytes => Ok(variable(
             VarKind::Bytes,
             DataType::Binary,
-            *classes,
             native,
             staged,
             limit,
@@ -231,7 +222,6 @@ pub(super) fn column(
         Kind::Json => Ok(variable(
             VarKind::Json,
             DataType::Binary,
-            false,
             native,
             staged,
             limit,
@@ -240,7 +230,6 @@ pub(super) fn column(
         Kind::Vector { item } => Ok(variable(
             VarKind::Vector,
             DataType::List(item.clone()),
-            false,
             native,
             staged,
             limit,
@@ -430,26 +419,19 @@ fn words(
 fn variable(
     kind: VarKind,
     data_type: DataType,
-    classes: bool,
     native: &FieldType,
     staged: &Staged,
     limit: usize,
     at: impl Fn(usize) -> usize,
 ) -> (Pending, Option<(usize, Error)>) {
     let mut cells = Vec::with_capacity(limit);
-    let mut classes = classes.then(|| Vec::with_capacity(limit));
     let mut failed = None;
     let mut scratch = Vec::new();
     for row in 0..limit {
         let source = staged.source(at(row));
         let (start, _) = staged.span(at(row));
         match cell(kind, native, source, start, &mut scratch) {
-            Ok(cell) => {
-                if let Some(classes) = &mut classes {
-                    classes.push(class(source));
-                }
-                cells.push(cell);
-            }
+            Ok(cell) => cells.push(cell),
             Err(error) => {
                 failed = Some((row, error));
                 break;
@@ -460,7 +442,6 @@ fn variable(
         kind,
         data_type,
         cells,
-        classes,
     };
     (Pending::Var(column), failed)
 }
@@ -554,28 +535,6 @@ fn cell(
             None => VarCell::Null,
         },
     })
-}
-
-/// Whether compact bytes frame exactly the rest of the datum.
-fn compact(mut body: &[u8]) -> bool {
-    body.read_var_i64()
-        .ok()
-        .and_then(|len| usize::try_from(len).ok())
-        == Some(body.len())
-}
-
-/// The flag of the datum native's raw column holds: compact bytes for a row
-/// v2 payload, NULL, or the stored datum's.
-fn class(source: Source<'_>) -> u8 {
-    match source {
-        Source::V2(_) => datum::COMPACT_BYTES_FLAG,
-        Source::Null => datum::NIL_FLAG,
-        Source::Datum([datum::NIL_FLAG]) => datum::NIL_FLAG,
-        Source::Datum([datum::COMPACT_BYTES_FLAG, body @ ..]) if compact(body) => {
-            datum::COMPACT_BYTES_FLAG
-        }
-        Source::Datum(_) | Source::Int(_) | Source::Word(_) => OTHER_CLASS,
-    }
 }
 
 impl VarColumn {
