@@ -1,8 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    alloc::GlobalAlloc,
-    panic::RefUnwindSafe,
+    alloc::{GlobalAlloc, Layout},
     ptr::NonNull,
     sync::{
         Arc,
@@ -122,7 +121,16 @@ impl HostAllocator for CoprocessorMemory {
         layout: RetainedLayout,
         site: SiteId,
     ) -> Result<HostBlock, MemoryError> {
-        let block = allocate_block(&self, tikv_alloc::allocator(), layout, site);
+        // SAFETY: the layout is valid and nonempty, and the block's release
+        // frees it with the same allocator.
+        let block = unsafe {
+            allocate_block(
+                self.clone(),
+                |physical| tikv_alloc::allocator().alloc(physical),
+                layout,
+                site,
+            )
+        };
         if matches!(block, Err(MemoryError::Denied)) {
             self.denied.store(true, Ordering::Relaxed);
         }
@@ -130,61 +138,66 @@ impl HostAllocator for CoprocessorMemory {
     }
 }
 
-/// Each block keeps its own admission guard, not a borrow from the request.
-struct ChargedBlock<A> {
-    allocator: A,
-    _charge: poll::Charge,
-}
-
-fn allocate_block<A: GlobalAlloc + Send + Sync + RefUnwindSafe + 'static>(
-    memory: &Arc<CoprocessorMemory>,
-    allocator: A,
+/// Admit and allocate one block. The DAG's memory releases it: the block's
+/// token is the poll that lent its bytes, so it needs no owner of its own.
+///
+/// # Safety
+/// A nonnull pointer returned by `alloc` must be a unique allocation of its
+/// argument by `tikv_alloc::allocator()`, which releases it.
+unsafe fn allocate_block(
+    memory: Arc<CoprocessorMemory>,
+    alloc: impl FnOnce(Layout) -> *mut u8,
     layout: RetainedLayout,
     site: SiteId,
 ) -> Result<HostBlock, MemoryError> {
-    #[cfg(feature = "testexport")]
-    let quota = memory.quota.pool();
     let charge = memory.charge(layout.charge()).map_err(|_| {
         #[cfg(feature = "testexport")]
-        crate::tiforth_count_test::capture_denial(quota, site, layout);
+        crate::tiforth_count_test::capture_denial(memory.quota.pool(), site, layout);
         MemoryError::Denied
     })?;
     #[cfg(feature = "testexport")]
-    crate::tiforth_count_test::capture_grant(quota, site);
-    let origin = Arc::new(ChargedBlock {
-        allocator,
-        _charge: charge,
-    });
+    crate::tiforth_count_test::capture_grant(memory.quota.pool(), site);
     let physical = layout.layout();
     let ptr = if physical.size() == 0 {
         // GlobalAlloc does not accept empty layouts. Overhead, if any, is still
         // charged.
         physical.dangling_ptr()
     } else {
-        // SAFETY: the requested layout is valid and nonempty. A null return drops
-        // the guard above, undoing admission without retrying on another allocator.
-        NonNull::new(unsafe { origin.allocator.alloc(physical) })
-            .ok_or(MemoryError::AllocationFailure)?
+        // A null return drops the guard above, undoing admission without
+        // retrying on another allocator.
+        NonNull::new(alloc(physical)).ok_or(MemoryError::AllocationFailure)?
     };
+    let poll = charge.into_poll();
     // SAFETY: the unique allocation (or aligned empty sentinel) is handed to
-    // TiForth together with the exact allocator and quota guard that own it.
-    Ok(unsafe { HostBlock::from_raw_parts(ptr, layout, site, origin) })
+    // TiForth together with the memory and the poll that charged it; the
+    // caller guarantees the allocator that memory frees it with.
+    Ok(unsafe { HostBlock::from_raw_parts_with_token(ptr, layout, site, poll, memory) })
 }
 
-impl<A: GlobalAlloc + Send + Sync + RefUnwindSafe + 'static> HostRelease for ChargedBlock<A> {
-    unsafe fn release(&self, ptr: NonNull<u8>, layout: RetainedLayout, _: SiteId) {
+impl HostRelease for CoprocessorMemory {
+    unsafe fn release(&self, ptr: NonNull<u8>, layout: RetainedLayout, site: SiteId) {
+        // SAFETY: the caller transfers the block under the same contract.
+        unsafe { self.release_with_token(ptr, layout, site, poll::EXACT) };
+    }
+
+    unsafe fn release_with_token(
+        &self,
+        ptr: NonNull<u8>,
+        layout: RetainedLayout,
+        _: SiteId,
+        poll: u32,
+    ) {
         if layout.layout().size() != 0 {
             // SAFETY: HostBlock returns its original, unreleased allocation and layout.
-            unsafe { self.allocator.dealloc(ptr.as_ptr(), layout.layout()) };
+            unsafe { tikv_alloc::allocator().dealloc(ptr.as_ptr(), layout.layout()) };
         }
-        // Dropping the block owner now refunds the original guard.
+        self.refund(layout.charge(), poll);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        alloc::Layout,
         ptr,
         sync::atomic::{AtomicUsize, Ordering},
     };
@@ -291,31 +304,22 @@ mod tests {
 
     #[test]
     fn physical_failure_rolls_back_admission() {
-        struct OutOfMemory(Arc<MemoryQuota>, Arc<AtomicUsize>);
-        // SAFETY: null indicates allocation failure; no pointer is ever returned.
-        unsafe impl GlobalAlloc for OutOfMemory {
-            unsafe fn alloc(&self, _: Layout) -> *mut u8 {
-                self.1.store(self.0.in_use(), Ordering::Relaxed);
-                ptr::null_mut()
-            }
-
-            unsafe fn dealloc(&self, _: *mut u8, _: Layout) {
-                unreachable!()
-            }
-        }
         let quota = Arc::new(MemoryQuota::new(32));
-        let observed = Arc::new(AtomicUsize::new(0));
-        let allocator = OutOfMemory(Arc::clone(&quota), Arc::clone(&observed));
+        let observed = AtomicUsize::new(0);
         let layout = RetainedLayout::new(1, 16, 7).unwrap();
-        assert!(matches!(
+        // SAFETY: null indicates allocation failure; no pointer is ever returned.
+        let block = unsafe {
             allocate_block(
-                &OperatorMemory::from(quota.clone()).0,
-                allocator,
+                OperatorMemory::from(quota.clone()).0,
+                |_| {
+                    observed.store(quota.in_use(), Ordering::Relaxed);
+                    ptr::null_mut()
+                },
                 layout,
-                SITE
-            ),
-            Err(MemoryError::AllocationFailure)
-        ));
+                SITE,
+            )
+        };
+        assert!(matches!(block, Err(MemoryError::AllocationFailure)));
         assert_eq!(observed.load(Ordering::Relaxed), layout.charge());
         assert_eq!(quota.in_use(), 0);
     }

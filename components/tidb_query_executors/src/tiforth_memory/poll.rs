@@ -128,6 +128,11 @@ struct Balance {
 }
 
 const BUSY: u16 = u16::MAX;
+
+/// In place of the number of the poll that lent a block's bytes: the block
+/// was charged to the endpoint pool itself. Polls count from one.
+pub(super) const EXACT: u32 = 0;
+
 const _: () = assert!(crate::runner::BATCH_MAX_SIZE * 13 < BUSY as usize);
 
 impl Balance {
@@ -204,7 +209,7 @@ impl CoprocessorMemory {
         });
     }
 
-    fn debit(&self, bytes: usize) -> Result<Option<u32>, MemoryQuotaExceeded> {
+    fn debit(&self, bytes: usize) -> Result<u32, MemoryQuotaExceeded> {
         loop {
             let b = self.balance.load();
             if bytes >= usize::from(b.target) || b.spare == BUSY {
@@ -213,7 +218,7 @@ impl CoprocessorMemory {
             let n = bytes as u16;
             if let Some(left) = b.spare.checked_sub(n) {
                 if self.balance.replace(b, left) {
-                    return Ok(Some(b.poll));
+                    return Ok(b.poll);
                 }
                 continue;
             }
@@ -233,47 +238,60 @@ impl CoprocessorMemory {
                     spare: b.target - n,
                     ..b
                 });
-                return Ok(Some(b.poll));
+                return Ok(b.poll);
             }
             self.return_spare(b);
             break;
         }
         self.quota
             .exact(|| self.quota.pool().alloc(bytes))
-            .map(|_| None)
+            .map(|_| EXACT)
     }
 
-    pub(super) fn charge(self: &Arc<Self>, bytes: usize) -> Result<Charge, MemoryQuotaExceeded> {
+    pub(super) fn charge(&self, bytes: usize) -> Result<Charge<'_>, MemoryQuotaExceeded> {
         let poll = self.debit(bytes)?;
         Ok(Charge {
-            owner: self.clone(),
+            owner: self,
             poll,
             bytes,
         })
     }
-}
 
-pub(super) struct Charge {
-    owner: Arc<CoprocessorMemory>,
-    poll: Option<u32>,
-    bytes: usize,
-}
-
-impl Drop for Charge {
-    fn drop(&mut self) {
-        if let Some(poll) = self.poll {
+    /// Return `bytes` that `poll` lent: to that poll if it is still open, or
+    /// else, as for an exact charge, to the endpoint pool.
+    pub(super) fn refund(&self, bytes: usize, poll: u32) {
+        if poll != EXACT {
             loop {
-                let b = self.owner.balance.load();
-                if poll != b.poll || b.spare == BUSY || self.bytes > usize::from(b.target - b.spare)
-                {
+                let b = self.balance.load();
+                if poll != b.poll || b.spare == BUSY || bytes > usize::from(b.target - b.spare) {
                     break;
                 }
-                if self.owner.balance.replace(b, b.spare + self.bytes as u16) {
+                if self.balance.replace(b, b.spare + bytes as u16) {
                     return;
                 }
             }
         }
-        self.owner.quota.pool().free(self.bytes);
+        self.quota.pool().free(bytes);
+    }
+}
+
+/// Admitted bytes that no block holds yet. Dropping it refunds them.
+pub(super) struct Charge<'a> {
+    owner: &'a CoprocessorMemory,
+    poll: u32,
+    bytes: usize,
+}
+
+impl Charge<'_> {
+    /// Hand the charge to a block, whose release refunds it to this poll.
+    pub(super) fn into_poll(self) -> u32 {
+        std::mem::ManuallyDrop::new(self).poll
+    }
+}
+
+impl Drop for Charge<'_> {
+    fn drop(&mut self) {
+        self.owner.refund(self.bytes, self.poll);
     }
 }
 
