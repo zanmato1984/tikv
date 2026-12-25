@@ -900,12 +900,18 @@ fn scan_quota_denial_reports_8001() {
     }
 }
 
-/// TiForth binds a fragment only in the zone native evaluates it in: a
-/// named zone and an offset-only zone route the TIMESTAMP reader through
-/// TiForth. A zone TiForth cannot hold exactly (an offset EvalConfig
-/// narrows, a name only TiKV's zone database still has) fails the request
-/// with the switch on, as on main. There is no per-request native fallback
-/// (owner rule cef55d48); TiForth support for these zones is a separate fix.
+/// TiForth binds a fragment only in a zone it holds exactly: a named zone and
+/// an offset-only zone route the TIMESTAMP reader through TiForth. Any other
+/// zone fails the request with the switch on; there is no per-request native
+/// fallback (owner rule cef55d48). What Go 455ad14a does with the two refused
+/// zones below (#253):
+/// - An offset outside i32: Go adds all of it, native only its low 32 bits. A
+///   session's offset is between -12:59 and +14:00, so only a handmade DAG
+///   carries one.
+/// - `US/Pacific-New`, dropped by tzdata 2020b: Go's own zone data has no such
+///   name, so `SET time_zone` fails. A TiDB host whose system zone data still
+///   has it accepts the session and sends the name. Native then answers and the
+///   request fails with the switch on: a known difference.
 #[test]
 fn timestamp_routes_bind_only_in_a_zone_tiforth_holds() {
     let fields = fields();
