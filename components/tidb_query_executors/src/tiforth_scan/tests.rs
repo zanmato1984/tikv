@@ -147,7 +147,15 @@ fn converted(
     let slots = sink.slots.as_ref().unwrap();
     let ranges = divide(slots, rows, part_limit);
     let slot = slots[0].as_ref().unwrap();
-    convert(slot, rows, ctx, &sink.memory, &ranges, part_limit)
+    convert(
+        slot,
+        rows,
+        |row| row,
+        ctx,
+        &sink.memory,
+        &ranges,
+        part_limit,
+    )
 }
 
 /// Stage `cells` (phase A) and publish them (phase B). A phase-A error is
@@ -226,10 +234,55 @@ fn all(rows: usize) -> Vec<usize> {
     (0..rows).collect()
 }
 
+/// Decoding a subset of the rows alone equals decoding the page for those rows
+/// and gathering them, value or error, and leaves the page's cells as they
+/// were.
+fn same_selected(name: &str, target: &ScanTarget, cells: &[Cell], config: &Arc<EvalConfig>) {
+    let decoder = target.decode.as_ref().unwrap();
+    let data_type = decoder.field.data_type();
+    let n = cells.len();
+    let page = || {
+        let mut ctx = EvalContext::new(config.clone());
+        let (handle, mut sink) = sink_of(target.clone(), memory());
+        stage(&mut sink, n, cells).unwrap();
+        assert!(sink.publish(n, &mut ctx).is_none());
+        (handle.take(n).unwrap().unwrap(), ctx)
+    };
+    let odd: Vec<usize> = (1..n).step_by(2).collect();
+    let even: Vec<usize> = (0..n).step_by(2).collect();
+    let (mut selected, mut ctx) = page();
+    for rows in [&odd, &even].into_iter().filter(|rows| !rows.is_empty()) {
+        if rows.len() == n {
+            continue;
+        }
+        let (mut gathered, mut gather_ctx) = page();
+        let expected = gathered
+            .activate(0, rows, &mut gather_ctx)
+            .and_then(|()| gathered.read(0, rows, data_type, &memory()))
+            .map_err(|e| e.to_string());
+        let actual = selected
+            .select(0, rows, data_type, &mut ctx)
+            .map_err(|e| e.to_string());
+        if matches!(decoder.kind, Kind::Bytes { classes: true }) {
+            assert!(actual.unwrap().is_none(), "{name}");
+            continue;
+        }
+        let actual = actual.map(|array| array.expect("a selected read"));
+        match (&actual, &expected) {
+            (Ok(actual), Ok(expected)) => {
+                assert_eq!(actual.as_ref(), expected.as_ref(), "{name} {rows:?}")
+            }
+            _ => assert_eq!(actual.err(), expected.err(), "{name} {rows:?}"),
+        }
+        assert!(!selected.has(0), "{name}");
+    }
+}
+
 /// The scan's decode equals today's import, value or error.
 fn same(name: &str, native: &FieldType, cells: Vec<Cell>, config: &Arc<EvalConfig>) {
     let (today, field) = imported(native, &cells, config);
     let target = ScanTarget::decode(native, field.clone()).expect("the scan decodes the field");
+    same_selected(name, &target, &cells, config);
     let (page, failure) = scanned(target, &cells, config, PART_LIMIT, memory())
         .unwrap_or_else(|e| panic!("{name}: phase A failed: {e}"));
     match today {
@@ -962,6 +1015,82 @@ fn publish_records_the_in_receipt() {
         assert!(receipt.ns > 0);
     }
     assert_eq!(receipts.iter().map(|r| r.bytes).sum::<u64>(), staged as u64);
+}
+
+/// A read of some rows of a page decodes those rows alone into one block: no
+/// NULL marks for the others, no copy of the page, and no cell given up. Rows
+/// that repeat, run backwards or are the whole page take the other way.
+#[test]
+fn a_selected_read_decodes_only_its_rows() {
+    const N: usize = 128;
+    let config = config();
+    let mut ctx = EvalContext::new(config.clone());
+    let native = bigint();
+    let target = decoded(&native, &config);
+    let data_type = target.decode.as_ref().unwrap().field.data_type().clone();
+    let mut cells: Vec<Cell> = (0..N as i64)
+        .map(|i| v2(&mut ctx, &native, ScalarValue::Int(Some(i << 33))))
+        .collect();
+    // Only a read that takes row 3 fails on it.
+    cells[3] = value(&mut ctx, Datum::Bytes(b"x".to_vec()));
+    let handle = DirectColumns::default();
+    handle.enable(Claims {
+        targets: vec![Some(target)],
+        root: false,
+    });
+    let (host, memory) = CountingHost::new(usize::MAX / 2);
+    let capture = RouteCapture::new("scan".into(), "selected".into());
+    let mut sink = handle.sink(memory, Some(capture.clone()));
+    stage(&mut sink, N, &cells).unwrap();
+    assert!(sink.publish(N, &mut ctx).is_none());
+    let mut page = handle.take(N).unwrap().unwrap();
+    let even: Vec<usize> = (0..N).step_by(2).collect();
+    host.grants.lock().unwrap().clear();
+    let array = page
+        .select(0, &even, &data_type, &mut ctx)
+        .unwrap()
+        .unwrap();
+    let grants = std::mem::take(&mut *host.grants.lock().unwrap());
+    assert_eq!(grants, [(INT_VALUES, 8 * N / 2)]);
+    let array = array.as_any().downcast_ref::<Int64Array>().unwrap();
+    let expected: Vec<i64> = even.iter().map(|&row| (row as i64) << 33).collect();
+    assert_eq!(array.values().as_ref(), expected.as_slice());
+    let taken: Vec<_> = even.iter().map(|&row| (0, row)).collect();
+    assert_eq!(page.demand.as_ref().unwrap().decoded, taken);
+
+    for rows in [&all(N)[..], &[4, 4], &[6, 4], &[4, N], &[]] {
+        assert!(
+            page.select(0, rows, &data_type, &mut ctx)
+                .unwrap()
+                .is_none(),
+            "{rows:?}"
+        );
+    }
+    let int32 = DataType::Int32;
+    assert!(page.select(0, &even, &int32, &mut ctx).unwrap().is_none());
+    // The rows not taken are still there.
+    page.activate(0, &[5, 7], &mut ctx).unwrap();
+    let rest = page.read(0, &[5, 7], &data_type, &self::memory()).unwrap();
+    let rest = rest.as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!(rest.values().as_ref(), [5 << 33, 7 << 33]);
+    // A decoded column is read, not decoded again.
+    assert!(
+        page.select(0, &even, &data_type, &mut ctx)
+            .unwrap()
+            .is_none()
+    );
+    drop(page);
+    let stored: usize = [&even[..], &[5, 7]]
+        .concat()
+        .iter()
+        .map(|&row| match &cells[row] {
+            Cell::V2(payload) => payload.len(),
+            _ => unreachable!(),
+        })
+        .sum();
+    let receipts = capture.take_boundary();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].bytes, stored as u64);
 }
 
 /// A claimed column stays unreadable through first use, including a gather.

@@ -1066,6 +1066,21 @@ impl SourceColumns {
         Ok(())
     }
 
+    /// The `rows` of `slot` alone, when a page the scan staged can decode
+    /// them without the rows between them.
+    pub(crate) fn select(
+        &mut self,
+        slot: usize,
+        arrow: &Field,
+        rows: &[usize],
+        direct: Option<&mut crate::tiforth_direct::DirectPage>,
+    ) -> Result<Option<ArrayRef>> {
+        match direct {
+            Some(page) => page.select(slot, rows, arrow.data_type(), &mut self.context),
+            None => Ok(None),
+        }
+    }
+
     /// The `rows` of scan slot `slot`, laid out as `arrow` declares.
     pub(crate) fn array(
         &mut self,

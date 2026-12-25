@@ -1306,7 +1306,15 @@ impl Demand {
             .as_ref()
             .map(|_| tikv_util::time::Instant::now());
         let range = [(start, len)];
-        let converted = convert(slot, rows, ctx, &self.memory, &range, self.part_limit);
+        let converted = convert(
+            slot,
+            rows,
+            |row| row,
+            ctx,
+            &self.memory,
+            &range,
+            self.part_limit,
+        );
         #[cfg(any(test, feature = "testexport"))]
         if let Some(timer) = timer {
             self.receipt.ns += timer.saturating_elapsed().as_nanos() as u64;
@@ -1314,6 +1322,56 @@ impl Demand {
         }
         match converted {
             Ok((column, None)) => Ok(Some(column)),
+            Ok((_, Some((_, error)))) | Err(error) => {
+                self.spare = None;
+                Err(error)
+            }
+        }
+    }
+
+    /// Decode just `rows` of a column, as `data_type`: rows of one Arrow page
+    /// of the scan page, in ascending order. Unlike [`Self::activate`] it
+    /// keeps every cell. `None` when the column needs more than that: another
+    /// integer width, or the datum flag of every row.
+    pub(crate) fn select(
+        &mut self,
+        index: usize,
+        rows: &[usize],
+        data_type: &DataType,
+        ctx: &mut EvalContext,
+    ) -> Result<Option<ArrayRef>> {
+        let index = self.aliases.as_ref().map_or(index, |a| a[index]);
+        let Some(slot) = self.slots.get(index).and_then(Option::as_ref) else {
+            return Ok(None);
+        };
+        let selectable = |decoder: &Decoder| {
+            decoder.field.data_type() == data_type
+                && !matches!(decoder.kind, Kind::Bytes { classes: true })
+        };
+        if !slot.target.decode.as_ref().is_some_and(selectable) {
+            return Ok(None);
+        }
+        if slot.staged.len() < self.rows {
+            return Err(other_err!("TiForth scan: incomplete column {}", index));
+        }
+        #[cfg(any(test, feature = "testexport"))]
+        let timer = self.capture.as_ref().map(|_| {
+            #[cfg(test)]
+            self.decoded.extend(rows.iter().map(|&row| (index, row)));
+            tikv_util::time::Instant::now()
+        });
+        let len = rows.len();
+        let whole = [(0, len)];
+        let at = |row: usize| rows[row];
+        let converted = convert(slot, len, at, ctx, &self.memory, &whole, self.part_limit);
+        #[cfg(any(test, feature = "testexport"))]
+        if let Some(timer) = timer {
+            self.receipt.ns += timer.saturating_elapsed().as_nanos() as u64;
+            let stored = rows.iter().map(|&row| slot.staged.stored_len(row) as u64);
+            self.receipt.bytes += stored.sum::<u64>();
+        }
+        match converted {
+            Ok((mut column, None)) => Ok(column.parts.pop().map(|(_, array)| array)),
             Ok((_, Some((_, error)))) | Err(error) => {
                 self.spare = None;
                 Err(error)
@@ -1330,9 +1388,11 @@ pub(crate) struct Decoded {
 
 /// The codec exposes a valid prefix for differential tests. A bound
 /// expression rejects the batch on any failure, including a late part.
+/// Row k of the result is the staged row `at(k)`.
 fn convert(
     slot: &Slot,
     rows: usize,
+    at: impl Fn(usize) -> usize,
     ctx: &mut EvalContext,
     memory: &HostMemory,
     ranges: &[(usize, usize)],
@@ -1343,6 +1403,7 @@ fn convert(
         &slot.target.native,
         &slot.staged,
         rows,
+        at,
         ctx,
         memory,
     )?;

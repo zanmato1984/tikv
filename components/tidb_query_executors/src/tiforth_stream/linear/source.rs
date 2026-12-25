@@ -212,6 +212,13 @@ impl Source {
             let _interval = input_page
                 .as_mut()
                 .and_then(|page| page.interval(!active.is_empty()));
+            if selected_only && !all {
+                let field = fields.field(column);
+                if let Some(array) = reader.select(slot, field, active, direct.as_mut())? {
+                    into.push(array);
+                    continue;
+                }
+            }
             reader.activate(slot, active, direct.as_mut())?;
             let page = direct.as_ref();
             let mut native = &mut native[slot];

@@ -235,6 +235,34 @@ impl DirectPage {
         Ok(())
     }
 
+    /// The column of `slot` with `rows` alone, for a reader that takes no
+    /// other row of it. Only a proper subset of one Arrow page, ascending, is
+    /// decoded so. `None` otherwise, and for a column already decoded: the
+    /// reader then uses [`Self::activate`] and [`Self::read`].
+    pub(crate) fn select(
+        &mut self,
+        slot: usize,
+        rows: &[usize],
+        data_type: &DataType,
+        ctx: &mut tidb_query_datatype::expr::EvalContext,
+    ) -> Result<Option<ArrayRef>> {
+        let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
+            return Ok(None);
+        };
+        let subset = self.part_of(first).is_some_and(|part| {
+            last < part.start + part.len
+                && rows.len() < part.len
+                && matches!(part.columns.get(slot), Some(None))
+        });
+        if !subset || rows.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Ok(None);
+        }
+        match &mut self.demand {
+            Some(demand) => demand.select(slot, rows, data_type, ctx),
+            None => Ok(None),
+        }
+    }
+
     pub fn rows(&self) -> usize {
         self.rows
     }

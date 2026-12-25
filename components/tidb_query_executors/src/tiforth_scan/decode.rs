@@ -100,40 +100,41 @@ fn unstaged(native: &FieldType) -> Error {
     )
 }
 
-/// Decode the first `limit` staged rows of a column. A decode error at row k
-/// is returned beside the column, which then holds valid rows before k.
-/// `Err` is an admission refusal.
+/// Decode `limit` staged rows of a column, of which row k is the staged row
+/// `at(k)`. A decode error at row k is returned beside the column, which then
+/// holds valid rows before k. `Err` is an admission refusal.
 pub(super) fn column(
     decoder: &Decoder,
     native: &FieldType,
     staged: &Staged,
     limit: usize,
+    at: impl Fn(usize) -> usize,
     ctx: &mut EvalContext,
     memory: &HostMemory,
 ) -> Result<(Pending, Option<(usize, Error)>)> {
     match &decoder.kind {
         Kind::Int { storage, range } => tiforth_types::with_integer_storage!(*storage, T => {
-            ints::<T>(native, staged, limit, *range, memory)
+            ints::<T>(native, staged, limit, at, *range, memory)
         }),
         Kind::F32 => {
             let fixed = fixed::<f32>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
-                Ok(real(native, staged.source(row))?.map(|value| value.into_inner() as f32))
+                Ok(real(native, staged.source(at(row)))?.map(|value| value.into_inner() as f32))
             })?;
             let array = Float32Array::new(fixed.values, fixed.nulls);
             Ok((Pending::Fixed(Arc::new(array)), fixed.failed))
         }
         Kind::F64 => {
             let fixed = fixed::<f64>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
-                Ok(real(native, staged.source(row))?.map(Real::into_inner))
+                Ok(real(native, staged.source(at(row)))?.map(Real::into_inner))
             })?;
             let array = Float64Array::new(fixed.values, fixed.nulls);
             Ok((Pending::Fixed(Arc::new(array)), fixed.failed))
         }
-        Kind::Words => words(native, staged, limit, memory),
+        Kind::Words => words(native, staged, limit, at, memory),
         Kind::Decimal128 { precision, scale } => {
             let (precision, scale) = (*precision, *scale);
             let fixed = fixed::<i128>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
-                let Some(value) = decimal(native, staged.source(row))? else {
+                let Some(value) = decimal(native, staged.source(at(row)))? else {
                     return Ok(None);
                 };
                 let coefficient =
@@ -148,7 +149,7 @@ pub(super) fn column(
         Kind::Decimal256 { precision, scale } => {
             let (precision, scale) = (*precision, *scale);
             let fixed = fixed::<i256>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
-                let Some(value) = decimal(native, staged.source(row))? else {
+                let Some(value) = decimal(native, staged.source(at(row)))? else {
                     return Ok(None);
                 };
                 Ok(Some(crate::tiforth_projection::coefficient(
@@ -167,7 +168,7 @@ pub(super) fn column(
                 .and_then(|layout| layout.try_allocate(memory, CIVIL_STATUS))
                 .map_err(memory_error)?;
             let fixed = fixed::<u64>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
-                let time = match staged.source(row) {
+                let time = match staged.source(at(row)) {
                     Source::Word(word) => {
                         // Native writes UINT_FLAG and the packed word, then
                         // reads it back with the field's type and fsp.
@@ -198,7 +199,7 @@ pub(super) fn column(
         Kind::Duration => {
             let fsp = native.as_accessor().decimal() as i8;
             let fixed = fixed::<i64>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
-                let duration = match staged.source(row) {
+                let duration = match staged.source(at(row)) {
                     Source::Word(nanos) => {
                         // Native writes DURATION_FLAG and the nanoseconds,
                         // then reads them with the field's fsp.
@@ -225,6 +226,7 @@ pub(super) fn column(
             native,
             staged,
             limit,
+            at,
         )),
         Kind::Json => Ok(variable(
             VarKind::Json,
@@ -233,6 +235,7 @@ pub(super) fn column(
             native,
             staged,
             limit,
+            at,
         )),
         Kind::Vector { item } => Ok(variable(
             VarKind::Vector,
@@ -241,6 +244,7 @@ pub(super) fn column(
             native,
             staged,
             limit,
+            at,
         )),
     }
 }
@@ -319,11 +323,12 @@ fn ints<T: IntegerWord>(
     native: &FieldType,
     staged: &Staged,
     limit: usize,
+    at: impl Fn(usize) -> usize,
     range: Option<IntRange>,
     memory: &HostMemory,
 ) -> Result<(Pending, Option<(usize, Error)>)> {
     let fixed = fixed::<T::Native>(limit, INT_VALUES, INT_VALIDITY, memory, |row| {
-        let word = match staged.source(row) {
+        let word = match staged.source(at(row)) {
             // `write_v2_as_datum` and `decode_int_datum` in one step: the
             // word, sign-extended or reinterpreted as the declaration's
             // signedness reads its payload (`decode_v2_int_word`).
@@ -379,6 +384,7 @@ fn words(
     native: &FieldType,
     staged: &Staged,
     limit: usize,
+    at: impl Fn(usize) -> usize,
     memory: &HostMemory,
 ) -> Result<(Pending, Option<(usize, Error)>)> {
     const WIDTH: usize = DecimalIntermediate::WIDTH;
@@ -388,7 +394,7 @@ fn words(
     let mut validity: Option<AdmittedBitmap> = None;
     let mut failed = None;
     for row in 0..limit {
-        let value = decimal(native, staged.source(row)).and_then(|value| {
+        let value = decimal(native, staged.source(at(row))).and_then(|value| {
             value
                 .map(|value| crate::tiforth_projection::working_decimal(&value))
                 .transpose()
@@ -428,14 +434,15 @@ fn variable(
     native: &FieldType,
     staged: &Staged,
     limit: usize,
+    at: impl Fn(usize) -> usize,
 ) -> (Pending, Option<(usize, Error)>) {
     let mut cells = Vec::with_capacity(limit);
     let mut classes = classes.then(|| Vec::with_capacity(limit));
     let mut failed = None;
     let mut scratch = Vec::new();
     for row in 0..limit {
-        let source = staged.source(row);
-        let (start, _) = staged.span(row);
+        let source = staged.source(at(row));
+        let (start, _) = staged.span(at(row));
         match cell(kind, native, source, start, &mut scratch) {
             Ok(cell) => {
                 if let Some(classes) = &mut classes {
