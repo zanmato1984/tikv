@@ -1488,6 +1488,17 @@ fn each_row_v2_word_is_decoded_once() {
     }
 }
 
+/// A short datum fills the low bytes of its word, and nothing else.
+#[test]
+fn a_short_datum_is_its_word() {
+    let bytes = [0xf1, 0xe2, 0xd3, 0xc4, 0xb5, 0xa6, 0x97];
+    for len in 0..=INLINE_MAX {
+        let mut word = [0; WORD_SIZE];
+        word[..len].copy_from_slice(&bytes[..len]);
+        assert_eq!(inline_word(&bytes[..len]), word, "{len}");
+    }
+}
+
 /// TS-3: a word page charges exactly its tags and words, 9 bytes a row, from
 /// its first cell to its last, with no transient: for row v2 words,
 /// integer words, NULLs and defaults, and for v1 datums a word holds.

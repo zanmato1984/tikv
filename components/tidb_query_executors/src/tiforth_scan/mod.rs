@@ -583,14 +583,20 @@ pub(crate) struct Staged {
 /// The fixed-width part of the staged cells: a tag each, and either the
 /// cell's word (word layout) or its end in the stored bytes (variable
 /// layout), little-endian. Both live as long as the page, so they share one
-/// block: `capacity` words, then `capacity` tags.
+/// block: `capacity` tags, then as many words. The block is admitted whole,
+/// and its words are initialized as cells reach them.
 struct Cells {
     block: HostVec<u8>,
     capacity: usize,
     len: usize,
+    /// The cells that fit before [`Staged::make_room`]: none before the
+    /// first cell of a page, which admits the page's buffers.
+    limit: usize,
 }
 
 const WORD_SIZE: usize = size_of::<u64>();
+/// The words a page initializes at its first cell.
+const FIRST_WORDS: usize = 64;
 
 impl Cells {
     fn new(memory: &HostMemory) -> Self {
@@ -598,7 +604,27 @@ impl Cells {
             block: HostVec::new(memory.clone(), STAGING, 0),
             capacity: 0,
             len: 0,
+            limit: 0,
         }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.limit = 0;
+    }
+
+    /// Let [`push`](Self::push) fill the initialized words, or four times as
+    /// many when it has. There is capacity for another cell.
+    fn extend_limit(&mut self) -> Result<()> {
+        let mut words = (self.block.len() - self.capacity) / WORD_SIZE;
+        if words == self.len {
+            words = (words * 4).max(FIRST_WORDS).min(self.capacity);
+            self.block
+                .try_resize(self.capacity + words * WORD_SIZE, 0)
+                .map_err(memory_error)?;
+        }
+        self.limit = words;
+        Ok(())
     }
 
     /// These cells in a new block for exactly `capacity` of them, when the
@@ -611,47 +637,43 @@ impl Cells {
         let bytes = capacity
             .checked_mul(WORD_SIZE + 1)
             .ok_or_else(|| memory_error(MemoryError::InvalidLayout))?;
-        fresh.block.try_resize(bytes, 0).map_err(memory_error)?;
+        fresh.block.try_reserve_exact(bytes).map_err(memory_error)?;
+        fresh.block.try_resize(capacity, 0).map_err(memory_error)?;
         fresh.capacity = capacity;
         fresh.len = self.len;
-        let words = self.len * WORD_SIZE;
-        fresh.block[..words].copy_from_slice(&self.block[..words]);
         fresh.tags_mut().copy_from_slice(self.tags());
+        fresh
+            .block
+            .try_extend_from_slice(&self.block[self.capacity..][..self.len * WORD_SIZE])
+            .map_err(memory_error)?;
         Ok(Some(fresh))
     }
 
     #[inline]
     fn tags(&self) -> &[u8] {
-        &self.block[self.capacity * WORD_SIZE..][..self.len]
+        &self.block[..self.len]
     }
 
     #[inline]
     fn tags_mut(&mut self) -> &mut [u8] {
-        &mut self.block[self.capacity * WORD_SIZE..][..self.len]
+        &mut self.block[..self.len]
     }
 
     #[inline]
     fn word(&self, row: usize) -> [u8; WORD_SIZE] {
-        debug_assert!(row < self.len);
-        self.block[row * WORD_SIZE..][..WORD_SIZE]
-            .try_into()
-            .unwrap()
+        *self.block[self.capacity..][row * WORD_SIZE..]
+            .first_chunk()
+            .expect("a staged cell")
     }
 
-    /// Append a cell. A page admits room for its rows at its first cell, so
-    /// only a page that holds more than it announced grows here.
-    #[inline]
-    fn push(&mut self, tag: u8, word: [u8; WORD_SIZE], memory: &HostMemory) -> Result<()> {
-        if self.len == self.capacity {
-            let capacity = (self.capacity * 2).max(1);
-            let larger = self.larger(capacity, memory)?;
-            install(self, larger);
-        }
-        let row = self.len;
-        self.block[row * WORD_SIZE..][..WORD_SIZE].copy_from_slice(&word);
-        self.block[self.capacity * WORD_SIZE + row] = tag;
-        self.len = row + 1;
-        Ok(())
+    /// Append a cell below the limit: two stores, without a call.
+    #[inline(always)]
+    fn push(&mut self, tag: u8, word: [u8; WORD_SIZE]) {
+        debug_assert!(self.len < self.limit);
+        let (tags, words) = self.block.split_at_mut(self.capacity);
+        words.as_chunks_mut().0[self.len] = word;
+        tags[self.len] = tag;
+        self.len += 1;
     }
 
     fn pop(&mut self) -> Option<(u8, [u8; WORD_SIZE])> {
@@ -660,6 +682,26 @@ impl Cells {
         self.len = row;
         Some(cell)
     }
+}
+
+/// A datum of at most [`INLINE_MAX`] bytes, padded with zeros. Every row of an
+/// integer column of a v1 table comes here: no copy of a variable length.
+#[inline(always)]
+fn inline_word(datum: &[u8]) -> [u8; WORD_SIZE] {
+    let len = datum.len();
+    debug_assert!(len <= INLINE_MAX);
+    // The first and the last bytes, which overlap when there are fewer.
+    let ends = |first: u64, last: u64, width: usize| first | (last << (8 * (len - width)));
+    let word = if let (Some(first), Some(last)) = (datum.first_chunk(), datum.last_chunk()) {
+        let (first, last) = (u32::from_le_bytes(*first), u32::from_le_bytes(*last));
+        ends(first.into(), last.into(), 4)
+    } else if let (Some(first), Some(last)) = (datum.first_chunk(), datum.last_chunk()) {
+        let (first, last) = (u16::from_le_bytes(*first), u16::from_le_bytes(*last));
+        ends(first.into(), last.into(), 2)
+    } else {
+        datum.first().copied().unwrap_or(0).into()
+    };
+    word.to_le_bytes()
 }
 
 /// A backing of exactly `len` values for the empty buffer `vec`, admitted
@@ -706,7 +748,7 @@ impl Staged {
     }
 
     fn begin(&mut self, rows: usize) {
-        self.cells.len = 0;
+        self.cells.clear();
         self.bytes.truncate(0);
         self.rows = rows;
     }
@@ -716,19 +758,35 @@ impl Staged {
         self.cells.len
     }
 
-    /// Admit the page's buffers at its first cell, all or nothing: a refused
-    /// buffer drops the others' new backings, and every buffer keeps its
-    /// own. Each buffer holds exactly the page's capacity, unless its
-    /// backing from an earlier page already holds more.
-    #[inline]
+    /// Have room for the next cell. Only a page's first cell and a few later
+    /// ones have none: where the initialized words end, and where the page
+    /// holds more than it announced.
+    #[inline(always)]
     fn begin_cell(&mut self) -> Result<()> {
-        if self.cells.len == 0 {
-            self.reserve_page()?;
+        if self.cells.len == self.cells.limit {
+            self.make_room()?;
         }
         Ok(())
     }
 
+    #[cold]
     #[inline(never)]
+    fn make_room(&mut self) -> Result<()> {
+        if self.cells.len == 0 {
+            self.reserve_page()?;
+        }
+        if self.cells.len == self.cells.capacity {
+            let capacity = (self.cells.capacity * 2).max(1);
+            let larger = self.cells.larger(capacity, &self.memory)?;
+            install(&mut self.cells, larger);
+        }
+        self.cells.extend_limit()
+    }
+
+    /// Admit the page's buffers at its first cell, all or nothing: a refused
+    /// buffer drops the others' new backings, and every buffer keeps its
+    /// own. Each buffer holds exactly the page's capacity, unless its
+    /// backing from an earlier page already holds more.
     fn reserve_page(&mut self) -> Result<()> {
         let cells = self.cells.larger(self.rows, &self.memory)?;
         if !self.word {
@@ -747,13 +805,16 @@ impl Staged {
             .try_extend_from_slice(data)
             .map_err(memory_error)?;
         let end = self.bytes.len() as u64;
-        self.cells.push(tag, end.to_le_bytes(), &self.memory)
+        self.cells.push(tag, end.to_le_bytes());
+        Ok(())
     }
 
-    /// A cell of the word layout, once the page is admitted.
-    #[inline]
-    fn push_word(&mut self, tag: u8, word: [u8; 8]) -> Result<()> {
-        self.cells.push(tag, word, &self.memory)
+    /// A cell of the word layout.
+    #[inline(always)]
+    fn push_word(&mut self, tag: u8, word: [u8; WORD_SIZE]) -> Result<()> {
+        self.begin_cell()?;
+        self.cells.push(tag, word);
+        Ok(())
     }
 
     /// A row v2 payload, with the word its check returned.
@@ -762,7 +823,6 @@ impl Staged {
         debug_assert_eq!(word.is_some(), self.word);
         match word {
             Some(word) => {
-                self.begin_cell()?;
                 // A checked payload is 1, 2, 4 or 8 bytes wide.
                 let width = (payload.len().trailing_zeros() as u8) << 4;
                 self.push_word(WORD | width, word.to_le_bytes())
@@ -771,22 +831,27 @@ impl Staged {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn push_datum(&mut self, datum: &[u8]) -> Result<()> {
-        if !self.word {
-            return self.push_bytes(DATUM, datum);
+        if self.word && datum.len() <= INLINE_MAX {
+            let tag = INLINE | ((datum.len() as u8) << 4);
+            return self.push_word(tag, inline_word(datum));
         }
-        self.begin_cell()?;
-        if datum.len() <= INLINE_MAX {
-            let mut word = [0; 8];
-            word[..datum.len()].copy_from_slice(datum);
-            return self.push_word(INLINE | ((datum.len() as u8) << 4), word);
+        self.push_long(datum)
+    }
+
+    #[inline(never)]
+    fn push_long(&mut self, datum: &[u8]) -> Result<()> {
+        if self.word {
+            self.push_arena(datum)
+        } else {
+            self.push_bytes(DATUM, datum)
         }
-        self.push_arena(datum)
     }
 
     /// A datum of the word layout longer than a word holds.
     fn push_arena(&mut self, datum: &[u8]) -> Result<()> {
+        self.begin_cell()?;
         if self.bytes.is_empty() {
             self.bytes
                 .try_reserve_exact(estimate(self.rows)?)
@@ -813,7 +878,6 @@ impl Staged {
         if !self.word {
             return self.push_bytes(tag, &[]);
         }
-        self.begin_cell()?;
         self.push_word(tag, [0; 8])
     }
 
@@ -822,7 +886,6 @@ impl Staged {
         if !self.word {
             return self.push_bytes(INT, &word.to_le_bytes());
         }
-        self.begin_cell()?;
         self.push_word(INT, word.to_le_bytes())
     }
 
@@ -887,7 +950,7 @@ impl Staged {
                 INT => Source::Int(i64::from_le_bytes(word)),
                 INLINE => {
                     let len = usize::from((tag >> 4) & 7);
-                    Source::Datum(&self.cells.block[row * WORD_SIZE..][..len])
+                    Source::Datum(&self.cells.block[self.cells.capacity + row * WORD_SIZE..][..len])
                 }
                 DATUM => {
                     let (start, end) = self.arena_span(word);
@@ -1056,8 +1119,14 @@ impl ScanSink {
             .as_mut()
             .and_then(|slots| slots.get_mut(slot))
             .and_then(Option::as_mut)
-            .ok_or_else(|| other_err!("TiForth scan: column {} is not claimed", slot))
+            .ok_or_else(|| unclaimed(slot))
     }
+}
+
+#[cold]
+#[inline(never)]
+fn unclaimed(slot: usize) -> Error {
+    other_err!("TiForth scan: column {} is not claimed", slot)
 }
 
 impl ArrowSink for ScanSink {
@@ -1102,7 +1171,7 @@ impl ArrowSink for ScanSink {
         slot.staged.push_v2(word, payload)
     }
 
-    #[inline]
+    #[inline(always)]
     fn push_datum(&mut self, slot: usize, datum: &[u8]) -> Result<()> {
         self.slot(slot)?.staged.push_datum(datum)
     }
