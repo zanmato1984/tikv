@@ -96,7 +96,6 @@ mod tests {
         )
         .unwrap();
         Fragment::new(Arc::new(expression), std::num::NonZeroUsize::MIN)
-            .expect("valid LOCATE topology")
     }
 
     fn input(hay: &[u8]) -> Page {
@@ -242,7 +241,7 @@ mod tests {
         let last = a.push(Some(input(b"ab")), true).unwrap();
         assert_eq!(value(&last), 1);
         #[cfg(feature = "testexport")]
-        assert!(last.finished && last.resumed);
+        assert!(last.finished);
         drop(last);
         assert_eq!(quota_a.in_use(), 0);
     }

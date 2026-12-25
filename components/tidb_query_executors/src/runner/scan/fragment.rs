@@ -116,7 +116,7 @@ fn compare(
 }
 
 #[test]
-fn two_tasks_share_the_bound_scan_pipeline_but_not_their_parks() {
+fn two_tasks_share_the_bound_scan_pipeline() {
     let id = "streaming-table";
     let fields = fields();
     let entries = table_entries(&fields);
@@ -150,34 +150,14 @@ fn two_tasks_share_the_bound_scan_pipeline_but_not_their_parks() {
     let trace = selection.trace.lock().unwrap();
     let tasks: Vec<_> = trace.input_layouts.iter().map(|(task, _)| *task).collect();
     let observed = probe.lock().unwrap();
-    let mut pending = [None, None];
-    let mut resumes = [0, 0];
-    for (task, resumed, handle) in &observed.waits {
-        if *resumed {
-            let parked = pending[*task].take().expect("resumed a running task");
-            assert!(Weak::ptr_eq(&parked, handle), "resumed a different demand");
-            resumes[*task] += 1;
-        } else {
-            assert!(pending[*task].replace(handle.clone()).is_none());
-            if let Some(other) = &pending[1 - *task] {
-                assert!(!Weak::ptr_eq(other, handle), "tasks shared a park");
-            }
-        }
-    }
-    assert!(resumes.into_iter().all(|n| n > 0));
-    assert!(pending.iter().all(Option::is_none));
-    let mut finished = observed.finished.clone();
-    finished.sort_unstable();
-    assert_eq!(finished, [0, 1]);
     assert_eq!(
         projection.trace.lock().unwrap().resolved_calls,
         [ScalarFuncSig::PlusInt, ScalarFuncSig::LtInt],
     );
     assert_eq!(trace.selection_fragments.len(), 1);
-    assert_eq!(trace.selection_fragments[0].0, 1);
-    assert_eq!(trace.selection_fragments[0].1, 2);
+    assert_eq!(trace.selection_fragments[0].0, 2);
     assert_eq!(
-        trace.selection_fragments[0].2,
+        trace.selection_fragments[0].1,
         ["selection", "projection", "limit"],
         "the table DAG must share one compiled pipeline",
     );
@@ -255,8 +235,8 @@ fn a_sparse_index_resumes_after_the_scanned_batch_in_both_directions() {
                 }
                 let trace = selection.trace.lock().unwrap();
                 assert_eq!(trace.selection_fragments.len(), pages.len());
-                for (stages, tasks, pipes) in &trace.selection_fragments {
-                    assert_eq!((*stages, *tasks), (1, 1));
+                for (tasks, pipes) in &trace.selection_fragments {
+                    assert_eq!(*tasks, 1);
                     fragments.push((width, pipes.clone()));
                 }
             }

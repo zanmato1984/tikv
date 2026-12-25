@@ -1,18 +1,16 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 //! Observe real BP calls only for a request with an installed probe.
-//! Weak references compare identity without retaining a pipe or waking a lane.
+//! Weak references compare identity without retaining a pipe.
 use std::sync::Weak;
 
-use broken_pipeline::{PipeOperator, Resumer, SharedSourceOp};
+use broken_pipeline::{PipeOperator, SharedSourceOp};
 
 use super::*;
 
 #[derive(Debug, Default)]
 pub(crate) struct Probe {
     pub calls: Vec<(usize, String, Weak<dyn PipeOperator<TiForthTypes>>)>,
-    pub waits: Vec<(usize, bool, Weak<dyn Resumer>)>,
-    pub finished: Vec<usize>,
 }
 
 pub(crate) type Watch = Arc<Mutex<Probe>>;

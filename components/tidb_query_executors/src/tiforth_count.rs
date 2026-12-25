@@ -5,17 +5,11 @@
 //! endpoint's allocator binding. Only a bounded page is converted back to
 //! TiKV's native column representation for the existing response encoder.
 
-use std::{
-    future::{Future, poll_fn},
-    num::NonZeroUsize,
-    sync::{Arc, Mutex},
-    task::Poll,
-};
+use std::{num::NonZeroUsize, sync::Arc};
 
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
-use broken_pipeline::{OpOutput, SharedResumer, SourceOperator, TaskContext};
 use codec::prelude::NumberDecoder;
 use tidb_query_common::{
     Result,
@@ -36,17 +30,18 @@ use tidb_query_datatype::{
 use tidb_query_datatype::{FieldTypeTp, builder::FieldTypeBuilder};
 use tiforth_functions::aggregate::{CountArgument, CountMode};
 use tiforth_memory::HostMemory;
-use tiforth_operator::{
-    Batch,
-    batch_rows::{Page, materialize},
-};
+use tiforth_operator::{Batch, batch_rows::Page};
+use tiforth_pipeline::push::Breaker;
 #[cfg(any(test, feature = "testexport"))]
 use tikv_util::memory::MemoryQuota;
 #[cfg(test)]
 use tipb::AggFunctionMode;
 use tipb::{Aggregation, Expr, ExprType, FieldType};
 
-use self::product::{Error as HashAggError, Types as HashAggTypes};
+use self::{
+    product::{Error as HashAggError, Types as HashAggTypes},
+    run::{Run, Step},
+};
 use crate::{interface::*, runner::BATCH_MAX_SIZE, tiforth_wire::WriteBack};
 
 /// Result page of the grouped COUNT route: up to one runner batch, whatever
@@ -62,6 +57,8 @@ pub(crate) use grouped::{AggregateKind, BlockingPlan};
 mod budget;
 #[path = "tiforth_product_hash_agg.rs"]
 pub(crate) mod product;
+#[path = "tiforth_run.rs"]
+mod run;
 pub(crate) use budget::Budget;
 #[path = "tiforth_resolved_count.rs"]
 pub(crate) mod resolved;
@@ -124,19 +121,13 @@ impl CountPlan {
         mut result: Option<Box<ResultStages>>,
     ) -> Result<CountExec<Src>> {
         let memory = quota.host();
-        let input = Arc::new(Input::new(
-            tasks,
-            budget,
-            true,
-            memory.clone(),
-            Arc::new(Schema::new(vec![Field::new(
-                "key",
-                DataType::Int64,
-                self.key_nullable,
-            )])),
-        ));
+        let input = Arc::new(Schema::new(vec![Field::new(
+            "key",
+            DataType::Int64,
+            self.key_nullable,
+        )]));
         let aggregate = product::bind(
-            input.schema.clone(),
+            input.clone(),
             self.argument,
             self.mode,
             self.time_zone,
@@ -151,8 +142,7 @@ impl CountPlan {
             output.field(0).clone().with_nullable(key_nullable),
             output.field(1).clone(),
         ]));
-        let reader = input.clone();
-        let pipes = result.as_mut().map_or_else(Vec::new, |result| {
+        let suffix = result.as_mut().map_or_else(Vec::new, |result| {
             result.pipes(
                 #[cfg(feature = "testexport")]
                 Some(crate::tiforth_stream::linear::CountTrace {
@@ -161,11 +151,23 @@ impl CountPlan {
                 }),
             )
         });
-        let pull = product::serial(
-            "TiKV grouped count",
-            &input.budget,
-            product::prepare_count(aggregate, reader, memory, pipes),
-        );
+        // A refused allocation is the first page's error, not one of the plan.
+        let run = aggregate
+            .sink::<HashAggTypes>(memory.clone())
+            .map_err(diagnostic)
+            .map(|sink| {
+                Run::new(
+                    "TiKV grouped count",
+                    tasks.get(),
+                    vec![Breaker {
+                        pipes: Vec::new(),
+                        sink,
+                    }],
+                    suffix,
+                    budget,
+                    memory.clone(),
+                )
+            });
         Ok(CountExec {
             result,
             #[cfg(feature = "testexport")]
@@ -176,7 +178,8 @@ impl CountPlan {
             slots: self.slots,
             declared_output,
             input,
-            pull,
+            memory,
+            run,
             #[cfg(any(test, feature = "testexport"))]
             boundary: Default::default(),
             direct: Default::default(),
@@ -222,208 +225,6 @@ pub(crate) fn count_columns(page: &RecordBatch) -> Result<LazyBatchColumnVec> {
     Ok(columns.into())
 }
 
-// BP's source callback is synchronous. Park it, return to the host, then poll
-// the real async TiKV scan once. No nested runtime or blocking thread is
-// needed.
-enum Slot {
-    Empty,
-    Waiting(SharedResumer),
-    Page { keys: Batch, last: bool },
-    Consumed { rows: usize, last: bool },
-    Eof,
-}
-
-/// The aggregate's input stage. Each task has its own slot; source pages go
-/// to the tasks in turn, and the host fetches the next page only when the
-/// task whose turn it is parks for it. One page is in flight.
-struct Input {
-    budget: Budget,
-    slots: Vec<Mutex<Slot>>,
-    turn: Mutex<usize>,
-    record_rows_on_consume: bool,
-    memory: HostMemory,
-    schema: Arc<Schema>,
-}
-
-impl Input {
-    fn new(
-        tasks: NonZeroUsize,
-        budget: Budget,
-        record_rows_on_consume: bool,
-        memory: HostMemory,
-        schema: Arc<Schema>,
-    ) -> Self {
-        Self {
-            slots: (0..tasks.get()).map(|_| Mutex::new(Slot::Empty)).collect(),
-            turn: Mutex::new(0),
-            budget,
-            record_rows_on_consume,
-            memory,
-            schema,
-        }
-    }
-
-    fn tasks(&self) -> usize {
-        self.slots.len()
-    }
-
-    /// The park of the task whose turn it is, once it asks for a page.
-    fn waiter(&self) -> Option<SharedResumer> {
-        let turn = *self.turn.lock().unwrap();
-        match &*self.slots[turn].lock().unwrap() {
-            Slot::Waiting(w) => Some(w.clone()),
-            _ => None,
-        }
-    }
-
-    /// Returns whether this was the last source page.
-    fn supply(
-        &self,
-        result: BatchExecuteResult,
-        key: usize,
-        mut direct: Option<crate::tiforth_direct::DirectPage>,
-    ) -> Result<bool> {
-        let drained = result.is_drained?;
-        // The route is selected only for an unpaged unary request.
-        if drained == BatchExecIsDrain::PagingDrain {
-            return Err(diagnostic("unexpected paged input"));
-        }
-        let last = drained == BatchExecIsDrain::Drain;
-        let rows = result.logical_rows;
-        if let Some(page) = direct.as_mut() {
-            // The dedicated COUNT input binds an integer word, which
-            // consults neither session settings nor warning state.
-            page.activate(
-                key,
-                &rows,
-                &mut crate::tiforth_projection::resolved::input_context(Default::default()),
-            )?;
-        }
-        let array: Option<ArrayRef> = if rows.is_empty() {
-            None
-        } else if let Some(page) = direct.as_ref().filter(|page| page.has(key)) {
-            Some(page.read(key, &rows, &DataType::Int64, &self.memory)?)
-        } else {
-            // Decode selected rows directly into the admitted Arrow buffer;
-            // don't materialize a second, uncharged vector of keys.
-            let column = &result.physical_columns[key];
-            let len = rows.len();
-            let values = rows.into_iter().map(|row| match column {
-                LazyBatchColumn::Raw(raw) => Ok(decode_int_datum(&raw[row])?),
-                LazyBatchColumn::Decoded(VectorValue::Int(values)) => {
-                    Ok(values.get_option_ref(row).copied())
-                }
-                _ => Err(diagnostic("non-integer group column")),
-            });
-            Some(Arc::new(product::input_keys(
-                &self.memory,
-                len,
-                self.schema.field(0).is_nullable(),
-                values,
-            )?))
-        };
-        let page = array
-            .map(|array| {
-                let rows = array.len();
-                tiforth_types::record_batch_with_source_validity(&self.schema, vec![array], rows)
-                    .map(Arc::new)
-                    .map_err(diagnostic)
-            })
-            .transpose()?;
-        self.place(page, last);
-        Ok(last)
-    }
-
-    /// Hand a page to the task whose turn it is; the caller resumes that
-    /// task's park. The last page also ends every other task's input and
-    /// resumes the tasks parked for it.
-    fn place(&self, page: Option<Page>, last: bool) {
-        self.place_batch(page.map(Batch::all), last)
-    }
-
-    fn place_batch(&self, page: Option<Batch>, last: bool) {
-        let mut turn = self.turn.lock().unwrap();
-        let placed = page.is_some();
-        *self.slots[*turn].lock().unwrap() = match page {
-            Some(keys) => Slot::Page { keys, last },
-            None if last => Slot::Eof,
-            None => Slot::Empty,
-        };
-        if last {
-            for (task, slot) in self.slots.iter().enumerate() {
-                if task == *turn {
-                    continue;
-                }
-                let mut slot = slot.lock().unwrap();
-                let parked = match std::mem::replace(&mut *slot, Slot::Eof) {
-                    Slot::Waiting(waiter) => Some(waiter),
-                    // Record the consumed page's work before the end.
-                    Slot::Consumed { rows, .. } => {
-                        *slot = Slot::Consumed { rows, last: true };
-                        None
-                    }
-                    _ => None,
-                };
-                drop(slot);
-                if let Some(waiter) = parked {
-                    waiter.resume();
-                }
-            }
-        } else if placed {
-            *turn = (*turn + 1) % self.slots.len();
-        }
-    }
-}
-
-impl SourceOperator<HashAggTypes> for Input {
-    fn name(&self) -> &str {
-        "TiKV blocking input"
-    }
-
-    fn source(
-        &self,
-        ctx: &TaskContext<HashAggTypes>,
-        task: usize,
-    ) -> std::result::Result<OpOutput<Batch>, HashAggError> {
-        let mut slot = self
-            .slots
-            .get(task)
-            .ok_or(HashAggError::Protocol("aggregate input task out of range"))?
-            .lock()
-            .unwrap();
-        let waiter = match std::mem::replace(&mut *slot, Slot::Empty) {
-            Slot::Page { keys, last } => {
-                *slot = Slot::Consumed {
-                    rows: keys.len(),
-                    last,
-                };
-                return Ok(OpOutput::SourcePipeHasMore(keys));
-            }
-            Slot::Consumed { rows, last } => {
-                // A task reaches its source again only after its sink has
-                // consumed this page. Keep TiKV's existing wire RU category
-                // for hash aggregation, independent of the selection metric.
-                if self.record_rows_on_consume {
-                    record_executor_work(ExecutorName::batch_fast_hash_aggr, rows as u64);
-                }
-                if last {
-                    *slot = Slot::Eof;
-                    return Ok(OpOutput::Finished(None));
-                }
-                ctx.make_resumer()?
-            }
-            Slot::Eof => {
-                *slot = Slot::Eof;
-                return Ok(OpOutput::Finished(None));
-            }
-            Slot::Empty => ctx.make_resumer()?,
-            Slot::Waiting(waiter) => waiter,
-        };
-        *slot = Slot::Waiting(waiter.clone());
-        Ok(OpOutput::Blocked(waiter))
-    }
-}
-
 pub(crate) struct CountExec<Src> {
     pub(crate) result: Option<Box<ResultStages>>,
     #[cfg(feature = "testexport")]
@@ -433,8 +234,10 @@ pub(crate) struct CountExec<Src> {
     schema: Vec<FieldType>,
     slots: Vec<usize>,
     declared_output: Arc<Schema>,
-    input: Arc<Input>,
-    pull: tiforth_pipeline::pull::BatchPull<HashAggError>,
+    /// The one-column input of the aggregate.
+    input: Arc<Schema>,
+    memory: HostMemory,
+    run: Result<Run>,
     /// The key column the scan decodes for this COUNT.
     #[cfg(any(test, feature = "testexport"))]
     boundary: crate::runner::routes::boundary::Boundary,
@@ -466,53 +269,65 @@ impl<Src> CountExec<Src> {
         self.direct = direct;
         self
     }
+
+    fn run(&mut self) -> Result<&mut Run> {
+        let stopped = || diagnostic("operator already stopped");
+        self.run
+            .as_mut()
+            .map_err(|error| std::mem::replace(error, stopped()))
+    }
 }
 
-enum Step {
-    Input(SharedResumer),
-    Output(Option<Page>),
-}
-
-async fn poll_next(
-    pull: &mut tiforth_pipeline::pull::BatchPull<HashAggError>,
-    input: &Input,
-    max_rows: usize,
-) -> Result<Step> {
-    input.budget.checkpoint().await?;
-    let max_rows = NonZeroUsize::new(max_rows.max(1)).unwrap();
-    let mut next = std::pin::pin!(pull.next(max_rows));
-    poll_fn(|cx| match next.as_mut().poll(cx) {
-        Poll::Ready(page) => Poll::Ready(
-            page.map_err(|error| match error {
-                HashAggError::Stream(error) => crate::tiforth_projection::diagnostic(
-                    crate::tiforth_resolved::projection_failure(error),
-                ),
-                HashAggError::Deadline(error) => error.into(),
-                HashAggError::Ordering(error) => other_err!("TiForth TopN: {}", error),
-                HashAggError::Operator(tiforth_operator::aggregate::AggregateError::Distinct(
-                    tiforth_functions::aggregate::DistinctCountError::BadNumber,
-                )) => tidb_query_datatype::expr::Error::tiforth_sql_condition(
-                    8029,
-                    b"Bad Number".to_vec(),
-                )
-                .into(),
-                error => diagnostic(error),
-            })
-            .and_then(|page| {
-                // The rows the aggregate result carries, as one dense page.
-                let page = page.map(|page| materialize(&page, &input.memory));
-                page.transpose().map(Step::Output).map_err(diagnostic)
-            }),
-        ),
-        // A time slice can end with a concurrent lane requesting input.
-        // Yield to the scheduler before satisfying that demand.
-        Poll::Pending if input.budget.yielding() => Poll::Pending,
-        Poll::Pending => match input.waiter() {
-            Some(waiter) => Poll::Ready(Ok(Step::Input(waiter))),
-            None => Poll::Pending,
-        },
-    })
-    .await
+/// The keys of a scan page, and whether it is the last page.
+fn keys(
+    result: BatchExecuteResult,
+    key: usize,
+    mut direct: Option<crate::tiforth_direct::DirectPage>,
+    schema: &Arc<Schema>,
+    memory: &HostMemory,
+) -> Result<(Option<Batch>, bool)> {
+    let drained = result.is_drained?;
+    // The route is selected only for an unpaged unary request.
+    if drained == BatchExecIsDrain::PagingDrain {
+        return Err(diagnostic("unexpected paged input"));
+    }
+    let last = drained == BatchExecIsDrain::Drain;
+    let rows = result.logical_rows;
+    if let Some(page) = direct.as_mut() {
+        // The dedicated COUNT input binds an integer word, which
+        // consults neither session settings nor warning state.
+        page.activate(
+            key,
+            &rows,
+            &mut crate::tiforth_projection::resolved::input_context(Default::default()),
+        )?;
+    }
+    if rows.is_empty() {
+        return Ok((None, last));
+    }
+    let len = rows.len();
+    let array: ArrayRef = if let Some(page) = direct.as_ref().filter(|page| page.has(key)) {
+        page.read(key, &rows, &DataType::Int64, memory)?
+    } else {
+        // Decode selected rows directly into the admitted Arrow buffer;
+        // don't materialize a second, uncharged vector of keys.
+        let column = &result.physical_columns[key];
+        let values = rows.into_iter().map(|row| match column {
+            LazyBatchColumn::Raw(raw) => Ok(decode_int_datum(&raw[row])?),
+            LazyBatchColumn::Decoded(VectorValue::Int(values)) => {
+                Ok(values.get_option_ref(row).copied())
+            }
+            _ => Err(diagnostic("non-integer group column")),
+        });
+        let nullable = schema.field(0).is_nullable();
+        Arc::new(product::input_keys(memory, len, nullable, values)?)
+    };
+    let page = tiforth_types::record_batch_with_source_validity(schema, vec![array], len)
+        .map_err(diagnostic)?;
+    // As in FastHashAgg, a key error incurs no grouped work, and the work
+    // counts before the group table changes.
+    record_executor_work(ExecutorName::batch_fast_hash_aggr, len as u64);
+    Ok((Some(Batch::from(page)), last))
 }
 
 impl<Src: BatchExecutor> CountExec<Src> {
@@ -523,20 +338,20 @@ impl<Src: BatchExecutor> CountExec<Src> {
         if self.result.as_deref().is_some_and(ResultStages::satisfied) {
             return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain));
         }
-        let mut step = poll_next(&mut self.pull, &self.input, COUNT_OUTPUT_ROWS).await?;
-        if let Step::Input(waiter) = step {
+        let mut step = self.run()?.next().await?;
+        if let Step::Input = step {
             let mut input = self.src.next_batch(BATCH_MAX_SIZE).await;
             *warnings = std::mem::take(&mut input.warnings);
             let page = self.direct.take(input.physical_columns.rows_len())?;
-            let last = {
+            let (page, last) = {
                 #[cfg(any(test, feature = "testexport"))]
                 let mut meter = self.boundary.input();
                 #[cfg(any(test, feature = "testexport"))]
                 let _interval =
                     meter.interval(input.is_drained.is_ok() && !input.logical_rows.is_empty());
-                self.input.supply(input, self.key, page)?
+                keys(input, self.key, page, &self.input, &self.memory)?
             };
-            waiter.resume();
+            self.run()?.supply(page, last)?;
             if !last {
                 // Let the runner check the request deadline between scan
                 // batches.
@@ -545,10 +360,10 @@ impl<Src: BatchExecutor> CountExec<Src> {
             // No scan batch follows the last one: take the first result page
             // in the same call, as native aggregation returns its result with
             // the last source batch.
-            step = poll_next(&mut self.pull, &self.input, COUNT_OUTPUT_ROWS).await?;
+            step = self.run()?.next().await?;
         }
         match step {
-            Step::Input(_) => Err(diagnostic("input requested after the last source page")),
+            Step::Input => Err(diagnostic("input requested after the last source page")),
             Step::Output(None) => {
                 #[cfg(all(test, feature = "testexport"))]
                 crate::tiforth_count_test::record_eof(&self.quota);
@@ -715,7 +530,10 @@ impl<Src: BatchExecutor> BatchExecutor for CountExec<Src> {
 
 #[cfg(test)]
 mod tests {
+    use std::task::Poll;
+
     use futures::executor::block_on;
+    use tiforth_pipeline::push::Turn;
     use tipb_helper::ExprDefBuilder;
 
     use super::*;
@@ -842,72 +660,50 @@ mod tests {
         assert_eq!(first.is_drained.unwrap(), BatchExecIsDrain::Remain);
         assert_eq!(exec.src.results.len(), 127);
         budget.expire_slice();
+        // The slice ends inside the run, before its next BP step.
+        assert!(matches!(exec.run().unwrap().turn(), Ok(Turn::Yielded)));
         {
-            // Poll the real in-flight BP group directly. A yield in the
-            // host-side checkpoint alone would not satisfy this assertion.
-            let mut pull = std::pin::pin!(exec.pull.next(NonZeroUsize::MIN));
+            let mut next = std::pin::pin!(exec.run().unwrap().next());
             let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            assert!(pull.as_mut().poll(&mut cx).is_pending());
+            assert!(next.as_mut().poll(&mut cx).is_pending());
             assert!(budget.yielding());
-            assert!(exec.input.waiter().is_none());
             std::thread::sleep(deadline.remaining_duration() + Duration::from_millis(5));
             assert!(deadline.check().is_err());
-            assert!(matches!(
-                pull.as_mut().poll(&mut cx),
-                Poll::Ready(Err(HashAggError::Deadline(_)))
-            ));
+            assert!(matches!(next.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
         }
+        assert!(matches!(exec.run().unwrap().turn(), Err(HashAggError::Deadline(_))));
         assert_eq!(exec.src.results.len(), 127);
-        assert!(exec.input.waiter().is_none());
         drop(exec);
         assert_eq!(quota.in_use(), 0);
     }
 
     #[test]
-    fn draining_a_partial_result_rechecks_the_request_slice() {
+    fn draining_a_result_rechecks_the_request_slice() {
         use std::{future::Future, task::Context};
+        let keys: Vec<_> = (0..2 * COUNT_OUTPUT_ROWS as i64).collect();
+        let rows: Vec<_> = (0..keys.len()).collect();
         let quota = Arc::new(MemoryQuota::new(16 << 20));
         let budget = Budget::default();
-        let mut exec = long_count(budget.clone(), quota.clone());
-        let input = &exec.input;
-        let mut groups = Vec::new();
-        loop {
-            let next = poll_next(&mut exec.pull, input, 1);
-            let step = if groups.len() == 1 {
-                // There are 31 groups left on the same terminal page.
-                // No new BP task step is needed to return the next one.
-                budget.expire_slice();
-                let mut next = std::pin::pin!(next);
-                let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-                assert!(next.as_mut().poll(&mut cx).is_pending());
-                assert!(budget.yielding());
-                block_on(next)
-            } else {
-                block_on(next)
-            }
+        let src = MockExecutor::new(
+            vec![key()],
+            vec![batch(&keys, &rows, BatchExecIsDrain::Drain)],
+        );
+        let mut exec = CountPlan::bind(&agg(), src.schema())
+            .unwrap()
+            .build(src, quota.clone(), NonZeroUsize::MIN, budget.clone())
             .unwrap();
-            match step {
-                Step::Input(signal) => {
-                    let page = block_on(exec.src.next_batch(1024));
-                    input.supply(page, exec.key, None).unwrap();
-                    signal.resume();
-                }
-                Step::Output(Some(page)) => {
-                    assert_eq!(page.num_rows(), 1);
-                    let value = |slot| {
-                        page.column(slot)
-                            .as_any()
-                            .downcast_ref::<Int64Array>()
-                            .unwrap()
-                            .value(0)
-                    };
-                    groups.push((value(0), value(1)));
-                }
-                Step::Output(None) => break,
-            }
+        let first = block_on(exec.next_batch(1));
+        assert_eq!(first.logical_rows.len(), COUNT_OUTPUT_ROWS);
+        budget.expire_slice();
+        {
+            let mut next = std::pin::pin!(exec.next_batch(1));
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            assert!(budget.yielding());
+            assert_eq!(block_on(next).logical_rows.len(), COUNT_OUTPUT_ROWS);
         }
-        groups.sort_unstable();
-        assert_eq!(groups, (0..32).map(|i| (i, 4096)).collect::<Vec<_>>());
+        let end = block_on(exec.next_batch(1));
+        assert_eq!(end.is_drained.unwrap(), BatchExecIsDrain::Drain);
         drop(exec);
         assert_eq!(quota.in_use(), 0);
     }
@@ -938,21 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn count_first_demand_is_single_and_uses_the_current_waker() {
-        use std::{
-            future::Future,
-            sync::atomic::{AtomicUsize, Ordering},
-            task::{Context, Wake, Waker},
-        };
-
-        #[derive(Default)]
-        struct Calls(AtomicUsize);
-        impl Wake for Calls {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
+    fn count_asks_for_a_page_without_waiting_for_it() {
         for width in [1, 4] {
             for cancelled in [true, false] {
                 let src = MockExecutor::new(
@@ -963,53 +745,29 @@ mod tests {
                     ],
                 );
                 let quota = Arc::new(MemoryQuota::new(1024 * 1024));
-                // Only the parked demand may wake the waker under test.
-                let budget = Budget::default();
-                budget.hold_slice();
                 let mut exec = CountPlan::bind(&agg(), src.schema())
                     .unwrap()
                     .build(
                         src,
                         quota.clone(),
                         NonZeroUsize::new(width).unwrap(),
-                        budget,
+                        Budget::default(),
                     )
                     .unwrap();
-                let old = Arc::new(Calls::default());
-                let new = Arc::new(Calls::default());
-                for calls in [&old, &new] {
-                    let waker = Waker::from(calls.clone());
-                    let mut cx = Context::from_waker(&waker);
-                    let mut pull = std::pin::pin!(exec.pull.next(NonZeroUsize::MIN));
-                    assert!(pull.as_mut().poll(&mut cx).is_pending());
+                // Asking again changes nothing, and an empty page that is not
+                // the last one is no page.
+                for _ in 0..2 {
+                    assert!(matches!(block_on(exec.run().unwrap().next()), Ok(Step::Input)));
                     assert!(quota.in_use() > 0);
-                    let slots = &exec.input.slots;
-                    assert_eq!(slots.len(), width);
-                    assert!(matches!(*slots[0].lock().unwrap(), Slot::Waiting(_)));
-                    assert!(
-                        slots[1..]
-                            .iter()
-                            .all(|s| matches!(*s.lock().unwrap(), Slot::Empty))
-                    );
+                    exec.run().unwrap().supply(None, false).unwrap();
                 }
-                let signal = exec.input.waiter().unwrap();
-                if cancelled {
-                    drop(exec);
-                    assert_eq!(quota.in_use(), 0);
-                    signal.resume();
-                    assert_eq!(new.0.load(Ordering::Relaxed), 0);
-                } else {
-                    // Empty and not drained. The first task will ask again.
-                    exec.input.place(None, false);
-                    signal.resume();
-                    assert_eq!(new.0.load(Ordering::Relaxed), 1);
+                if !cancelled {
                     let (mut rows, _) = drain_counts(&mut exec, 32);
                     rows.sort_unstable();
                     assert_eq!(rows, [(3, 2), (9, 3)]);
-                    drop(exec);
-                    assert_eq!(quota.in_use(), 0);
                 }
-                assert_eq!(old.0.load(Ordering::Relaxed), 0);
+                drop(exec);
+                assert_eq!(quota.in_use(), 0);
             }
         }
     }
@@ -1066,14 +824,13 @@ mod tests {
             let error = failed.is_drained.unwrap_err().to_string();
             assert!(error.contains("Denied"), "{error}");
             assert_eq!(exec.src.results.len(), 1);
-            assert!(exec.input.waiter().is_none());
             drop(exec);
             assert_eq!(quota.in_use(), 0);
         }
     }
 
     #[test]
-    fn count_first_empty_batches_do_not_advance_the_lane() {
+    fn count_reads_one_batch_per_call_even_an_empty_one() {
         for width in [1, 4] {
             let mut pages = Vec::new();
             for key in 0..=width {
@@ -1092,15 +849,12 @@ mod tests {
                     Default::default(),
                 )
                 .unwrap();
-            for i in 0..=width {
-                for turn in [i % width, (i + 1) % width] {
-                    let before = exec.src.results.len();
-                    let output = block_on(exec.next_batch(32));
-                    assert_eq!(exec.src.results.len(), before - 1);
-                    assert!(output.is_drained.unwrap().is_remain());
-                    assert!(output.logical_rows.is_empty());
-                    assert_eq!(*exec.input.turn.lock().unwrap(), turn);
-                }
+            for _ in 0..2 * (width + 1) {
+                let before = exec.src.results.len();
+                let output = block_on(exec.next_batch(32));
+                assert_eq!(exec.src.results.len(), before - 1);
+                assert!(output.is_drained.unwrap().is_remain());
+                assert!(output.logical_rows.is_empty());
             }
             let (mut rows, _) = drain_counts(&mut exec, 32);
             rows.sort_unstable();

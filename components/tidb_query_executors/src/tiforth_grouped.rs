@@ -436,13 +436,12 @@ impl InputProjection {
     }
 }
 
-// Keep the bound operators, not a running pull, until the runner has
-// visited the consumer of the result. Ordered aggregation is a pipe:
-// unlike the other two variants it has no separate output source.
+// Keep the bound operators, not a run, until the runner has visited the
+// consumer of the result. Ordered aggregation is a pipe: unlike the others
+// it has no separate output source.
 enum Bound {
     Breaker(SharedSinkOp<HashAggTypes>),
-    Scalar(ScalarAgg),
-    Ordered(OrderedAgg),
+    Pipe(SharedPipeOp<HashAggTypes>),
 }
 
 pub(crate) struct BlockingPlan {
@@ -458,7 +457,11 @@ struct BlockingState {
     aliases: Option<Vec<usize>>,
     first: InputProjection,
     arguments: Option<Box<InputProjection>>,
-    input: Arc<Input>,
+    /// What the keys and arguments make: the input of the operator.
+    input: Arc<Schema>,
+    tasks: NonZeroUsize,
+    budget: Budget,
+    memory: HostMemory,
     result: Output,
     config: Arc<EvalConfig>,
     quota: crate::tiforth_memory::OperatorMemory,
@@ -592,14 +595,8 @@ impl BlockingPlan {
         )
         .map_err(diagnostic)?;
         let declared_output = host_output_schema(bound.output_schema(), native)?;
-        let input = Arc::new(Input::new(
-            bound.input_tasks(),
-            budget,
-            false,
-            memory.clone(),
-            schema,
-        ));
-        let sink = bound.sink::<HashAggTypes>(memory);
+        let tasks = bound.input_tasks();
+        let sink = bound.sink::<HashAggTypes>(memory.clone());
         Ok(Binding::Bound(Self {
             bound: Bound::Breaker(sink),
             pipes: Vec::new(),
@@ -610,7 +607,10 @@ impl BlockingPlan {
                 aliases: None,
                 first: InputProjection::new(inputs, Some(projection)),
                 arguments: None,
-                input,
+                input: schema,
+                tasks,
+                budget,
+                memory,
                 result: Output::TopN {
                     limit,
                     rows: 0,
@@ -717,7 +717,10 @@ impl BlockingPlan {
                 )?;
                 pipes.push(Arc::new(projection));
             }
-            (Output::Ordered, Bound::Ordered(bound), declared_output)
+            let pipe = bound
+                .pipe(0, memory.clone(), || Ok(()))
+                .map_err(diagnostic)?;
+            (Output::Ordered, Bound::Pipe(pipe), declared_output)
         } else {
             let calls = plan.calls.len();
             // TiKV returns no scalar row for empty input, including the
@@ -742,9 +745,9 @@ impl BlockingPlan {
                 Binding::Native(reason) => return Ok(Binding::Native(reason)),
             };
             let declared_output = host_output_schema(bound.output_schema(), &output)?;
-            (Output::Scalar(calls), Bound::Scalar(bound), declared_output)
+            let sink = bound.sink(memory.clone()).map_err(diagnostic)?;
+            (Output::Scalar(calls), Bound::Breaker(sink), declared_output)
         };
-        let input = Arc::new(Input::new(tasks, budget, false, memory.clone(), schema));
         Ok(Binding::Bound(Self {
             bound,
             pipes,
@@ -755,7 +758,10 @@ impl BlockingPlan {
                 aliases: None,
                 first: InputProjection::new(inputs, None),
                 arguments: None,
-                input,
+                input: schema,
+                tasks,
+                budget,
+                memory,
                 result,
                 config,
                 quota,
@@ -895,17 +901,14 @@ impl BlockingPlan {
             None => build()?,
         };
         let declared_output = host_output_schema(bound.output_schema(), &output)?;
-        let input = Arc::new(Input::new(tasks, budget, false, memory.clone(), schema));
         let (sink, progress) = if shape.route == HashAggRoute::ResidentWithProgress {
             let (sink, progress) = bound
-                .sink_with_group_progress::<HashAggTypes>(memory, || Ok(()))
+                .sink_with_group_progress::<HashAggTypes>(memory.clone(), || Ok(()))
                 .map_err(diagnostic)?;
             (sink, Some(progress))
         } else {
-            (
-                bound.sink::<HashAggTypes>(memory).map_err(diagnostic)?,
-                None,
-            )
+            let sink = bound.sink::<HashAggTypes>(memory.clone());
+            (sink.map_err(diagnostic)?, None)
         };
         Ok(Binding::Bound(Self {
             bound: Bound::Breaker(sink),
@@ -919,7 +922,10 @@ impl BlockingPlan {
                 arguments: arguments.zip(arg_projection).map(|(args, projection)| {
                     Box::new(InputProjection::new(args, Some(projection)))
                 }),
-                input,
+                input: schema,
+                tasks,
+                budget,
+                memory,
                 result: Output::Groups(progress),
                 config,
                 quota,
@@ -993,7 +999,6 @@ impl BlockingPlan {
             pipes.insert(0, Arc::new(read));
             Box::new(src.into_feed(root, routes, &mut pipes))
         });
-        let reader = plan.input.clone();
         let suffix = result.as_mut().map_or_else(Vec::new, |tail| {
             tail.pipes(
                 #[cfg(feature = "testexport")]
@@ -1002,10 +1007,14 @@ impl BlockingPlan {
         });
         let (channels, reports): (Vec<_>, Vec<_>) = links.into_iter().unzip();
         let channels = std::iter::once(fused::Channel { bound, pipes }).chain(channels);
-        let pull = product::serial(
+        let (breakers, suffix) = fused::stages(channels, suffix);
+        let run = Run::new(
             "TiKV blocking result",
-            &plan.input.budget,
-            fused::prepare(reader, channels, suffix),
+            plan.tasks.get(),
+            breakers,
+            suffix,
+            plan.budget.clone(),
+            plan.memory.clone(),
         );
         BlockingExec {
             reports,
@@ -1013,8 +1022,7 @@ impl BlockingPlan {
             plan,
             feed,
             result,
-            pull: Some(pull),
-            waiter: None,
+            run: Some(run),
             emitted: 0,
             has_input: false,
             arrow: None,
@@ -1051,7 +1059,7 @@ impl BlockingState {
         let first = self.first.project(
             columns,
             rows,
-            &self.input.memory,
+            &self.memory,
             warnings,
             direct.as_deref_mut(),
             #[cfg(any(test, feature = "testexport"))]
@@ -1067,7 +1075,7 @@ impl BlockingState {
                     let rest = args.project(
                         columns,
                         rows,
-                        &self.input.memory,
+                        &self.memory,
                         warnings,
                         direct,
                         #[cfg(any(test, feature = "testexport"))]
@@ -1080,7 +1088,7 @@ impl BlockingState {
                         .cloned()
                         .collect();
                     let page = tiforth_types::record_batch_with_source_validity(
-                        &self.input.schema,
+                        &self.input,
                         arrays,
                         first.num_rows(),
                     )
@@ -1152,9 +1160,8 @@ pub(crate) struct BlockingExec<Src: BatchExecutor> {
     reports: Vec<fused::Report>,
     src: Src,
     plan: BlockingState,
-    pull: Option<tiforth_pipeline::pull::BatchPull<HashAggError>>,
+    run: Option<Run>,
     pub(crate) result: Option<Box<ResultStages>>,
-    waiter: Option<SharedResumer>,
     /// Progress of the scalar or ordered aggregate within this request.
     emitted: u64,
     has_input: bool,
@@ -1202,12 +1209,14 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         self
     }
 
-    async fn next(&mut self, rows: usize) -> Result<Step> {
-        let pull = self
-            .pull
+    fn run(&mut self) -> Result<&mut Run> {
+        self.run
             .as_mut()
-            .ok_or_else(|| diagnostic("operator already stopped"))?;
-        let mut step = poll_next(pull, &self.plan.input, rows).await?;
+            .ok_or_else(|| diagnostic("operator already stopped"))
+    }
+
+    async fn next(&mut self) -> Result<Step> {
+        let mut step = self.run()?.next().await?;
         if let Step::Output(Some(page)) = &mut step {
             if let Some(aliases) = &self.plan.aliases {
                 *page = Arc::new(page.project(aliases).map_err(diagnostic)?);
@@ -1241,13 +1250,13 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         let mut charge = OwnedAllocated::new(self.plan.quota.pool().clone());
         let mut count = 0usize;
         loop {
-            let page = match self.next(BATCH_MAX_SIZE).await? {
+            let page = match self.next().await? {
                 Step::Output(Some(page)) => page,
                 Step::Output(None) => break,
-                Step::Input(_) => return Err(diagnostic("input requested after EOF")),
+                Step::Input => return Err(diagnostic("input requested after EOF")),
             };
             #[cfg(test)]
-            self.plan.input.budget.on_collected_page();
+            self.plan.budget.on_collected_page();
             count = count
                 .checked_add(page.num_rows())
                 .filter(|&n| n <= expected)
@@ -1339,7 +1348,7 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         let mut closing = drained;
         let previous = self.emitted;
         loop {
-            let step = self.next(BATCH_MAX_SIZE).await;
+            let step = self.next().await;
             let typed = &self.plan.first.typed;
             typed.take_warnings(warnings);
             if let Some(err) = typed.take_error() {
@@ -1387,22 +1396,20 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                     }
                     return Ok((result, closing));
                 }
-                Step::Input(waiter) => {
+                Step::Input => {
                     if let Some(feed) = self.feed.as_mut().filter(|f| f.in_flight()) {
                         self.has_input |= feed.finish(warnings)? != 0;
                         if feed.satisfied() {
                             closing = BatchExecIsDrain::Drain;
                         }
                         if closing.stop() {
-                            self.plan.input.place(None, true);
-                            waiter.resume();
+                            self.run()?.supply(None, true)?;
                             continue;
                         }
                     }
                     if self.stopped_early() {
                         closing = BatchExecIsDrain::Drain;
-                        self.plan.input.place(None, true);
-                        waiter.resume();
+                        self.run()?.supply(None, true)?;
                         continue;
                     }
                     if closing.stop() {
@@ -1416,10 +1423,8 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                             .is_some_and(|limit| self.src.peek_scanned_rows_sum() as u64 >= limit)
                     {
                         closing = BatchExecIsDrain::PagingDrain;
-                        self.plan.input.place(None, true);
-                        waiter.resume();
+                        self.run()?.supply(None, true)?;
                     } else {
-                        self.waiter = Some(waiter);
                         return Ok((result, BatchExecIsDrain::Remain));
                     }
                 }
@@ -1435,12 +1440,11 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         self.result.as_deref().is_some_and(ResultStages::satisfied)
     }
 
-    // Resume the input channel and consume the page before asking TiKV
-    // for a new one. The final host page is closed at the source park so
-    // even a final LIMIT can supply fewer rows than the scan returned.
+    // Consume the page before asking TiKV for a new one. The input ends
+    // once the run asks for more, so even a final LIMIT can supply fewer
+    // rows than the scan returned.
     async fn supply_stream(
         &mut self,
-        waiter: SharedResumer,
         warnings: &mut EvalWarnings,
     ) -> Result<(LazyBatchColumnVec, BatchExecIsDrain)> {
         let feed = self.feed.as_mut().unwrap();
@@ -1465,13 +1469,12 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
             #[cfg(any(test, feature = "testexport"))]
             &self.boundary,
         )?;
-        self.plan.input.place_batch(input, false);
-        waiter.resume();
+        self.run()?.supply(input, false)?;
         let runs = matches!(self.plan.result, Output::Ordered | Output::Scalar(_));
         if runs {
             return self.advance_runs(drained, warnings).await;
         }
-        let step = self.next(BATCH_MAX_SIZE).await;
+        let step = self.next().await;
         let feed = self.feed.as_mut().unwrap();
         let count = feed.finish(warnings)?;
         self.plan.first.typed.take_warnings(warnings);
@@ -1487,21 +1490,19 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         if feed.satisfied() {
             drained = BatchExecIsDrain::Drain;
         }
-        let Step::Input(next) = step? else {
+        let Step::Input = step? else {
             return Err(diagnostic("breaker output before input close"));
         };
         if let Output::TopN { rows, limit, .. } = &mut self.plan.result {
             *rows = rows.saturating_add(count).min(*limit);
         }
         if matches!(self.plan.result, Output::Groups(Some(_))) {
-            return self.page_groups(next, drained).await;
+            return self.page_groups(drained).await;
         }
         if !drained.stop() {
-            self.waiter = Some(next);
             return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Remain));
         }
-        self.plan.input.place(None, true);
-        next.resume();
+        self.run()?.supply(None, true)?;
         if let Output::TopN { rows, .. } = self.plan.result {
             return Ok((self.finish_page(rows).await?, BatchExecIsDrain::Drain));
         }
@@ -1518,12 +1519,8 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         {
             return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain));
         }
-        let step = match self.waiter.take() {
-            Some(waiter) => Step::Input(waiter),
-            None => self.next(BATCH_MAX_SIZE).await?,
-        };
-        let waiter = match step {
-            Step::Input(waiter) => waiter,
+        match self.next().await? {
+            Step::Input => {}
             Step::Output(Some(page)) => {
                 let columns = match &mut self.arrow {
                     Some(arrow) => {
@@ -1543,7 +1540,7 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
             }
         };
         if self.feed.is_some() {
-            return self.supply_stream(waiter, warnings).await;
+            return self.supply_stream(warnings).await;
         }
         let mut child = self.src.next_batch(BATCH_MAX_SIZE).await;
         warnings.merge(&mut child.warnings);
@@ -1559,8 +1556,8 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
             &mut self.boundary.input(),
         )?;
         let budget = matches!(self.plan.result, Output::Groups(Some(_)));
-        self.plan.input.place(page, !budget && drained.stop());
-        waiter.resume();
+        self.run()?
+            .supply(page.map(Batch::all), !budget && drained.stop())?;
         match self.plan.result {
             Output::Ordered | Output::Scalar(_) => {
                 self.has_input |= !child.logical_rows.is_empty();
@@ -1572,18 +1569,16 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
             Output::Groups(Some(_)) => {}
             _ => return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Remain)),
         }
-        // In a single-task pipeline, the next source park acknowledges
-        // consumption by the sink, even for an empty selection. Never pull
-        // a speculative batch to find out if this page is complete.
-        let Step::Input(next) = self.next(BATCH_MAX_SIZE).await? else {
+        // The run asks for input once the sink has consumed the page. Never
+        // pull a speculative batch to find out if this page is complete.
+        let Step::Input = self.next().await? else {
             return Err(diagnostic("aggregate output before page close"));
         };
-        self.page_groups(next, drained).await
+        self.page_groups(drained).await
     }
 
     async fn page_groups(
         &mut self,
-        next: SharedResumer,
         drained: BatchExecIsDrain,
     ) -> Result<(LazyBatchColumnVec, BatchExecIsDrain)> {
         let Output::Groups(Some(progress)) = &self.plan.result else {
@@ -1604,11 +1599,9 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         } else if drained == BatchExecIsDrain::Drain {
             BatchExecIsDrain::Drain
         } else {
-            self.waiter = Some(next);
             return Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Remain));
         };
-        self.plan.input.place(None, true);
-        next.resume();
+        self.run()?.supply(None, true)?;
         Ok((self.finish_page(groups).await?, end))
     }
 }
@@ -1673,9 +1666,7 @@ impl<Src: BatchExecutor> BatchExecutor for BlockingExec<Src> {
         if !matches!(status, Ok(BatchExecIsDrain::Remain)) {
             // A failed input projection can leave a populated sink parked.
             // Refund it now, even if the runner retains the executor.
-            self.waiter = None;
-            self.pull = None;
-            self.plan.input.place(None, true);
+            self.run = None;
         }
         #[cfg(feature = "testexport")]
         if let Some(observer) = &self.observer {
@@ -1867,7 +1858,7 @@ fn read_back_input_schemas_equal_the_bound_output_schema() {
     .into_option()
     .expect("TopN must bind");
     assert_eq!(
-        *plan.state.input.schema,
+        *plan.state.input,
         bound_output_schema(&[column(0), column(1), sum.clone()], "read-back-top-n")
     );
 
@@ -1899,7 +1890,7 @@ fn read_back_input_schemas_equal_the_bound_output_schema() {
     .into_option()
     .expect("the scalar aggregate must bind");
     assert_eq!(
-        *plan.state.input.schema,
+        *plan.state.input,
         bound_output_schema(&[column(0), sum], "read-back-scalar-agg")
     );
 }
@@ -1961,7 +1952,10 @@ fn a_refused_hash_aggregate_builds_no_input_projection() {
 
 #[test]
 fn top_n_collection_yields_between_output_pages_without_losing_rows() {
-    use std::{future::Future, task::Context};
+    use std::{
+        future::{Future, poll_fn},
+        task::Context,
+    };
 
     use futures::executor::block_on;
     use tipb_helper::ExprDefBuilder;
@@ -2015,7 +2009,7 @@ fn top_n_collection_yields_between_output_pages_without_losing_rows() {
     .expect("TopN must bind");
     // TK-4: the TopN input is the schema its projection reports, not a copy.
     assert!(Arc::ptr_eq(
-        &plan.state.input.schema,
+        &plan.state.input,
         plan.state
             .first
             .projection

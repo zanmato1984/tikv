@@ -609,13 +609,12 @@ fn one_task_resumes_for_real_pages_and_continues_the_same_second_input() {
         let trace = observation.trace.lock().unwrap();
         assert_eq!(
             trace.selection_fragments,
-            [(1, 1, vec!["selection".into(), "selection".into()])]
+            [(1, vec!["selection".into(), "selection".into()])]
         );
         assert_eq!(trace.ordered_inputs, [(4, 4), (2, 2)]);
         assert_eq!(trace.pipe_inputs, 2);
         // A page's survivors leave in one offer (#187): no continuation.
         assert_eq!(trace.continuations, 0);
-        assert_eq!(trace.resumes, 1);
         // An upstream failure is terminal after the prefix is delivered,
         // and, as a native Selection that returns it, the stage has not
         // finished.
@@ -689,7 +688,7 @@ fn two_bp_tasks_share_the_complete_bound_selection_and_both_compiled_functions()
     assert_eq!(trace.bind_attempts, binds);
     assert_eq!(
         trace.selection_fragments,
-        [(1, 2, vec!["selection".into(), "selection".into()])]
+        [(2, vec!["selection".into(), "selection".into()])]
     );
     let probe = watch.lock().unwrap();
     for lane in [0, 1] {
@@ -1144,8 +1143,8 @@ fn nonnull_pages_keep_their_validity_binding_across_survivor_runs() {
     assert_eq!(quota.in_use(), 0);
 }
 
-// BP finishes each page in one offer and parks the lane for another
-// source page. Exercise both orders of physical validity on that lane.
+// A task waits for its next page and reads that page's own validity.
+// Exercise both orders of physical validity on one task.
 #[cfg(feature = "testexport")]
 #[test]
 fn parked_tasks_resume_with_their_own_page_validity() {
@@ -1158,8 +1157,6 @@ fn parked_tasks_resume_with_their_own_page_validity() {
         let expected = native_nonnull_rows(pages.clone(), &nonnull_less());
         let quota = Arc::new(MemoryQuota::new(64 << 20));
         let observation = observe("nonnull-parked-binding");
-        let watch: crate::tiforth_stream::probe::Watch = Arc::default();
-        observation.trace.lock().unwrap().stream = Some(watch.clone());
         let mut selected = select(
             &nonnull_less(),
             nonnull_pages(pages),
@@ -1182,13 +1179,6 @@ fn parked_tasks_resume_with_their_own_page_validity() {
             .collect();
         assert_eq!(layouts, [(0, reverse), (1, !reverse), (0, false)]);
         assert_eq!(trace.continuations, 0);
-        let probe = watch.lock().unwrap();
-        for lane in [0, 1] {
-            let wait = probe.waits.iter().find(|w| w.0 == lane && !w.1).unwrap();
-            let wake = probe.waits.iter().find(|w| w.0 == lane && w.1).unwrap();
-            assert!(wait.2.ptr_eq(&wake.2));
-        }
-        drop(probe);
         drop(trace);
         // The parallel continuation array belongs to the compiled pipe.
         drop(selected);

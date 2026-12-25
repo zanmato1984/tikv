@@ -4,7 +4,7 @@
 //! Keep key errors ahead of argument decoding and native RU accounting.
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use broken_pipeline::PipeOperator;
+use broken_pipeline::{OpOutput, PipeOperator, TaskContext};
 
 use super::*;
 use crate::tiforth_stream::linear::{Builder, InputView};
@@ -77,8 +77,8 @@ impl ReadInput {
         Self {
             first,
             work,
-            memory: plan.input.memory.clone(),
-            schema: plan.input.schema.clone(),
+            memory: plan.memory.clone(),
+            schema: plan.input.clone(),
             meter,
         }
     }
@@ -147,48 +147,32 @@ impl PipeOperator<HashAggTypes> for ReadInput {
     }
 }
 
-// The scan is shared by the entire fragment. A sink consumes its
-// current channel and yields the next source. An ordered aggregate
-// appends a pipe to the same channel, including its drain.
+// The scan is shared by the entire fragment. A sink ends its stage. An
+// ordered aggregate is one more pipe of the same stage, including its drain.
 pub(super) struct Channel {
     pub(super) bound: Bound,
     pub(super) pipes: Vec<SharedPipeOp<HashAggTypes>>,
 }
 
-pub(super) async fn prepare(
-    input: Arc<Input>,
+/// The input stages of a run, and the pipes of its result stage.
+pub(super) fn stages(
     channels: impl Iterator<Item = Channel>,
     suffix: Vec<SharedPipeOp<HashAggTypes>>,
-) -> std::result::Result<Vec<broken_pipeline::PipelineChannel<HashAggTypes>>, HashAggError> {
-    let mut tasks = input.tasks();
-    let mut source: broken_pipeline::SharedSourceOp<HashAggTypes> = input.clone();
+) -> (Vec<Breaker<HashAggTypes>>, Vec<SharedPipeOp<HashAggTypes>>) {
+    let mut breakers = Vec::new();
     let mut pipes = Vec::new();
     for channel in channels {
-        if pipes.is_empty() {
-            pipes = channel.pipes;
-        } else {
-            pipes.extend(channel.pipes);
+        pipes.extend(channel.pipes);
+        match channel.bound {
+            Bound::Breaker(sink) => breakers.push(Breaker {
+                pipes: std::mem::take(&mut pipes),
+                sink,
+            }),
+            Bound::Pipe(pipe) => pipes.push(pipe),
         }
-        let sink = match channel.bound {
-            Bound::Breaker(sink) => sink,
-            Bound::Scalar(agg) => agg.sink::<HashAggTypes>(input.memory.clone())?,
-            Bound::Ordered(agg) => {
-                pipes.push(agg.pipe(0, input.memory.clone(), || Ok(()))?);
-                continue;
-            }
-        };
-        source = product::prepare_projected(
-            sink,
-            tasks,
-            source,
-            std::mem::take(&mut pipes),
-            input.budget.clone(),
-        )
-        .await?;
-        tasks = 1;
     }
     pipes.extend(suffix);
-    Ok(vec![broken_pipeline::PipelineChannel::new(source, pipes)])
+    (breakers, pipes)
 }
 
 // Keep the original summary slot of each intermediate producer and
@@ -221,7 +205,7 @@ impl BlockingPlan {
             links,
         } = next;
         debug_assert!(links.is_empty());
-        debug_assert_eq!(state.input.tasks(), 1);
+        debug_assert_eq!(state.tasks, NonZeroUsize::MIN);
         let mut stages = previous.pipes(
             #[cfg(feature = "testexport")]
             None,

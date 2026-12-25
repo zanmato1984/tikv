@@ -45,7 +45,8 @@ pub struct Trace {
     /// Each resolved call with the type each argument was bound as.
     #[cfg(test)]
     pub(crate) resolved_arguments: Vec<(tipb::ScalarFuncSig, Vec<String>)>,
-    pub selection_fragments: Vec<(usize, usize, Vec<String>)>,
+    /// The tasks and pipes of each streaming fragment.
+    pub selection_fragments: Vec<(usize, Vec<String>)>,
     pub ordered_inputs: Vec<(usize, usize)>,
     pub pages: Vec<(usize, bool)>,
     pub finishes: usize,
@@ -56,7 +57,6 @@ pub struct Trace {
     /// The BP task and Arrow schema of each page Selection receives. A page
     /// that stores a NULL under a NOT NULL declaration carries a relaxed field.
     pub input_layouts: Vec<(usize, arrow_schema::SchemaRef)>,
-    pub resumes: usize,
     pub arrow_types: Vec<DataType>,
     pub arrow_nullable: Vec<bool>,
     #[cfg(test)]

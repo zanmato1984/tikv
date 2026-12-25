@@ -907,7 +907,7 @@ fn paged_request_runs_one_task() {
         .unwrap();
         let (response, _) = block_on(runner.handle_request()).unwrap();
         let trace = watch.trace.lock().unwrap();
-        let compiled: Vec<_> = trace.selection_fragments.iter().map(|f| f.1).collect();
+        let compiled: Vec<_> = trace.selection_fragments.iter().map(|f| f.0).collect();
         assert_eq!(compiled, [tasks], "{id}");
         assert_eq!(decode(&response, 1).len(), survivors, "{id}");
         drop(trace);

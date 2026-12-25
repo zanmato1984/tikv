@@ -311,7 +311,13 @@ pub(super) fn adapt(
                 .push(stages[node.stage].name().to_owned());
         }
     }
-    let ctx = Arc::new(context(()));
+    // A streaming pipe never waits: its host reads happen on this thread.
+    let waits = || invalid("a streaming pipe waited");
+    let ctx = Arc::new(TaskContext::new(
+        (),
+        Arc::new(move || Err(waits())),
+        Arc::new(move |_| Err(waits())),
+    ));
     stages
         .into_iter()
         .map(|stage| {

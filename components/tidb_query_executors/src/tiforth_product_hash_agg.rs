@@ -2,16 +2,12 @@
 
 //! Native unary demand over compiled HashAgg and global TopN pipelines.
 
-use std::{num::NonZeroUsize, sync::Arc};
+use std::num::NonZeroUsize;
 
 use arrow_array::{Array, Int64Array};
 use arrow_buffer::NullBuffer;
 use arrow_schema::SchemaRef;
-use broken_pipeline::{
-    CompileError, Pipeline, PipelineChannel, PipelineTypes, SharedAwaiter, SharedPipeOp,
-    SharedResumer, SharedSinkOp, SharedSourceOp, TaskContext, TaskGroup,
-};
-use broken_pipeline_schedule::detail::{SingleThreadAwaiter, SingleThreadResumer};
+use broken_pipeline::PipelineTypes;
 use tidb_query_common::Result as NativeResult;
 use tidb_query_datatype::codec::data_type::{ChunkedVec, ChunkedVecSized};
 use tiforth_functions::{
@@ -26,14 +22,10 @@ use tiforth_operator::{
     hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggShape},
     ordering::OrderingError,
 };
-use tiforth_pipeline::{
-    SinkProducer, SinkProducerError, SourceStageError,
-    cpu::{CpuGroupRun, CpuRunError, GroupNotify, GroupWait},
-    pull::PullError,
-};
+use tiforth_pipeline::push::PushError;
 use tiforth_types::{LogicalField, LogicalSchema, SqlKind, SqlType};
 
-use super::{Budget, Input, diagnostic};
+use super::diagnostic;
 
 #[derive(Debug)]
 pub(crate) enum Error {
@@ -45,8 +37,8 @@ pub(crate) enum Error {
     /// An operator output broke the BP protocol
     /// (`PipelineTypes::protocol_error`).
     ProtocolViolation(String),
-    /// BP's `compile` rejected an aggregate pipeline.
-    Compile(CompileError),
+    /// The run itself failed, not an operator.
+    Run(PushError),
     Deadline(tikv_util::deadline::DeadlineError),
 }
 
@@ -62,7 +54,7 @@ impl std::fmt::Display for Error {
             Self::ProtocolViolation(message) => {
                 write!(f, "operator protocol violation: {message}")
             }
-            Self::Compile(error) => write!(f, "BP rejected the pipeline: {error}"),
+            Self::Run(error) => error.fmt(f),
         }
     }
 }
@@ -73,18 +65,9 @@ impl From<ProgramError> for Error {
     }
 }
 
-impl From<CompileError> for Error {
-    fn from(error: CompileError) -> Self {
-        Self::Compile(error)
-    }
-}
-
-impl From<CpuRunError<Error>> for Error {
-    fn from(error: CpuRunError<Error>) -> Self {
-        match error {
-            CpuRunError::Callback(cause) => cause,
-            _ => Self::Protocol("HashAgg CPU group failed"),
-        }
+impl From<PushError> for Error {
+    fn from(error: PushError) -> Self {
+        Self::Run(error)
     }
 }
 
@@ -100,30 +83,6 @@ impl From<AggregateError> for Error {
     }
 }
 
-impl From<SinkProducerError> for Error {
-    fn from(error: SinkProducerError) -> Self {
-        match error {
-            SinkProducerError::Compile(error) => Self::Compile(error),
-            SinkProducerError::BackendUnsupported => Self::Protocol("unexpected HashAgg backend"),
-        }
-    }
-}
-
-impl From<SourceStageError> for Error {
-    fn from(_: SourceStageError) -> Self {
-        Self::Protocol("unsupported source preparation")
-    }
-}
-
-impl From<PullError> for Error {
-    fn from(error: PullError) -> Self {
-        match error {
-            PullError::Closed => Self::Protocol("aggregate pull has closed"),
-            PullError::PageStillParked => Self::Protocol("previous aggregate page is parked"),
-        }
-    }
-}
-
 pub(crate) struct Types;
 impl PipelineTypes for Types {
     type Batch = Batch;
@@ -133,72 +92,6 @@ impl PipelineTypes for Types {
     fn protocol_error(message: &str) -> Option<Error> {
         Some(Error::ProtocolViolation(message.to_owned()))
     }
-}
-
-fn awaiter(wait: &SharedAwaiter) -> Result<&SingleThreadAwaiter, Error> {
-    wait.as_any()
-        .downcast_ref()
-        .ok_or(Error::Protocol("unexpected aggregate awaiter"))
-}
-
-impl GroupWait<Error> for Budget {
-    fn poll_proceed(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Error>> {
-        self.poll_slice(cx).map(Ok)
-    }
-
-    fn watch(&self, wait: &SharedAwaiter, notify: GroupNotify) -> Result<(), Error> {
-        for resumer in awaiter(wait)?.resumers() {
-            let signal = resumer
-                .as_any()
-                .downcast_ref::<SingleThreadResumer>()
-                .ok_or(Error::Protocol("unexpected aggregate resumer"))?;
-            let notify = notify.clone();
-            signal.add_callback(move || notify.notify());
-        }
-        Ok(())
-    }
-
-    fn is_ready(&self, wait: &SharedAwaiter) -> Result<bool, Error> {
-        Ok(awaiter(wait)?.is_ready())
-    }
-}
-
-fn context() -> TaskContext<Types> {
-    TaskContext::new(
-        (),
-        Arc::new(|| Ok(Arc::new(SingleThreadResumer::default()) as SharedResumer)),
-        Arc::new(|signals| {
-            SingleThreadAwaiter::new(1, signals)
-                .map(|wait| wait as SharedAwaiter)
-                .map_err(|_| Error::Protocol("failed to make HashAgg awaiter"))
-        }),
-    )
-}
-
-async fn run(group: TaskGroup<Types>, budget: Budget) -> Result<(), Error> {
-    CpuGroupRun::<{ crate::tiforth_stream::MAX_TASKS }>::default()
-        .run(&group, &context(), &budget, || {
-            budget.check().map_err(Error::Deadline)
-        })
-        .await
-        .map_err(Error::from)
-}
-
-type Channels = Vec<PipelineChannel<Types>>;
-
-pub(super) fn serial(
-    name: &'static str,
-    budget: &Budget,
-    prepare: impl std::future::Future<Output = Result<Channels, Error>> + Send + 'static,
-) -> tiforth_pipeline::pull::BatchPull<Error> {
-    let active = budget.clone();
-    tiforth_pipeline::pull::BatchPull::serial_cpu::<Types, { crate::tiforth_stream::MAX_TASKS }>(
-        name,
-        prepare,
-        context(),
-        budget.clone(),
-        move || active.check().map_err(Error::Deadline),
-    )
 }
 
 pub(super) fn bind(
@@ -298,132 +191,4 @@ pub(super) fn append_nullable_keys(
     for row in offset..end {
         column.push(values.is_valid(row).then(|| values.value(row)));
     }
-}
-
-pub(super) async fn prepare_count(
-    bound: HashAgg,
-    input: Arc<Input>,
-    memory: HostMemory,
-    output: Vec<SharedPipeOp<Types>>,
-) -> Result<Channels, Error> {
-    let sink = bound.sink::<Types>(memory)?;
-    // The host supplies the first scan page to lane zero. Compile the feed,
-    // validate source preparation and check task shape before asking for it.
-    // After supply every input task still runs, even on a one-page request.
-    let mut first = Some(input.clone());
-    let budget = input.budget.clone();
-    let source = prepare_with(
-        sink,
-        input.tasks(),
-        input,
-        vec![],
-        budget.clone(),
-        |groups| {
-            if groups.is_empty() {
-                Ok(())
-            } else {
-                Err(Error::Protocol("unexpected native source frontend"))
-            }
-        },
-        move |group| {
-            let budget = budget.clone();
-            let reader = first.take();
-            async move {
-                if let Some(reader) = reader.filter(|reader| {
-                    group.num_tasks() == reader.tasks()
-                        && group.num_tasks() <= crate::tiforth_stream::MAX_TASKS
-                        && group.task().hint().kind == broken_pipeline::TaskHintType::Cpu
-                        && group.continuation().is_none()
-                }) {
-                    first_demand(&reader).await?;
-                }
-                run(group, budget).await
-            }
-        },
-    )
-    .await?;
-    Ok(vec![PipelineChannel::new(source, output)])
-}
-
-async fn first_demand(input: &Input) -> Result<(), Error> {
-    use std::{future::poll_fn, task::Poll};
-
-    use broken_pipeline::Resumer;
-    use futures::task::AtomicWaker;
-
-    let ready = Arc::new(AtomicWaker::new());
-    let weak = Arc::downgrade(&ready);
-    let signal = Arc::new(SingleThreadResumer::default());
-    signal.add_callback(move || {
-        if let Some(ready) = weak.upgrade() {
-            ready.wake();
-        }
-    });
-    {
-        let turn = input.turn.lock().unwrap();
-        let mut slot = input.slots[*turn].lock().unwrap();
-        if *turn != 0 || !matches!(*slot, super::Slot::Empty) {
-            return Err(Error::Protocol("unexpected initial aggregate input"));
-        }
-        *slot = super::Slot::Waiting(signal.clone());
-    }
-    poll_fn(|cx| {
-        ready.register(cx.waker());
-        if signal.is_resumed() {
-            Poll::Ready(Ok(()))
-        } else {
-            Poll::Pending
-        }
-    })
-    .await
-}
-
-pub(super) async fn prepare_projected(
-    sink: SharedSinkOp<Types>,
-    tasks: usize,
-    input: SharedSourceOp<Types>,
-    pipes: Vec<SharedPipeOp<Types>>,
-    budget: Budget,
-) -> Result<SharedSourceOp<Types>, Error> {
-    prepare_with(
-        sink,
-        tasks,
-        input,
-        pipes,
-        budget.clone(),
-        |_| Ok(()),
-        move |group| run(group, budget.clone()),
-    )
-    .await
-}
-
-async fn prepare_with<F>(
-    sink: SharedSinkOp<Types>,
-    tasks: usize,
-    input: SharedSourceOp<Types>,
-    pipes: Vec<SharedPipeOp<Types>>,
-    budget: Budget,
-    check: impl FnMut(&[TaskGroup<Types>]) -> Result<(), Error>,
-    feed_group: impl FnMut(TaskGroup<Types>) -> F,
-) -> Result<SharedSourceOp<Types>, Error>
-where
-    F: std::future::Future<Output = Result<(), Error>>,
-{
-    let feed = Pipeline::new(
-        "TiKV blocking input",
-        vec![PipelineChannel::new(input, pipes)],
-        sink,
-    );
-    // The input stage runs on the input's tasks; the result stage on one.
-    let producer = SinkProducer::compile(&feed, tasks)?;
-    drop(feed);
-    // A previous sink can yield a source with preparation groups
-    // (e.g. TopN merge). Dispatch them on the same CPU runner.
-    producer
-        .feed(check, feed_group)
-        .await?
-        .complete(move |group| run(group, budget.clone()))
-        .await?
-        .into_source()
-        .ok_or(Error::Protocol("bound operator has no result"))
 }

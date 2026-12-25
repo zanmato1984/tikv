@@ -248,7 +248,7 @@ fn integer_sum_avg_arguments_declare_decimal_65_0_from_the_native_rewrite() {
             (FieldTypeTp::NewDecimal as i32, 65, 0)
         );
         assert_eq!(argument.get_sig(), tipb::ScalarFuncSig::CastIntAsDecimal);
-        let actual = plan.input.schema.field(slot);
+        let actual = plan.input.field(slot);
         let ty = tiforth_types::SqlType::new(tiforth_types::SqlKind::Decimal {
             precision: 65,
             scale: 0,

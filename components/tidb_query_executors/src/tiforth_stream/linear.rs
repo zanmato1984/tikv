@@ -875,13 +875,12 @@ impl Builder {
                     .map(|observer| (node.stage, observer))
             })
             .collect();
-        let fragment = Fragment::compile_pipes(
+        let fragment = Fragment::with_pipes(
             self.stages,
             self.tasks,
             #[cfg(feature = "testexport")]
             &observers,
-        )
-        .map_err(diagnostic)?;
+        );
         let root = self
             .nodes
             .last()
@@ -1110,7 +1109,6 @@ impl<Src: BatchExecutor> Stream<Src> {
                         && delivery.error.is_none()
                         && failure.is_none(),
                 );
-                trace.resumes += usize::from(delivery.resumed);
             }
         }
         if discard && (loaded.failure.is_some() || delivery.error.is_some() || failure.is_some()) {
