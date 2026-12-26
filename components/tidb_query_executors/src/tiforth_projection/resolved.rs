@@ -53,8 +53,8 @@ use super::{binary::BinaryInput, column_values, diagnostic};
 use crate::{
     tiforth_field::{TIKV_CARRIERS, wire},
     tiforth_resolved::{
-        LocalBindError, RequestStatement, attempt, binding_error, decline_catalog_call,
-        host_binding, node_kind, record_decline, record_reason,
+        LocalBindError, RequestStatement, attempt, binding_error, host_binding, node_kind,
+        record_decline, record_reason,
     },
 };
 
