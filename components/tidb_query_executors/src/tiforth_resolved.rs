@@ -14,11 +14,11 @@ use tiforth_functions::{
     statement::{StatementContext, StatementInstant, StatementSettings},
 };
 use tiforth_host_binding::{
-    AggregateMode, ConstantKind, Decline, HostBinding, NodeKind, ScalarSig, WireDagSettings,
+    ConstantKind, Decline, HostBinding, NodeKind, ScalarSig, WireDagSettings,
     settings_from_dag_in_zone,
 };
 use tiforth_operator::expression_program::ProgramError;
-use tipb::{AggFunctionMode, Expr, ExprType};
+use tipb::{Expr, ExprType};
 
 /// Calls whose failures TiKV cannot render (#refine:#76, #refine:#88).
 /// JSON_UNQUOTE reports 3140 through `render`, which does not know it, and
@@ -207,17 +207,6 @@ pub(crate) fn needs_time_zone(ed: &tipb::Executor) -> bool {
                 .any(temporal)
         }
         _ => false,
-    }
-}
-
-/// tipb `AggFunctionMode` as the shared aggregate binding names it.
-pub(crate) fn aggregate_mode(mode: AggFunctionMode) -> Option<AggregateMode> {
-    match mode {
-        AggFunctionMode::CompleteMode => Some(AggregateMode::Complete),
-        AggFunctionMode::Partial1Mode => Some(AggregateMode::Partial1),
-        AggFunctionMode::Partial2Mode => Some(AggregateMode::Partial2),
-        AggFunctionMode::FinalMode => Some(AggregateMode::Final),
-        _ => None,
     }
 }
 

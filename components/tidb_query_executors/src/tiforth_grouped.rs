@@ -23,10 +23,9 @@ use tidb_query_datatype::{
 use tiforth_expression::BoundExpression;
 use tiforth_functions::statement::StatementSettings;
 use tiforth_host_binding::{
-    AggregateArgument, AggregateBinding, ExprTypeId, WireAggregate, bind_aggregate,
+    AggregateArgument, AggregateBinding, AggregateMode, ExprTypeId, WireAggregate, bind_aggregate,
 };
 use tiforth_operator::{
-    aggregate::{AggregateError, AggregateErrorKind},
     batch_rows::Page,
     hash_agg::{
         HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggProgress, HashAggRoute,
@@ -115,49 +114,36 @@ pub(crate) enum AggregateKind {
     Hash,
 }
 
-impl AggregateKind {
-    fn reason(self) -> &'static str {
-        match self {
-            Self::Hash => "K22",
-            Self::Ordered | Self::Scalar => "K23",
-        }
-    }
-}
-
-/// Match tidb_query_aggr::util::rewrite_exp_for_sum_avg. The cast is an
-/// input expression. It does not change the subtotal field or AVG's count.
-/// In particular the source integer still carries its own signedness.
+/// The argument of a SUM or an AVG. Go sends it without a cast
+/// (pkg/planner/core/rule_inject_extra_projection.go wraps the arguments of
+/// root and TiFlash aggregates only). The core sums integers, YEAR and
+/// comparisons as DECIMAL, exactly as they are. Every other type but DECIMAL
+/// and the reals is cast to DOUBLE, as in
+/// tidb_query_aggr::util::rewrite_exp_for_sum_avg.
 fn subtotal_argument(child: &Expr, native: &[FieldType]) -> Result<Expr> {
-    use tidb_query_datatype::{EvalType, MAX_DECIMAL_WIDTH, MAX_REAL_WIDTH, UNSPECIFIED_LENGTH};
+    use tidb_query_datatype::{EvalType, MAX_REAL_WIDTH, UNSPECIFIED_LENGTH};
     use tipb::ScalarFuncSig::*;
 
     let input = field(child, native)?;
     let tp = input.as_accessor().tp();
-    let kind = EvalType::try_from(tp).map_err(diagnostic)?;
-    let signature = match kind {
+    let signature = match EvalType::try_from(tp).map_err(diagnostic)? {
         EvalType::Real | EvalType::Decimal => return Ok(child.clone()),
-        EvalType::Int if tp == FieldTypeTp::Bit => CastIntAsReal,
-        EvalType::Int => CastIntAsDecimal,
+        EvalType::Int if tp != FieldTypeTp::Bit => return Ok(child.clone()),
+        // The number of a BIT or an ENUM.
+        EvalType::Int | EvalType::Enum => CastIntAsReal,
         EvalType::Bytes => CastStringAsReal,
         EvalType::DateTime => CastTimeAsReal,
         EvalType::Duration => CastDurationAsReal,
         EvalType::Json => CastJsonAsReal,
-        // No corresponding tipb scalar cast. Let the aggregate binder
-        // decide whether the original carrier is supported.
-        _ => return Ok(child.clone()),
+        EvalType::Set | EvalType::VectorFloat32 => {
+            return Err(diagnostic(format!("SUM or AVG of a {tp} column")));
+        }
     };
-    let target = if signature == CastIntAsDecimal {
-        FieldTypeBuilder::new()
-            .tp(FieldTypeTp::NewDecimal)
-            .flen(MAX_DECIMAL_WIDTH)
-            .build()
-    } else {
-        FieldTypeBuilder::new()
-            .tp(FieldTypeTp::Double)
-            .flen(MAX_REAL_WIDTH)
-            .decimal(UNSPECIFIED_LENGTH)
-            .build()
-    };
+    let target = FieldTypeBuilder::new()
+        .tp(FieldTypeTp::Double)
+        .flen(MAX_REAL_WIDTH)
+        .decimal(UNSPECIFIED_LENGTH)
+        .build();
     let mut expr = Expr::default();
     expr.set_tp(ExprType::ScalarFunc);
     expr.set_sig(signature);
@@ -166,18 +152,35 @@ fn subtotal_argument(child: &Expr, native: &[FieldType]) -> Result<Expr> {
     Ok(expr)
 }
 
-fn accept<T>(
-    kind: AggregateKind,
-    bound: std::result::Result<T, AggregateError>,
-    id: &str,
-) -> Result<Binding<T>> {
-    match bound {
-        Ok(bound) => Ok(Binding::Bound(bound)),
-        Err(err) if err.kind() == AggregateErrorKind::Unsupported => {
-            crate::tiforth_resolved::record_reason(id, || err.to_string());
-            Ok(Binding::Native(kind.reason().into()))
-        }
-        Err(err) => Err(diagnostic(err)),
+/// The only argument of `def`, a subtotal that Go's final phase merges.
+/// `BuildFinalModeAggregation` (pkg/planner/core/operator/physicalop/
+/// base_physical_agg.go) makes every coprocessor call Partial1 with one
+/// argument. It turns the arguments of a DISTINCT call into group keys. No
+/// other phase, DISTINCT or ORDER BY has an answer that Go could merge.
+/// Complete is the protobuf default and means the same as Partial1.
+fn only_argument(def: &Expr) -> Result<&Expr> {
+    let refuse = |what: &dyn std::fmt::Display| {
+        let tp = def.get_tp();
+        Err(diagnostic(format!(
+            "not a coprocessor aggregate: {tp:?} with {what}"
+        )))
+    };
+    let mode = def.get_agg_func_mode();
+    if !matches!(
+        mode,
+        AggFunctionMode::CompleteMode | AggFunctionMode::Partial1Mode
+    ) {
+        return refuse(&format!("{mode:?}"));
+    }
+    if def.get_has_distinct() {
+        return refuse(&"DISTINCT");
+    }
+    if !def.get_order_by().is_empty() {
+        return refuse(&"ORDER BY");
+    }
+    match def.get_children() {
+        [child] => Ok(child),
+        children => refuse(&format!("{} arguments", children.len())),
     }
 }
 
@@ -189,13 +192,17 @@ struct GroupedInputs {
 /// The last part has the output columns and which of them hold a COUNT.
 type Descriptor = (GroupedInputs, HashAggPlan, (Vec<FieldType>, Vec<bool>));
 
+/// The keys and arguments of `request`, its calls and the columns it returns:
+/// one for each call, an AVG's count before its sum, then the keys.
 fn descriptor(
-    kind: AggregateKind,
-    id: &str,
     request: &Aggregation,
     input: &Builder,
     settings: &StatementSettings,
-) -> Result<Binding<Descriptor>> {
+) -> Result<Descriptor> {
+    // Go keeps one of them (`PruneColumns` in logical_aggregation.go).
+    if request.get_group_by().is_empty() && request.get_agg_func().is_empty() {
+        return Err(diagnostic("an aggregation needs a key or a call"));
+    }
     let native = input.schema();
     let mut inputs = Arguments::default();
     let groups = request
@@ -211,54 +218,33 @@ fn descriptor(
     let mut fields = Vec::new();
     let mut counts = Vec::new();
     for def in request.get_agg_func() {
-        let mut args = Vec::new();
-        for child in def.get_children() {
-            if def.get_tp() == ExprType::Count
-                && !def.get_has_distinct()
-                && child.get_children().is_empty()
-                && matches!(
-                    def.get_agg_func_mode(),
-                    AggFunctionMode::CompleteMode | AggFunctionMode::Partial1Mode
-                )
-                && (child.get_tp() == ExprType::Null
-                    || (matches!(child.get_tp(), ExprType::Int64 | ExprType::Uint64)
-                        && child.get_val().len() == 8))
+        let tp = def.get_tp();
+        let child = only_argument(def)?;
+        let subtotal = matches!(tp, ExprType::Sum | ExprType::Avg);
+        let argument = match child.get_tp() {
+            ExprType::Null if tp == ExprType::Count => AggregateArgument::Constant { null: true },
+            ExprType::Int64 | ExprType::Uint64
+                if tp == ExprType::Count && child.get_val().len() == 8 =>
             {
-                args.push(AggregateArgument::Constant {
-                    null: child.get_tp() == ExprType::Null,
-                });
-            } else if matches!(def.get_tp(), ExprType::Sum | ExprType::Avg)
-                && def.get_children().len() == 1
-            {
-                let arg = subtotal_argument(child, native)?;
-                args.push(AggregateArgument::Column(inputs.add(&arg)?));
-            } else {
-                args.push(AggregateArgument::Column(inputs.add(child)?));
+                AggregateArgument::Constant { null: false }
             }
-        }
-        // The coprocessor emits AVG as count and sum even for an explicit
-        // Complete mode or its protobuf default. See AggrFnDefinitionParserAvg
-        // and Go mockcopr's GetPartialResult. The caller owns final division.
-        let mode = if def.get_tp() == ExprType::Avg
-            && def.get_agg_func_mode() == AggFunctionMode::CompleteMode
-        {
-            AggFunctionMode::Partial1Mode
-        } else {
-            def.get_agg_func_mode()
+            _ if subtotal => {
+                AggregateArgument::Column(inputs.add(&subtotal_argument(child, native)?)?)
+            }
+            _ => AggregateArgument::Column(inputs.add(child)?),
         };
         let mut result = crate::tiforth_field::wire(def.get_field_type());
-        // As in rewrite_exp_for_sum_avg, widen integer values to DECIMAL.
+        // As in rewrite_exp_for_sum_avg, a sum of integers has 65 digits.
         // Only infer a missing width. Preserve the native output descriptor
         // as received, including any explicit precision and scale. Go always
         // sends the width; upstream's test_aggr_avg, test_aggr_sum,
         // test_index_aggr_avg and test_index_aggr_sum (tests/integrations/
         // coprocessor/test_select.rs) do not.
-        if matches!(def.get_tp(), ExprType::Sum | ExprType::Avg)
+        if subtotal
             && result.ty.code == FieldTypeTp::NewDecimal as i32
             && !def.get_field_type().has_flen()
-            && def.get_children().len() == 1
             && matches!(
-                field(&def.get_children()[0], native)?.as_accessor().tp(),
+                field(child, native)?.as_accessor().tp(),
                 FieldTypeTp::Tiny
                     | FieldTypeTp::Short
                     | FieldTypeTp::Int24
@@ -268,38 +254,25 @@ fn descriptor(
         {
             result.ty.flen = tidb_query_datatype::MAX_DECIMAL_WIDTH as i32;
         }
-        let Some(mode_code) = crate::tiforth_resolved::aggregate_mode(mode) else {
-            crate::tiforth_resolved::record_reason(id, || {
-                format!("unsupported aggregate phase {mode:?}")
-            });
-            return Ok(Binding::Native(kind.reason().into()));
-        };
         let wire = WireAggregate {
-            tp: ExprTypeId::from_raw(def.get_tp() as i32),
-            mode: mode_code,
-            distinct: def.get_has_distinct(),
-            arguments: &args,
+            tp: ExprTypeId::from_raw(tp as i32),
+            // The coprocessor answers every call as a subtotal, AVG as count
+            // and sum (AggrFnDefinitionParserAvg). Go's root finishes it.
+            mode: AggregateMode::Partial1,
+            distinct: false,
+            arguments: &[argument],
             result,
-            ordered: !def.get_order_by().is_empty(),
+            ordered: false,
             grouping_id: 0,
         };
-        let binding = match bind_aggregate(&wire, &groups, settings.div_precision_increment) {
-            Ok(binding) => binding,
-            Err(decline) => {
-                crate::tiforth_resolved::record_decline(id, &decline);
-                return Ok(Binding::Native(kind.reason().into()));
-            }
-        };
+        let binding = bind_aggregate(&wire, &groups, settings.div_precision_increment).map_err(
+            |decline| diagnostic(format!("not a coprocessor aggregate: {tp:?}: {decline:?}")),
+        )?;
         let column = match binding {
             AggregateBinding::GroupKey(index) => HashAggColumn::Group(index),
             AggregateBinding::Call(call) => {
                 let index = calls.len();
-                if def.get_tp() == ExprType::Avg
-                    && matches!(
-                        mode,
-                        AggFunctionMode::Partial1Mode | AggFunctionMode::Partial2Mode
-                    )
-                {
+                if tp == ExprType::Avg {
                     outputs.push(HashAggOutput {
                         name: String::new(),
                         column: HashAggColumn::PartialCount(index),
@@ -317,7 +290,7 @@ fn descriptor(
         });
         // Go declares COUNT as signed BIGINT. A stage above has to read it so:
         // `COUNT(*) + 1` over an unsigned COUNT is unsigned.
-        let count = def.get_tp() == ExprType::Count;
+        let count = tp == ExprType::Count;
         let signed = signed_bigint(def.get_field_type());
         fields.push(if count && !signed {
             count_field()
@@ -335,7 +308,7 @@ fn descriptor(
         counts.push(input.is_count(key));
     }
     let arguments = inputs.exprs.split_off(key_slots);
-    Ok(Binding::Bound((
+    Ok((
         GroupedInputs {
             keys: inputs.exprs,
             arguments,
@@ -346,7 +319,7 @@ fn descriptor(
             outputs,
         },
         (fields, counts),
-    )))
+    ))
 }
 
 /// The columns a breaker takes. TiForth reads no name of them.
@@ -502,8 +475,9 @@ impl Builder {
         Ok(Binding::Bound(()))
     }
 
-    /// Bind an aggregate over the page of the last node. A refusal leaves
-    /// the fragment as it was.
+    /// Bind an aggregate over the page of the last node. A key or an argument
+    /// that does not bind leaves the fragment as it was. A shape that Go TiDB
+    /// never sends is the request's error.
     pub(crate) fn aggregate(
         &mut self,
         kind: AggregateKind,
@@ -513,34 +487,8 @@ impl Builder {
         quota: &OperatorMemory,
         budget: Budget,
     ) -> Result<Binding<()>> {
-        let known = |def: &Expr| {
-            matches!(
-                def.get_tp(),
-                ExprType::Count
-                    | ExprType::First
-                    | ExprType::Avg
-                    | ExprType::Sum
-                    | ExprType::SumInt
-                    | ExprType::Min
-                    | ExprType::Max
-                    | ExprType::AggBitAnd
-                    | ExprType::AggBitOr
-                    | ExprType::AggBitXor
-                    | ExprType::VarPop
-                    | ExprType::VarSamp
-            )
-        };
-        // Native answers an aggregation without keys and calls with no row.
-        // No Go plan sends one, and TiForth has no operator for it.
-        let empty = request.get_group_by().is_empty() && request.get_agg_func().is_empty();
-        if empty || !request.get_agg_func().iter().all(known) {
-            return Ok(Binding::Native(kind.reason().into()));
-        }
         let settings = statement.settings();
-        let (mut exprs, plan, fields) = match descriptor(kind, id, request, self, settings)? {
-            Binding::Bound(descriptor) => descriptor,
-            Binding::Native(reason) => return Ok(Binding::Native(reason)),
-        };
+        let (mut exprs, plan, fields) = descriptor(request, self, settings)?;
         if kind != AggregateKind::Hash {
             // Decode keys before arguments and evaluate them as one part.
             exprs.keys.append(&mut exprs.arguments);
@@ -585,14 +533,8 @@ impl Builder {
                     calls: plan.calls,
                     outputs: plan.outputs,
                 };
-                let bound = OrderedAgg::bind(schema.clone(), logical, plan, time_zone, page_rows);
-                let bound = match accept(kind, bound, id)? {
-                    Binding::Bound(bound) => bound,
-                    Binding::Native(reason) => {
-                        self.restore(mark);
-                        return Ok(Binding::Native(reason));
-                    }
-                };
+                let bound = OrderedAgg::bind(schema.clone(), logical, plan, time_zone, page_rows)
+                    .map_err(diagnostic)?;
                 let page = bound.output_schema().clone();
                 let pipe = bound.pipe(0, memory, || Ok(())).map_err(diagnostic)?;
                 self.consume(vec![(keys, None)], schema, None);
@@ -603,22 +545,15 @@ impl Builder {
                 // touching the first argument, including on a decode failure.
                 let calls = plan.calls.len() as u64;
                 let work = charge(ExecutorName::batch_simple_aggr, calls, false);
-                // TiKV returns no scalar row for empty input, including the
-                // protobuf default Complete mode.
-                let empty = ScalarAggEmptyInput::SkipEmpty;
                 let plan = ScalarAggPlan {
                     calls: plan.calls,
                     outputs: plan.outputs,
                 };
+                // TiKV returns no scalar row for empty input.
+                let empty = ScalarAggEmptyInput::SkipEmpty;
                 let bound = ScalarAgg::bind_plan(schema.clone(), logical, plan, empty)
-                    .map(|bound| bound.with_input_tasks(head.tasks));
-                let bound = match accept(kind, bound, id)? {
-                    Binding::Bound(bound) => bound,
-                    Binding::Native(reason) => {
-                        self.restore(mark);
-                        return Ok(Binding::Native(reason));
-                    }
-                };
+                    .map_err(diagnostic)?
+                    .with_input_tasks(head.tasks);
                 let page = bound.output_schema().clone();
                 let sink = bound.sink(memory).map_err(diagnostic)?;
                 self.consume(vec![(keys, work)], schema, None);
@@ -630,14 +565,8 @@ impl Builder {
                     shape.route = HashAggRoute::ResidentWithProgress;
                 }
                 let bound = HashAgg::bind_plan(schema.clone(), logical, plan, time_zone, page_rows)
-                    .and_then(|bound| bound.with_shape(shape));
-                let bound = match accept(kind, bound, id)? {
-                    Binding::Bound(bound) => bound,
-                    Binding::Native(reason) => {
-                        self.restore(mark);
-                        return Ok(Binding::Native(reason));
-                    }
-                };
+                    .and_then(|bound| bound.with_shape(shape))
+                    .map_err(diagnostic)?;
                 let page = bound.output_schema().clone();
                 let (sink, progress) = if shape.route == HashAggRoute::ResidentWithProgress {
                     let (sink, progress) = bound
@@ -1286,24 +1215,28 @@ fn host_output_schema_shares_what_already_matches() {
     assert!(!physical.field(1).is_nullable());
 }
 
-/// A HashAgg whose argument TiForth does not take leaves the fragment as it
-/// was, without the column its key bound: a stage already there still finishes
-/// and reads only its own.
+/// An argument that does not bind leaves the fragment as it was, without the
+/// column its key bound: a stage already there still finishes and reads only
+/// its own.
 #[test]
-fn a_refused_hash_aggregate_leaves_the_fragment_unchanged() {
+fn a_refused_argument_leaves_the_fragment_unchanged() {
+    use tidb_query_datatype::Collation;
     use tipb::ScalarFuncSig;
     use tipb_helper::ExprDefBuilder;
 
     let fields: [FieldType; 2] = [FieldTypeTp::LongLong.into(), FieldTypeTp::LongLong.into()];
-    // No kernel computes UUID.
-    let refused = ExprDefBuilder::scalar_func(ScalarFuncSig::Uuid, FieldTypeTp::LongLong)
+    let text = FieldTypeBuilder::new()
+        .tp(FieldTypeTp::VarChar)
+        .flen(16)
+        .charset("utf8mb4")
+        .collation(Collation::Utf8Mb4Bin)
+        .build();
+    let hex = ExprDefBuilder::scalar_func(ScalarFuncSig::HexIntArg, text)
         .push_child(ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong));
     let mut count = ExprDefBuilder::aggr_func(ExprType::Count, FieldTypeTp::LongLong)
-        .push_child(refused)
+        .push_child(hex)
         .build();
     count.set_agg_func_mode(AggFunctionMode::Partial1Mode);
-    // COUNT(UUID(col0)) under GROUP BY col1: the key binds before the argument
-    // is refused.
     let mut request = Aggregation::default();
     request
         .mut_group_by()
@@ -1313,22 +1246,25 @@ fn a_refused_hash_aggregate_leaves_the_fragment_unchanged() {
     let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
     let quota = Arc::new(MemoryQuota::new(1 << 20));
     let quota = OperatorMemory::from(quota);
-    let two = NonZeroUsize::new(2).unwrap();
-    let mut builder = Builder::new(&fields, config, quota.host(), two);
+    let tasks = NonZeroUsize::MIN;
+    let mut builder = Builder::new(&fields, config, quota.host(), tasks);
     let binding = builder
         .aggregate(
             AggregateKind::Hash,
-            (1, ExecType::TypeAggregation, "refused-hash-agg"),
+            (1, ExecType::TypeAggregation, "refused-argument"),
             &request,
             &RequestStatement::new(settings),
             &quota,
             Budget::default(),
         )
         .unwrap();
-    assert!(matches!(binding, Binding::Native(_)));
+    let Binding::Native(reason) = binding else {
+        panic!("HEX of an integer has no TiForth kernel")
+    };
+    assert_eq!(reason, "unregistered:hexintarg");
     assert_eq!(builder.mark(), 0);
     assert_eq!(builder.schema(), fields);
-    assert_eq!(builder.input_tasks(), two);
+    assert_eq!(builder.input_tasks(), tasks);
 }
 
 /// The nodes above an aggregate read its COUNT as Go does, signed, so that

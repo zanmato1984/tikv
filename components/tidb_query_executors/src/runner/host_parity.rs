@@ -114,6 +114,7 @@ fn json_datum(cell: &Datum) -> Value {
         Datum::Dec(x) => json!({"decimal": x.to_string_value()}),
         Datum::Dur(x) => json!({"duration_nanos": x.to_nanos().to_string()}),
         Datum::Bytes(bytes) => json!(bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        Datum::VectorFloat32(x) => json!({"vector": x.to_string()}),
         other => panic!("unexpected encoded datum {other:?}"),
     }
 }

@@ -246,8 +246,9 @@ fn whole_batch_before_resume() {
     }
 }
 
+/// Go plans a DISTINCT call as group keys without a call of their own.
 #[test]
-fn distinct_and_key_only() {
+fn keys_without_calls_return_each_group_once() {
     let fields = [
         field(FieldTypeTp::LongLong, 20, 0),
         field(FieldTypeTp::LongLong, 20, 0),
@@ -260,106 +261,281 @@ fn distinct_and_key_only() {
                 .map(move |x| vec![Datum::I64(i), Datum::I64(x)])
         })
         .collect::<Vec<_>>();
-    let mut distinct = count(column(1, &fields));
-    distinct.set_has_distinct(true);
-    distinct.set_agg_func_mode(tipb::AggFunctionMode::CompleteMode);
-    let direct = grouped(&fields, &[0], vec![distinct]);
-    let pairs = grouped(&fields, &[0, 1], vec![]);
-    for request in [&direct, &pairs] {
-        let (store, range) = fixture_storage(request, &input);
-        for page in [None, Some(1), Some(128)] {
-            let on = execute(request, &store, &range, page, None, true);
-            let off = execute(request, &store, &range, page, None, false);
-            if request.get_executors()[1]
-                .get_aggregation()
-                .get_agg_func()
-                .is_empty()
-            {
-                assert_eq!(
-                    on.rows,
-                    vec![
-                        json!([1, 10]),
-                        json!([1, 20]),
-                        json!([2, 10]),
-                        json!([2, 20])
-                    ]
-                );
-                assert_eq!(on.rows, off.rows);
-            } else {
-                // Go counts distinct values, native ignores the modifier (#112).
-                assert_eq!(on.rows, vec![json!([2, 1]), json!([2, 2])]);
-                assert_eq!(off.rows, vec![json!([3, 1]), json!([3, 2])]);
-            }
-            assert_eq!(on.range, off.range);
+    let request = grouped(&fields, &[0, 1], vec![]);
+    let (store, range) = fixture_storage(&request, &input);
+    for page in [None, Some(1), Some(128)] {
+        let on = execute(&request, &store, &range, page, None, true);
+        let off = execute(&request, &store, &range, page, None, false);
+        assert_eq!(
+            on.rows,
+            vec![
+                json!([1, 10]),
+                json!([1, 20]),
+                json!([2, 10]),
+                json!([2, 20])
+            ]
+        );
+        assert_eq!(on.rows, off.rows);
+        assert_eq!(on.range, off.range);
+    }
+}
+
+/// A Partial1 call of `tp` over `arg` that returns `result`.
+fn partial(tp: ExprType, arg: Expr, result: FieldType) -> Expr {
+    let mut call = count(arg);
+    call.set_tp(tp);
+    call.set_field_type(result);
+    call
+}
+
+/// Go sends one shape: Partial1 calls of the functions it can merge, with one
+/// argument each, or keys. Anything else is the request's error under each
+/// aggregation executor. TiForth never leaves it to native.
+#[test]
+fn a_shape_go_never_sends_fails_the_request() {
+    use tipb::AggFunctionMode::{DedupMode, FinalMode, Partial2Mode};
+
+    let fields = [
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, 0),
+    ];
+    let call = |tp| partial(tp, column(1, &fields), fields[1].clone());
+    let edit = |tp, change: &dyn Fn(&mut Expr)| {
+        let mut call = call(tp);
+        change(&mut call);
+        call
+    };
+    let mut double = field(FieldTypeTp::Double, 23, 0);
+    double.set_decimal(-1);
+    let shapes = [
+        (
+            edit(ExprType::Count, &|call| call.set_has_distinct(true)),
+            "Count with DISTINCT",
+        ),
+        (
+            edit(ExprType::SumInt, &|call| call.set_has_distinct(true)),
+            "SumInt with DISTINCT",
+        ),
+        (
+            edit(ExprType::Max, &|call| {
+                let mut by = tipb::ByItem::default();
+                by.set_expr(column(0, &fields));
+                call.mut_order_by().push(by);
+            }),
+            "Max with ORDER BY",
+        ),
+        (
+            edit(ExprType::Count, &|call| call.set_agg_func_mode(FinalMode)),
+            "Count with FinalMode",
+        ),
+        (
+            edit(ExprType::Min, &|call| call.set_agg_func_mode(Partial2Mode)),
+            "Min with Partial2Mode",
+        ),
+        (
+            edit(ExprType::Count, &|call| call.set_agg_func_mode(DedupMode)),
+            "Count with DedupMode",
+        ),
+        (
+            edit(ExprType::Count, &|call| call.clear_children()),
+            "Count with 0 arguments",
+        ),
+        (
+            edit(ExprType::First, &|call| {
+                call.mut_children().push(column(0, &fields));
+            }),
+            "First with 2 arguments",
+        ),
+        (
+            partial(ExprType::VarPop, column(1, &fields), double.clone()),
+            "VarPop: ",
+        ),
+        (
+            partial(ExprType::VarSamp, column(1, &fields), double),
+            "VarSamp: ",
+        ),
+        (call(ExprType::GroupConcat), "GroupConcat: "),
+    ];
+    let keys: [&[usize]; 2] = [&[], &[0]];
+    let mut requests: Vec<_> = shapes
+        .into_iter()
+        .flat_map(|(call, text)| {
+            keys.map(|keys| {
+                let request = grouped(&fields, keys, vec![call.clone()]);
+                (request, format!("not a coprocessor aggregate: {text}"))
+            })
+        })
+        .collect();
+    requests.push((
+        grouped(&fields, &[], vec![]),
+        "an aggregation needs a key or a call".into(),
+    ));
+    let input = [vec![Datum::I64(1), Datum::I64(2)]];
+    for (mut request, text) in requests {
+        for tp in [ExecType::TypeAggregation, ExecType::TypeStreamAgg] {
+            request.mut_executors()[1].set_tp(tp);
+            let quota = Arc::new(MemoryQuota::new(1 << 20));
+            let options = TiforthOptions {
+                quota: Some(quota.clone().into()),
+                capture: None,
+            };
+            let storage = fixture_storage(&request, &input);
+            let Err(error) = try_fixture_runner(request.clone(), storage, options) else {
+                panic!("{tp:?} ran: {text}")
+            };
+            let error = error.to_string();
+            assert!(error.contains(&text), "{tp:?}: {error}");
+            assert_eq!(quota.in_use(), 0);
         }
     }
 }
 
+/// A comparison is an integer argument, 0 or 1, for every function that takes
+/// one, and a group key.
 #[test]
-fn distinct_decimal_uses_the_live_fraction_at_consumption() {
-    let decimal = |precision, scale| {
-        let mut ty = field(FieldTypeTp::NewDecimal, precision, 0);
-        ty.set_decimal(scale);
-        ty
-    };
-    let fields = [field(FieldTypeTp::LongLong, 20, 0), decimal(17, 16)];
-    let request = |arg| {
-        let mut agg = count(arg);
-        agg.set_has_distinct(true);
-        agg.set_agg_func_mode(tipb::AggFunctionMode::CompleteMode);
-        grouped(&fields, &[0], vec![agg])
-    };
-    let col = column(1, &fields);
-    let mut square = call(ScalarFuncSig::MultiplyDecimal, col.clone(), col.clone());
-    square.set_field_type(decimal(65, 30));
-    let raw = request(col);
-    let product = request(square);
-    let row = |value: &str| vec![Datum::I64(7), Datum::Dec(value.parse().unwrap())];
-    let input = vec![
-        row("0.5000000000000000"),
-        row("0.5000000000000000"),
-        vec![Datum::I64(7), Datum::Null],
+fn comparisons_are_integer_arguments_and_keys() {
+    let fields = [
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, 0),
     ];
-    let (store, range) = fixture_storage(&raw, &input);
-    for page in [None, Some(128)] {
-        for request in [&raw, &product] {
-            // Native COUNT ignores the DISTINCT modifier. Go counts one value.
-            let off = execute(request, &store, &range, page, None, false);
-            let on = execute(request, &store, &range, page, None, true);
-            assert_eq!(off.rows, vec![json!([2, 7])]);
-            assert_eq!(on.rows, vec![json!([1, 7])]);
-            assert_eq!(off.range, on.range);
+    let above = || call(GtInt, column(1, &fields), literal(1));
+    // typeInfer4Sum gives DECIMAL(1 + 21, 0), typeInfer4BitFuncs BIGINT(21)
+    // UNSIGNED (pkg/expression/aggregation/base_func.go).
+    let mut decimal = field(FieldTypeTp::NewDecimal, 22, FieldTypeFlag::BINARY.bits());
+    decimal.set_decimal(0);
+    let bigint = field(FieldTypeTp::LongLong, 20, FieldTypeFlag::BINARY.bits());
+    let bits = field(
+        FieldTypeTp::LongLong,
+        21,
+        (FieldTypeFlag::BINARY | FieldTypeFlag::UNSIGNED).bits(),
+    );
+    let own = above().get_field_type().clone();
+    let calls: Vec<_> = [
+        (ExprType::Sum, &decimal),
+        (ExprType::Avg, &decimal),
+        (ExprType::SumInt, &bigint),
+        (ExprType::AggBitAnd, &bits),
+        (ExprType::AggBitOr, &bits),
+        (ExprType::AggBitXor, &bits),
+        (ExprType::Min, &own),
+        (ExprType::Max, &own),
+        (ExprType::First, &own),
+        (ExprType::Count, &bigint),
+    ]
+    .into_iter()
+    .map(|(tp, result)| partial(tp, above(), result.clone()))
+    .collect();
+    // AVG returns its count and its sum.
+    let width = calls.len() + 1;
+    let row =
+        |key, value: Option<i64>| vec![Datum::I64(key), value.map_or(Datum::Null, Datum::I64)];
+    let small = [
+        row(1, None),
+        row(1, Some(2)),
+        row(1, Some(5)),
+        row(1, Some(0)),
+        row(2, None),
+    ];
+    let large: Vec<_> = (0..2 * BATCH_MAX_SIZE as i64 + 1)
+        .map(|i| row(i / 700, (i % 5 != 0).then_some(i % 3)))
+        .collect();
+    let two = json!({"decimal": "2"});
+    let mixed = json!([two, 3, two, 2, 0, 1, 0, 0, 1, null, 3, 1]);
+    let nulls = json!([null, 0, null, null, u64::MAX, 0, 0, null, null, null, 0, 2]);
+    for (tp, keyed) in [
+        (ExecType::TypeAggregation, true),
+        (ExecType::TypeStreamAgg, true),
+        (ExecType::TypeAggregation, false),
+        (ExecType::TypeStreamAgg, false),
+    ] {
+        let keys: &[usize] = if keyed { &[0] } else { &[] };
+        let mut request = grouped(&fields, keys, calls.clone());
+        request.mut_executors()[1].set_tp(tp);
+        request.set_output_offsets((0..(width + keys.len()) as u32).collect());
+        for input in [&small[..], &small[..0], &large[..]] {
+            let (store, range) = fixture_storage(&request, input);
+            for page in [None, Some(1), Some(128)] {
+                let off = execute(&request, &store, &range, page, None, false);
+                let on = execute(&request, &store, &range, page, None, true);
+                assert_eq!(on.rows, off.rows, "{tp:?} keyed={keyed} {page:?}");
+                assert_eq!(on.range, off.range);
+                assert_eq!(on.scanned, off.scanned);
+                if input.is_empty() {
+                    assert!(on.rows.is_empty());
+                } else if input.len() == small.len() && keyed {
+                    assert_eq!(on.rows.len(), 2);
+                    assert!(on.rows.contains(&mixed), "{:?}", on.rows);
+                    assert!(on.rows.contains(&nulls), "{:?}", on.rows);
+                } else if input.len() == small.len() {
+                    // The NULL of the second group changes nothing.
+                    let row = &mixed.as_array().unwrap()[..width];
+                    assert_eq!(on.rows, [json!(row)]);
+                }
+            }
         }
     }
 
-    // A nonzero digit in the last live word makes MyDecimal.ToHashKey
-    // fail. The very same plan above succeeds until this row arrives.
-    let input = vec![row("0.0000000000000000"), row("0.0000000000000001")];
-    let (store, range) = fixture_storage(&product, &input);
-    for page in [None, Some(128)] {
-        let off = execute(&product, &store, &range, page, None, false);
-        assert_eq!(off.rows, vec![json!([2, 7])]);
-        let (result, routes) = submit_page(&product, &store, &range, page, None, true);
-        assert_eq!(routes.last().unwrap()["engine"], "tiforth", "{routes:?}");
-        let err = result.unwrap_err();
-        let tidb_query_common::error::ErrorInner::Evaluate(err) = *err.0 else {
-            panic!("expected an evaluation error")
-        };
-        let reply = crate::runner::evaluation_response(&err);
-        println!(
-            "DISTINCT_DECIMAL {}",
-            json!({
-                "dag_hex": json_datum(&Datum::Bytes(product.write_to_bytes().unwrap())),
-                "page": page,
-                "off": {"routes":off.routes,"rows":off.rows},
-                "on": {"routes":routes,"code":err.code(),"message":err.to_string(),
-                       "select_response_hex":json_datum(&Datum::Bytes(reply.write_to_bytes().unwrap()))},
-            })
+    let mut request = grouped(&fields, &[0], vec![count(literal(1))]);
+    request.mut_executors()[1].mut_aggregation().mut_group_by()[0] = above();
+    let (store, range) = fixture_storage(&request, &small);
+    for page in [None, Some(1), Some(128)] {
+        let off = execute(&request, &store, &range, page, None, false);
+        let on = execute(&request, &store, &range, page, None, true);
+        assert_eq!(on.rows, off.rows);
+        assert_eq!(
+            on.rows,
+            [json!([1, 0]), json!([2, 1]), json!([2, null])],
+            "{page:?}"
         );
-        let mut expected = SelectResponse::default();
-        expected.mut_error().set_code(8029);
-        expected.mut_error().set_msg("Bad Number".into());
-        assert_eq!(reply, expected);
+    }
+}
+
+/// A vector is a key, an extremum and a first row. Go orders vectors lane by
+/// lane, a shorter one before its extension.
+#[test]
+fn vectors_are_keys_extrema_and_first_rows() {
+    let mut vector = field(FieldTypeTp::TiDbVectorFloat32, -1, 0);
+    vector.set_collate(63);
+    vector.set_charset("binary".into());
+    let fields = [field(FieldTypeTp::LongLong, 20, 0), vector.clone()];
+    let extrema: Vec<_> = [ExprType::Min, ExprType::Max, ExprType::First]
+        .into_iter()
+        .map(|tp| partial(tp, column(1, &fields), vector.clone()))
+        .collect();
+    let cell = |lanes: &[f32]| {
+        let value = tidb_query_datatype::codec::mysql::VectorFloat32::from_f32(lanes.to_vec());
+        Datum::VectorFloat32(value.unwrap())
+    };
+    let input = [
+        vec![Datum::I64(1), cell(&[2.0, 1.0])],
+        vec![Datum::I64(1), Datum::Null],
+        vec![Datum::I64(1), cell(&[2.0])],
+        vec![Datum::I64(1), cell(&[2.0, 1.0])],
+        vec![Datum::I64(2), Datum::Null],
+    ];
+    let long = json!({"vector": "[2,1]"});
+    let short = json!({"vector": "[2]"});
+    let grouped_rows = [json!([null, null, null, 2]), json!([short, long, long, 1])];
+    let keys = [json!([1, short]), json!([2, null]), json!([2, long])];
+    for (key, calls, expected) in [
+        (0, extrema, &grouped_rows[..]),
+        (1, vec![count(literal(1))], &keys[..]),
+    ] {
+        let request = grouped(&fields, &[key], calls);
+        for rows in [&input[..], &input[..0]] {
+            let (store, range) = fixture_storage(&request, rows);
+            for page in [None, Some(1), Some(128)] {
+                let off = execute(&request, &store, &range, page, None, false);
+                let on = execute(&request, &store, &range, page, None, true);
+                assert_eq!(on.rows, off.rows, "key {key} {page:?}");
+                assert_eq!(on.range, off.range);
+                if rows.is_empty() {
+                    assert!(on.rows.is_empty());
+                } else {
+                    assert_eq!(on.rows, expected);
+                }
+            }
+        }
     }
 }
 
@@ -939,7 +1115,7 @@ fn ordered_projection_preserves_runs_across_reverse_ranges() {
 }
 
 #[test]
-fn ordered_and_scalar_integer_subtotals_keep_native_casts() {
+fn ordered_and_scalar_integer_subtotals_match_native() {
     let fields = [
         field(FieldTypeTp::LongLong, 20, 0),
         field(FieldTypeTp::LongLong, 20, 0),
