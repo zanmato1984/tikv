@@ -565,7 +565,8 @@ fn tiforth_working_decimal_across_endpoint_projections() {
     };
     use tidb_query_executors::tiforth_projection_test::observe;
     use tipb::{
-        ColumnInfo, EncodeType, ExecType, ExprType, FieldType, ScalarFuncSig, SelectResponse,
+        ColumnInfo, EncodeType, ExecType, ExprType, FieldType, InUnionMetadata, ScalarFuncSig,
+        SelectResponse,
     };
 
     use crate::storage::txn::tests::{must_commit, must_prewrite_put};
@@ -1029,6 +1030,23 @@ fn tiforth_working_decimal_across_endpoint_projections() {
         &signed,
         vec![literal(ExprType::MysqlJson, &json, &minus_one_wire)],
     );
+    let int_literal = |value: i64| {
+        let mut wire = Vec::new();
+        wire.write_i64(value).unwrap();
+        literal(ExprType::Int64, &signed, &wire)
+    };
+    // CAST(-1 AS UNSIGNED), which the planner's UNION flag makes 0.
+    let minus_one_unsigned = |in_union: bool| {
+        let mut cast = call(
+            ScalarFuncSig::CastIntAsInt,
+            &unsigned,
+            vec![int_literal(-1)],
+        );
+        let mut metadata = InUnionMetadata::default();
+        metadata.set_in_union(in_union);
+        cast.set_val(metadata.write_to_bytes().unwrap());
+        cast
+    };
     let integer = field(FieldTypeTp::NewDecimal, 1, 0);
     let fitted_product = field(FieldTypeTp::NewDecimal, 2, 0);
     let cases = [
@@ -1106,6 +1124,20 @@ fn tiforth_working_decimal_across_endpoint_projections() {
             "literal-cast-decimal-int-arrow",
             vec![call(ScalarFuncSig::CastDecimalAsInt, &signed, vec![tenth])],
             vec![Datum::I64(0)],
+            true,
+        ),
+        (
+            "literal-cast-int-unsigned-arrow",
+            vec![
+                minus_one_unsigned(false),
+                minus_one_unsigned(true),
+                call(
+                    ScalarFuncSig::GtInt,
+                    &boolean,
+                    vec![minus_one_unsigned(false), int_literal(0)],
+                ),
+            ],
+            vec![Datum::U64(u64::MAX), Datum::U64(0), Datum::I64(1)],
             true,
         ),
         (
