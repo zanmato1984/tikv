@@ -24,7 +24,7 @@ pub fn decode_v2_u64(v: &[u8]) -> Result<u64> {
 }
 
 #[inline]
-fn decode_v2_i64(v: &[u8]) -> Result<i64> {
+pub fn decode_v2_i64(v: &[u8]) -> Result<i64> {
     // See `decodeUint` in TiDB.
     match v.len() {
         1 => Ok(i64::from(v[0] as i8)),
@@ -124,6 +124,44 @@ pub trait V1CompatibleEncoder: DatumFlagAndPayloadEncoder {
         }
         Ok(())
     }
+
+    /// The datum [`write_v2_as_datum`](Self::write_v2_as_datum) writes for a
+    /// row v2 integer, date or time payload, from the 64-bit word that
+    /// payload holds: `decode_v2_u64` (reinterpreted) for an unsigned
+    /// integer, DATE, DATETIME, TIMESTAMP, ENUM, BIT and SET, `decode_v2_i64`
+    /// for a signed integer, YEAR and TIME. A caller that has already
+    /// decoded the payload to check it writes the same bytes without
+    /// decoding it again.
+    fn write_v2_word_as_datum(&mut self, word: i64, ft: &dyn FieldTypeAccessor) -> Result<()> {
+        match ft.tp() {
+            FieldTypeTp::Tiny
+            | FieldTypeTp::Short
+            | FieldTypeTp::Int24
+            | FieldTypeTp::Long
+            | FieldTypeTp::LongLong => {
+                if ft.is_unsigned() {
+                    self.write_datum_u64(word as u64)
+                } else {
+                    self.write_datum_i64(word)
+                }
+            }
+            FieldTypeTp::Date
+            | FieldTypeTp::DateTime
+            | FieldTypeTp::Timestamp
+            | FieldTypeTp::Enum
+            | FieldTypeTp::Bit
+            | FieldTypeTp::Set => self.write_datum_u64(word as u64),
+            FieldTypeTp::Year => self.write_datum_i64(word),
+            FieldTypeTp::Duration => {
+                self.write_u8(datum::DURATION_FLAG)?;
+                self.write_datum_payload_i64(word)
+            }
+            fp => Err(Error::InvalidDataType(format!(
+                "Unsupported FieldType {:?} for a row v2 word",
+                fp
+            ))),
+        }
+    }
 }
 
 impl<T: BufferWriter> V1CompatibleEncoder for T {}
@@ -157,6 +195,109 @@ mod tests {
         let mut buf_v1 = vec![];
         buf_v1.write_v2_as_datum(&buf_v2, col.ft()).unwrap();
         buf_v1
+    }
+
+    /// TD-1: from the word a payload's check decodes, the word writer
+    /// writes exactly the bytes the payload writer writes, for every type
+    /// whose row v2 payload is a word and every valid width; an invalid
+    /// width fails the check with the payload writer's error.
+    #[test]
+    fn test_word_writer_matches_payload_writer() {
+        use tipb::FieldType;
+
+        use crate::{
+            FieldTypeFlag,
+            codec::row::v2::{decode_v2_i64, decode_v2_u64},
+        };
+        // Each kind with the check that decodes its payload: signed kinds,
+        // YEAR and TIME sign-extend; unsigned kinds, the civil types, ENUM,
+        // BIT and SET zero-extend.
+        let mut kinds = vec![];
+        for tp in [
+            FieldTypeTp::Tiny,
+            FieldTypeTp::Short,
+            FieldTypeTp::Int24,
+            FieldTypeTp::Long,
+            FieldTypeTp::LongLong,
+        ] {
+            kinds.push((tp, false, false));
+            kinds.push((tp, true, true));
+        }
+        for tp in [
+            FieldTypeTp::Date,
+            FieldTypeTp::DateTime,
+            FieldTypeTp::Timestamp,
+            FieldTypeTp::Enum,
+            FieldTypeTp::Bit,
+            FieldTypeTp::Set,
+        ] {
+            kinds.push((tp, false, true));
+        }
+        kinds.push((FieldTypeTp::Year, false, false));
+        kinds.push((FieldTypeTp::Duration, false, false));
+        let mut payloads: Vec<Vec<u8>> = vec![];
+        for word in [
+            0u64,
+            1,
+            0x7f,
+            0x80,
+            0xff,
+            0x7fff,
+            0x8000,
+            0xffff,
+            0x7fff_ffff,
+            0x8000_0000,
+            0xffff_ffff,
+            i64::MAX as u64,
+            i64::MIN as u64,
+            u64::MAX,
+            0x0123_4567_89ab_cdef,
+        ] {
+            for width in [1, 2, 4, 8] {
+                payloads.push(word.to_le_bytes()[..width].to_vec());
+            }
+        }
+        let invalid: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![1, 2, 3],
+            vec![1, 2, 3, 4, 5],
+            vec![1; 7],
+            vec![1; 9],
+        ];
+        for (tp, unsigned_flag, unsigned_word) in kinds {
+            let mut ft = FieldType::default();
+            ft.set_tp(tp as i32);
+            if unsigned_flag {
+                ft.set_flag(FieldTypeFlag::UNSIGNED.bits());
+            }
+            let word = |payload: &[u8]| {
+                if unsigned_word {
+                    decode_v2_u64(payload).map(|v| v as i64)
+                } else {
+                    decode_v2_i64(payload)
+                }
+            };
+            for payload in &payloads {
+                let mut expected: Vec<u8> = vec![];
+                expected.write_v2_as_datum(payload, &ft).unwrap();
+                let mut actual: Vec<u8> = vec![];
+                actual
+                    .write_v2_word_as_datum(word(payload).unwrap(), &ft)
+                    .unwrap();
+                assert_eq!(actual, expected, "{tp:?} {unsigned_flag} {payload:?}");
+            }
+            for payload in &invalid {
+                let expected = Vec::<u8>::new()
+                    .write_v2_as_datum(payload, &ft)
+                    .map_err(|e| e.to_string());
+                let actual = word(payload).map(|_| ()).map_err(|e| e.to_string());
+                assert!(expected.is_err(), "{tp:?} {payload:?}");
+                assert_eq!(actual, expected, "{tp:?} {payload:?}");
+            }
+        }
+        let mut ft = FieldType::default();
+        ft.set_tp(FieldTypeTp::VarChar as i32);
+        assert!(Vec::<u8>::new().write_v2_word_as_datum(1, &ft).is_err());
     }
 
     #[test]

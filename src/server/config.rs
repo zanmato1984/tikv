@@ -216,7 +216,14 @@ pub struct Config {
     #[serde(with = "perf_level_serde")]
     #[online_config(skip)]
     pub end_point_perf_level: PerfLevel,
+    /// Coprocessor request and read-pool future admission.
     pub end_point_memory_quota: ReadableSize,
+    /// Shared across TiForth operators on this endpoint. Independent of
+    /// admission, including when either capacity is changed online.
+    pub end_point_tiforth_memory_quota: ReadableSize,
+    /// Use TiForth for eligible DAG operators by default.
+    #[online_config(skip)]
+    pub end_point_enable_tiforth: bool,
     #[serde(alias = "snap-max-write-bytes-per-sec")]
     pub snap_io_max_bytes_per_sec: ReadableSize,
     pub snap_max_total_size: ReadableSize,
@@ -349,6 +356,8 @@ impl Default for Config {
             end_point_max_bg_concurrency: None,
             end_point_perf_level: PerfLevel::Uninitialized,
             end_point_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
+            end_point_tiforth_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
+            end_point_enable_tiforth: true,
             snap_io_max_bytes_per_sec: ReadableSize(DEFAULT_SNAP_MAX_BYTES_PER_SEC),
             snap_max_total_size: ReadableSize(0),
             snap_min_ingest_size: ReadableSize::mb(2),
@@ -707,6 +716,12 @@ mod tests {
         let mut invalid_cfg = cfg.clone();
         invalid_cfg.end_point_recursion_limit = 0;
         invalid_cfg.validate().unwrap_err();
+
+        assert!(cfg.end_point_enable_tiforth);
+        assert_eq!(
+            cfg.end_point_tiforth_memory_quota,
+            *DEFAULT_ENDPOINT_MEMORY_QUOTA
+        );
 
         let mut invalid_cfg = cfg.clone();
         invalid_cfg.grpc_memory_pool_quota = ReadableSize::mb(0);
