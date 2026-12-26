@@ -1308,7 +1308,7 @@ fn receipt_uses_final_visits_after_limit_and_filter() {
                 n,
             )
             .unwrap();
-            plan.limit(1, "prefix", limit, false);
+            plan.plain_limit(1, "prefix", limit, false);
             let mut op = plan
                 .finish(scan, None, &crate::runner::routes::Routes::new(true, None))
                 .unwrap();

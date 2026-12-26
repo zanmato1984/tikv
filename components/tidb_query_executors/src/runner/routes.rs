@@ -106,12 +106,6 @@ pub(super) enum Engine {
     Native(Cow<'static, str>),
 }
 
-impl Engine {
-    pub(super) fn native(reason: &'static str) -> Self {
-        Self::Native(reason.into())
-    }
-}
-
 impl Routes {
     pub(crate) fn new(
         enabled: bool,

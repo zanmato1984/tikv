@@ -284,6 +284,15 @@ impl Source {
         Ok(())
     }
 
+    /// Decode what no stage read of the physical `rows` the host receives: a
+    /// LIMIT with ties lets a page pass without its keys.
+    pub(super) fn complete(&mut self, rows: &[usize]) -> Result<()> {
+        for &slot in &self.slots {
+            self.reader.activate(slot, rows, self.direct.as_mut())?;
+        }
+        Ok(())
+    }
+
     /// End the page: its native columns and the columns the scan staged.
     pub(super) fn release(&mut self) -> (LazyBatchColumnVec, Option<DirectPage>) {
         self.ready.fill(None);

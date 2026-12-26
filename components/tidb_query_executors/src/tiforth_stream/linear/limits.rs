@@ -2,6 +2,7 @@
 
 use futures::executor::block_on;
 use tidb_query_datatype::{FieldTypeTp, codec::data_type::VectorValue};
+use tipb_helper::ExprDefBuilder;
 
 use super::*;
 use crate::util::mock_executor::{MockExecutor, MockScanExecutor};
@@ -38,7 +39,7 @@ fn only_scans_reduce_demand_including_zero() {
                 let child =
                     MockScanExecutor::new((0..9).collect(), vec![FieldTypeTp::LongLong.into()]);
                 let mut plan = plan(&child, n);
-                plan.limit(1, "", count, scan);
+                plan.plain_limit(1, "", count, scan);
                 let mut op = plan
                     .finish(
                         child.collect_summary(0),
@@ -96,7 +97,7 @@ fn logical_prefix_keeps_physical_keys_warnings_and_only_reached_errors() {
                     vec![page(vec![2, 0], end)],
                 );
                 let mut plan = plan(&src, n);
-                plan.limit(0, "", count, false);
+                plan.plain_limit(0, "", count, false);
                 let mut op = plan
                     .finish(src, None, &crate::runner::routes::Routes::new(true, None))
                     .unwrap();
@@ -136,8 +137,8 @@ fn nested_limits_share_each_budget_across_tasks_and_skip_empty_batches() {
                 .collect(),
         );
         let mut builder = plan(&src, n);
-        builder.limit(0, "", 6, false);
-        builder.limit(1, "", 5, false);
+        builder.plain_limit(0, "", 6, false);
+        builder.plain_limit(1, "", 5, false);
         let limits: Vec<_> = builder.limits.iter().map(|(_, at)| at.clone()).collect();
         let mut outer = builder
             .finish(src, None, &crate::runner::routes::Routes::new(true, None))
@@ -153,4 +154,76 @@ fn nested_limits_share_each_budget_across_tasks_and_skip_empty_batches() {
         assert_eq!(limits[0].remaining_input(), 0);
         assert_eq!(limits[1].remaining_input(), 0);
     }
+}
+
+/// Bind a LIMIT that has the only column as a key of its ties, its partitions
+/// or both.
+fn keyed(builder: &mut Builder, count: u64, ties: bool, runs: bool) -> Result<Binding<()>> {
+    let key = ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong).build();
+    let mut limit = tipb::Limit::default();
+    limit.set_limit(count);
+    if ties {
+        limit.mut_truncate_key_expr().push(key.clone());
+    }
+    if runs {
+        let mut by = ByItem::default();
+        by.set_expr(key);
+        limit.mut_partition_by().push(by);
+    }
+    let settings = crate::tiforth_resolved::statement_settings(&builder.config).unwrap();
+    builder.limit(0, "", &limit, &RequestStatement::new(settings), false)
+}
+
+#[test]
+fn a_keyed_limit_reads_its_rows_in_order_for_any_task_count() {
+    // The rows of the source: 3, 3 | 3, 5 | 5, 5 | NULL.
+    let source = || {
+        let pages = [vec![0, 0], vec![0, 2], vec![2, 2], vec![1]];
+        let drain = |at| [BatchExecIsDrain::Remain, BatchExecIsDrain::Drain][usize::from(at == 3)];
+        let pages = pages.into_iter().enumerate();
+        let pages = pages.map(|(at, rows)| page(rows, Ok(drain(at))));
+        MockExecutor::new(vec![FieldTypeTp::LongLong.into()], pages.collect())
+    };
+    let ties = [
+        (0, vec![vec![]]),
+        (1, vec![vec![0, 0], vec![0]]),
+        (3, vec![vec![0, 0], vec![0]]),
+        (4, vec![vec![0, 0], vec![0, 2], vec![2, 2], vec![]]),
+    ];
+    let runs = [
+        (0, vec![vec![]]),
+        (1, vec![vec![0], vec![2], vec![], vec![1]]),
+        (3, vec![vec![0, 0], vec![0, 2], vec![2, 2], vec![1]]),
+    ];
+    let cases = ties.into_iter().map(|case| (true, case));
+    for (ties, (count, expected)) in cases.chain(runs.into_iter().map(|case| (false, case))) {
+        for n in tasks() {
+            let src = source();
+            let mut builder = plan(&src, n);
+            let bound = keyed(&mut builder, count, ties, !ties);
+            assert!(matches!(bound, Ok(Binding::Bound(()))));
+            let routes = crate::runner::routes::Routes::new(true, None);
+            let mut op = builder.finish(src, None, &routes).unwrap();
+            for (at, rows) in expected.iter().enumerate() {
+                let batch = block_on(op.next_batch(8));
+                assert_eq!(&batch.logical_rows, rows, "{ties} {count} {n} {at}");
+                let last = at + 1 == expected.len();
+                assert_eq!(batch.is_drained.unwrap().stop(), last, "{ties} {count} {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_limit_has_one_kind_of_key() {
+    let src = MockExecutor::new(
+        vec![FieldTypeTp::LongLong.into()],
+        vec![page(vec![0], Ok(BatchExecIsDrain::Drain))],
+    );
+    let mut builder = plan(&src, NonZeroUsize::MIN);
+    let error = keyed(&mut builder, 1, true, true).err().unwrap();
+    assert!(
+        error.to_string().contains("both partition_by and"),
+        "{error}"
+    );
 }

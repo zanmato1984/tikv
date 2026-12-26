@@ -139,6 +139,20 @@ impl ProgramPipe {
         }
         Ok(output)
     }
+
+    /// The keys of a LIMIT: a row for each row `input` carries, or for those
+    /// before one whose key fails, with its error.
+    fn keys(
+        &self,
+        ctx: &TaskContext<Types>,
+        task: usize,
+        input: &Batch,
+    ) -> Result<Batch, RunError> {
+        match self.run(ctx, task, Some(input.clone()))? {
+            OpOutput::PipeEven(keys) => Ok(keys),
+            _ => Err(invalid("a program returned no keys").into()),
+        }
+    }
 }
 
 impl PipeOperator<Types> for ProgramPipe {
@@ -169,6 +183,8 @@ impl PipeOperator<Types> for ProgramPipe {
 
 pub(super) struct LimitPipe {
     pub(super) limit: Arc<Limit>,
+    /// What evaluates the keys it counts by.
+    pub(super) keys: Option<ProgramPipe>,
     pub(super) stage: usize,
     pub(super) entry: Entry,
 }
@@ -187,14 +203,21 @@ impl PipeOperator<Types> for LimitPipe {
         let shared = &self.entry.shared;
         #[cfg(feature = "testexport")]
         shared.watch.pipe(self.stage, task, &input);
-        if let Some(input) = &input {
-            self.entry.take(input);
-            shared.enter(self.stage, input.len());
-        }
-        let output = self.limit.pipe(ctx, task, input)?;
-        if let OpOutput::PipeEven(page) = &output {
-            shared.leave(self.stage, page.len());
-        }
-        Ok(output)
+        let input = input.ok_or_else(|| invalid("a LIMIT takes a page at a time"))?;
+        self.entry.take(&input);
+        shared.enter(self.stage, input.len());
+        let output = match &self.keys {
+            None => self.limit.claim(input)?,
+            Some(keys) => self
+                .limit
+                .claim_by(input, |input| keys.keys(ctx, task, input))?,
+        };
+        Ok(match output {
+            Some(page) => {
+                shared.leave(self.stage, page.len());
+                OpOutput::PipeEven(page)
+            }
+            None => OpOutput::PipeSinkNeedsMore,
+        })
     }
 }

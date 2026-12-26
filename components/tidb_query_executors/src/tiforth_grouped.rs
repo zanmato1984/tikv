@@ -36,6 +36,7 @@ use tiforth_operator::{
         NullPlacement, OrderPlan, OrderScope, SortDirection, SortKey, SortKeyType,
         topn::{TopN, TopNCount},
     },
+    partition_keys::PartitionKey,
     scalar_agg::{ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
 };
 use tiforth_types::{LogicalField, LogicalSchema, PhysicalLayout};
@@ -322,15 +323,16 @@ fn descriptor(
     ))
 }
 
-/// The columns a breaker takes. TiForth reads no name of them.
-struct Input {
+/// The columns a breaker or a LIMIT with keys takes. TiForth reads no name of
+/// them.
+pub(crate) struct Input {
     fields: Vec<LogicalField<'static>>,
     layouts: Vec<PhysicalLayout>,
-    schema: SchemaRef,
+    pub(crate) schema: SchemaRef,
 }
 
 impl Input {
-    fn new<'a>(bound: impl Iterator<Item = &'a BoundExpression>) -> Result<Self> {
+    pub(crate) fn new<'a>(bound: impl Iterator<Item = &'a BoundExpression>) -> Result<Self> {
         let mut fields = Vec::new();
         let mut layouts = Vec::new();
         let mut arrow = Vec::new();
@@ -356,6 +358,18 @@ impl Input {
         LogicalSchema::new(&self.fields)
             .and_then(|schema| schema.with_layouts(&self.layouts))
             .map_err(diagnostic)
+    }
+
+    /// The columns at `slots` as the key of a partition.
+    pub(crate) fn partition_keys(
+        &self,
+        slots: impl IntoIterator<Item = usize>,
+    ) -> Vec<PartitionKey> {
+        let key = |slot: usize| PartitionKey {
+            slot,
+            sql_type: self.fields[slot].sql_type,
+        };
+        slots.into_iter().map(key).collect()
     }
 }
 

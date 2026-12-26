@@ -3,6 +3,9 @@
 //! A completed scan batch is indivisible even if it crosses a page boundary.
 use super::*;
 
+#[path = "partitions.rs"]
+mod partitions;
+
 fn grouped(fields: &[FieldType], keys: &[usize], calls: Vec<Expr>) -> DagRequest {
     let mut agg = Executor::default();
     agg.set_tp(ExecType::TypeAggregation);

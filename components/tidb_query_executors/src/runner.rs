@@ -632,10 +632,8 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
         // Offer a stream to the next input channel before committing it to the host.
         let streaming = matches!(
             ed.get_tp(),
-            ExecType::TypeSelection | ExecType::TypeProjection
-        ) || (ed.get_tp() == ExecType::TypeLimit
-            && ed.get_limit().get_partition_by().is_empty()
-            && ed.get_limit().get_truncate_key_expr().is_empty());
+            ExecType::TypeSelection | ExecType::TypeProjection | ExecType::TypeLimit
+        );
         let feed = matches!(
             ed.get_tp(),
             ExecType::TypeAggregation | ExecType::TypeStreamAgg
@@ -907,44 +905,46 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeLimit => {
                 EXECUTOR_COUNT_METRICS.batch_limit.inc();
-                let mut d = ed.take_limit();
-
-                // If there is partition_by field in Limit, we treat it as a
-                // partitionTopN without order_by.
-                // todo: refine those logics.
-                let partition_by = d
-                    .take_partition_by()
-                    .into_iter()
-                    .map(|mut item| item.take_expr())
-                    .collect_vec();
-
-                let ordinary = partition_by.is_empty() && d.get_truncate_key_expr().is_empty();
-                // A rank limit or a partitioned TopN reads the scan's columns.
-                limit_passes = ordinary;
-                #[cfg(feature = "testexport")]
-                let observer = crate::tiforth_projection_test::lookup(ed.get_executor_id());
-                if ordinary && statement.is_some() {
-                    let quota = expression_quota.expect("a bound limit has memory");
-                    let builder = stream.get_or_insert_with(|| {
-                        Builder::new(executor.schema(), config.clone(), quota.host(), tasks)
-                    });
-                    builder.limit(
-                        summary_slot_index,
-                        ed.get_executor_id(),
-                        d.get_limit(),
-                        is_src_scan_executor,
-                    );
-                    engine = Engine::Tiforth;
-                    direct_stage = true;
-                    executor
-                } else {
+                let new = stream.is_none();
+                let binding = match expression_quota.zip(statement.as_ref()) {
+                    None => Binding::Native("switch_off".into()),
+                    Some((quota, statement)) => stream
+                        .get_or_insert_with(|| {
+                            Builder::new(executor.schema(), config.clone(), quota.host(), tasks)
+                        })
+                        .limit(
+                            summary_slot_index,
+                            ed.get_executor_id(),
+                            ed.get_limit(),
+                            statement,
+                            is_src_scan_executor,
+                        )?,
+                };
+                if let Binding::Native(reason) = binding {
+                    if let Some(child) = stream.take().filter(|_| !new) {
+                        executor = child.finish_dag(executor, chain.as_mut(), &routes)?;
+                    }
+                    engine = Engine::Native(reason);
                     #[cfg(feature = "testexport")]
-                    if let Some(watch) = observer {
+                    if let Some(watch) =
+                        crate::tiforth_projection_test::lookup(ed.get_executor_id())
+                    {
                         watch.lock().unwrap().native += 1;
                     }
+                    let mut d = ed.take_limit();
+
+                    // If there is partition_by field in Limit, we treat it as a
+                    // partitionTopN without order_by.
+                    // todo: refine those logics.
+                    let partition_by = d
+                        .take_partition_by()
+                        .into_iter()
+                        .map(|mut item| item.take_expr())
+                        .collect_vec();
+                    // A rank limit or a partitioned TopN reads the scan's columns.
+                    limit_passes = partition_by.is_empty() && d.get_truncate_key_expr().is_empty();
                     if partition_by.is_empty() {
                         if !d.get_truncate_key_expr().is_empty() {
-                            engine = Engine::native("K25");
                             Box::new(
                                 BatchLimitExecutor::new_rank_limit(
                                     executor,
@@ -956,7 +956,6 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                                 .collect_summary(summary_slot_index),
                             )
                         } else {
-                            engine = Engine::Native("switch_off".into());
                             Box::new(
                                 BatchLimitExecutor::new(
                                     executor,
@@ -967,7 +966,6 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                             )
                         }
                     } else {
-                        engine = Engine::native("K26");
                         Box::new(
                             BatchPartitionTopNExecutor::new(
                                 config.clone(),
@@ -980,6 +978,10 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                             .collect_summary(summary_slot_index),
                         )
                     }
+                } else {
+                    engine = Engine::Tiforth;
+                    direct_stage = true;
+                    executor
                 }
             }
             // When a page cannot hold the limit, the TiKV paging protocol
