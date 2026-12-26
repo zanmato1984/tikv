@@ -56,6 +56,7 @@ pub fn build_dag_handler<TargetTxnStore: TxnStore + 'static>(
         None,
         None,
         Arc::new(QuotaLimiter::default()),
+        None,
     )
     .build()
     .unwrap()
