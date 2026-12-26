@@ -6,11 +6,8 @@
 //! wire field rules; each adapter decides which declarations it routes.
 use codec::prelude::NumberDecoder;
 use tidb_query_datatype::FieldTypeTp;
-use tiforth_host_binding::{CarrierSupport, DecimalCarrier, Decline, WireField};
-use tiforth_types::{
-    SqlType,
-    mysql::{FieldPurpose, WireFieldType},
-};
+use tiforth_host_binding::{CarrierSupport, DecimalCarrier, WireField};
+use tiforth_types::mysql::WireFieldType;
 use tipb::{Expr, ExprType, FieldType};
 
 /// The codes TiKV's typed inputs, literal decoders and output writers carry.
@@ -91,12 +88,6 @@ pub(crate) fn wire(f: &FieldType) -> WireField<'_> {
         },
         charset: f.get_charset(),
     }
-}
-
-/// The SQL type of a declaration. `purpose` matters only for FLOAT, DOUBLE
-/// and DECIMAL, whose produced values Go rewrites (see `FieldPurpose`).
-pub(crate) fn sql_type(f: &FieldType, purpose: FieldPurpose) -> Result<SqlType, Decline> {
-    wire(f).sql_type(purpose)
 }
 
 /// The offset a plain column reference names.
