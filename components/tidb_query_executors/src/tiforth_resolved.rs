@@ -526,6 +526,20 @@ mod tiforth_time_zone {
     }
 
     #[test]
+    fn the_clock_is_the_nodes_when_a_request_makes_its_settings() {
+        let node = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        };
+        let before = node();
+        let now = statement_settings(&EvalConfig::default()).unwrap().now;
+        let read = now.unix_seconds() as u128 * 1_000_000_000 + u128::from(now.subsec_nanos());
+        assert!((before..=node()).contains(&read));
+    }
+
+    #[test]
     fn configured_executors_use_the_same_rules_without_a_raw_dag() {
         let mut config = EvalConfig::default();
         config.set_time_zone_by_name("America/New_York").unwrap();
