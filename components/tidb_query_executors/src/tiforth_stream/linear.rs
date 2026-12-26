@@ -868,7 +868,7 @@ impl Builder {
             .columns
             .iter()
             .zip(&input.arrow)
-            .map(|(column, field)| (column.slot, Some(field.clone())))
+            .map(|(column, field)| (column.slot, field.clone()))
             .collect()
     }
 
@@ -886,7 +886,7 @@ impl Builder {
                 if declared.is_some() {
                     return chain.replace(needs, false);
                 }
-                let handle = chain.pass(Some(needs));
+                let handle = chain.pass(needs);
                 if let Some(offsets) = &self.aliases {
                     chain.aliases(offsets);
                 }

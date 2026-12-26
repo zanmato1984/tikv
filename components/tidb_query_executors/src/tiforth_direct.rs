@@ -245,11 +245,6 @@ impl DirectPage {
         }
     }
 
-    #[cfg(test)]
-    pub fn rows(&self) -> usize {
-        self.rows
-    }
-
     /// Whether `slot` is decoded for the rows activated: a reader takes it
     /// from this page.
     pub fn has(&self, slot: usize) -> bool {
@@ -409,15 +404,14 @@ impl DirectPage {
     }
 }
 
-/// What a reader needs of a scan slot: the Arrow field it binds, or `None`
-/// for the native column.
-pub(crate) type Need = (usize, Option<FieldRef>);
+/// What a reader needs of a scan slot: the Arrow field it binds.
+pub(crate) type Need = (usize, FieldRef);
 
 /// What each TiForth stage of a chain needs from the scan, collected while
 /// the runner builds the chain from the scan upwards.
 pub(crate) struct DirectChain {
     handle: DirectColumns,
-    needs: Vec<(usize, Option<FieldRef>, Reader)>,
+    needs: Vec<(usize, FieldRef, Reader)>,
     state: ChainState,
     /// The TiForth Selections passed so far.
     selections: usize,
@@ -468,25 +462,18 @@ impl DirectChain {
         self.aliases.as_ref().map_or(slot, |slots| slots[slot])
     }
 
-    /// A TiForth Selection keeping its input columns. `None` needs mean it
-    /// reads them natively.
-    pub fn pass(&mut self, needs: Option<Vec<Need>>) -> Option<DirectColumns> {
-        match (needs, &self.state) {
-            (Some(needs), ChainState::Passing) => {
-                for (slot, field) in needs {
-                    self.needs
-                        .push((self.scan_slot(slot), field, Reader::Selection));
-                }
-                self.selections += 1;
-                Some(self.handle.clone())
-            }
-            (None, ChainState::Passing) => {
-                self.state = ChainState::Broken;
-                None
-            }
-            // Above the replacing stage, or after a native reader.
-            _ => None,
+    /// A TiForth Selection keeping its input columns.
+    pub fn pass(&mut self, needs: Vec<Need>) -> Option<DirectColumns> {
+        // Above the replacing stage, or after a native reader.
+        if self.state != ChainState::Passing {
+            return None;
         }
+        for (slot, field) in needs {
+            self.needs
+                .push((self.scan_slot(slot), field, Reader::Selection));
+        }
+        self.selections += 1;
+        Some(self.handle.clone())
     }
 
     /// A TiForth stage replacing its input columns; `count` for the grouped
@@ -541,14 +528,7 @@ impl DirectChain {
                 }
                 continue;
             }
-            // A reader takes the native column.
-            if needs.iter().any(|n| n.1.is_none()) {
-                continue;
-            }
-            let mut layouts = needs
-                .iter()
-                .filter(|n| n.2 != Reader::Count)
-                .filter_map(|n| n.1.as_ref());
+            let mut layouts = needs.iter().filter(|n| n.2 != Reader::Count).map(|n| &n.1);
             let field = match layouts.next() {
                 // Read only as a COUNT key: decode the 64-bit word.
                 None => Arc::new(Field::new("key", DataType::Int64, true)),

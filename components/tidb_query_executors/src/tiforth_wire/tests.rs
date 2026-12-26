@@ -142,7 +142,6 @@ fn today(
     offsets: &[u32],
     encode: EncodeType,
     ctx: &mut EvalContext,
-    limit: Option<usize>,
 ) -> Result<Vec<u8>> {
     let mut batch: Option<LazyBatchColumnVec> = None;
     let mut logical_rows = Vec::new();
@@ -176,9 +175,6 @@ fn today(
     let Some(mut batch) = batch else {
         return Ok(Vec::new());
     };
-    if let Some(limit) = limit {
-        logical_rows.truncate(limit);
-    }
     let mut out = Vec::new();
     if encode == EncodeType::TypeDefault {
         batch.encode(&logical_rows, offsets, schema, &mut out, ctx)?;
@@ -214,7 +210,7 @@ fn assert_same(
 ) -> bool {
     let mut ok = true;
     for encode in [EncodeType::TypeChunk, EncodeType::TypeDefault] {
-        let expected = today(output, schema, offsets, encode, ctx, None).map_err(|e| e.to_string());
+        let expected = today(output, schema, offsets, encode, ctx).map_err(|e| e.to_string());
         let actual = wire(output, schema, offsets, encode, ctx).map_err(|e| e.to_string());
         assert_eq!(
             actual, expected,
@@ -1051,33 +1047,6 @@ fn aggregate_and_count_writers_match() {
         .permuted(Arc::from([1, 0, 1, 0]));
         for offsets in [&[0, 1, 2, 3][..], &[3, 0]] {
             assert!(assert_same(&output, &schema, offsets, &mut ctx));
-        }
-    }
-}
-
-#[test]
-fn limit_keeps_a_prefix_of_the_rows() {
-    let mut ctx = EvalContext::default();
-    let (schema, batch) = mixed_page(&patterns()[0]);
-    let output = || {
-        arrow_output(
-            WriteBack::Projection,
-            vec![(batch.clone(), None), (batch.clone(), Some(vec![5, 0, 69]))],
-        )
-    };
-    let offsets = [0, 1, 2, 3];
-    for limit in [0, 1, 10, 69, 70, 71, 72, 73, 100] {
-        let mut limited = output();
-        limited.truncate(limit);
-        assert_eq!(limited.rows(), limit.min(ROWS + 3));
-        if limit == 0 {
-            assert!(limited.pages.is_empty());
-            continue;
-        }
-        for encode in [EncodeType::TypeChunk, EncodeType::TypeDefault] {
-            let expected = today(&output(), &schema, &offsets, encode, &mut ctx, Some(limit));
-            let actual = wire(&limited, &schema, &offsets, encode, &mut ctx);
-            assert_eq!(actual.unwrap(), expected.unwrap(), "{limit} {encode:?}");
         }
     }
 }

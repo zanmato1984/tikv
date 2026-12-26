@@ -183,9 +183,9 @@ impl<S: Storage, F: KvFormat, D: ArrowSink> BatchExecutor for BatchTableScanExec
 
     #[inline]
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
-        let mut result = self.0.next_batch(scan_rows).await;
-        let imp = self.0.imp_mut();
-        crate::tiforth_scan::publish_page(&mut imp.sink, &mut imp.context, &mut result);
+        let result = self.0.next_batch(scan_rows).await;
+        let sink = &mut self.0.imp_mut().sink;
+        sink.publish(result.physical_columns.rows_len());
         result
     }
 
@@ -2197,13 +2197,7 @@ mod tests {
             columns[1] = tidb_query_datatype::codec::batch::LazyBatchColumn::External(rows);
         }
 
-        fn publish(
-            &mut self,
-            _: usize,
-            _: &mut EvalContext,
-        ) -> Option<(usize, tidb_query_common::error::Error)> {
-            None
-        }
+        fn publish(&mut self, _: usize) {}
     }
 
     #[test]

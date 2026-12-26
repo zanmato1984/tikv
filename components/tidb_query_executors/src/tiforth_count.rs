@@ -111,7 +111,7 @@ impl CountPlan {
     /// The key slot, read from the scan as a 64-bit word.
     pub(crate) fn direct_needs(&self) -> Vec<crate::tiforth_direct::Need> {
         let word = Field::new("key", DataType::Int64, true);
-        vec![(self.key, Some(Arc::new(word)))]
+        vec![(self.key, Arc::new(word))]
     }
 
     #[cfg(test)]

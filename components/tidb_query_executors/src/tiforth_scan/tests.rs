@@ -143,7 +143,7 @@ fn converted(
     rows: usize,
     ctx: &mut EvalContext,
     part_limit: usize,
-) -> Result<(Decoded, Option<(usize, Error)>)> {
+) -> Result<Decoded> {
     let slots = sink.slots.as_ref().unwrap();
     let ranges = divide(slots, rows, part_limit);
     let slot = slots[0].as_ref().unwrap();
@@ -158,15 +158,15 @@ fn converted(
     )
 }
 
-/// Stage `cells` (phase A) and publish them (phase B). A phase-A error is
-/// `Err`; otherwise the page and the decode failure.
+/// Stage `cells` (phase A) and decode them (phase B). The outer `Err` is a
+/// phase-A error, the inner one a decode error.
 fn scanned(
     target: ScanTarget,
     cells: &[Cell],
     config: &Arc<EvalConfig>,
     part_limit: usize,
     memory: HostMemory,
-) -> std::result::Result<(DirectPage, Option<(usize, String)>), String> {
+) -> std::result::Result<std::result::Result<DirectPage, String>, String> {
     let handle = DirectColumns::default();
     handle.enable(Claims {
         targets: vec![Some(target)],
@@ -175,16 +175,15 @@ fn scanned(
     let mut sink = handle.sink(memory, None).with_part_limit(part_limit);
     stage(&mut sink, cells.len(), cells).map_err(|(_, error)| error)?;
     let mut ctx = EvalContext::new(config.clone());
-    // Inspect the codec prefix directly. A bound reader rejects this
-    // entire input batch if any requested value fails to decode.
     let slot = sink.slots.as_ref().unwrap()[0].as_ref().unwrap();
     if slot.target.decode.is_none() {
-        assert!(sink.publish(cells.len(), &mut ctx).is_none());
-        return Ok((handle.take(cells.len()).unwrap().unwrap(), None));
+        sink.publish(cells.len());
+        return Ok(Ok(handle.take(cells.len()).unwrap().unwrap()));
     }
-    let (column, failure) =
-        converted(&sink, cells.len(), &mut ctx, part_limit).map_err(|e| e.to_string())?;
-    let rows = failure.as_ref().map_or(cells.len(), |(row, _)| *row);
+    let column = match converted(&sink, cells.len(), &mut ctx, part_limit) {
+        Ok(column) => column,
+        Err(error) => return Ok(Err(error.to_string())),
+    };
     let parts: Vec<_> = column
         .into_iter()
         .map(|(start, array)| Part {
@@ -193,14 +192,12 @@ fn scanned(
             columns: vec![Some(array)],
         })
         .collect();
-    let page = DirectPage::new(
-        rows,
+    Ok(Ok(DirectPage::new(
+        cells.len(),
         parts,
         Arc::from([None]),
         handle.claims().unwrap().clone(),
-    );
-    let failure = failure.map(|(row, error)| (row, error.to_string()));
-    Ok((page, failure))
+    )))
 }
 
 /// Stage one cell into slot 0.
@@ -243,7 +240,7 @@ fn same_selected(name: &str, target: &ScanTarget, cells: &[Cell], config: &Arc<E
         let mut ctx = EvalContext::new(config.clone());
         let (handle, mut sink) = sink_of(target.clone(), memory());
         stage(&mut sink, n, cells).unwrap();
-        assert!(sink.publish(n, &mut ctx).is_none());
+        sink.publish(n);
         (handle.take(n).unwrap().unwrap(), ctx)
     };
     let odd: Vec<usize> = (1..n).step_by(2).collect();
@@ -277,11 +274,11 @@ fn same(name: &str, native: &FieldType, cells: Vec<Cell>, config: &Arc<EvalConfi
     let (today, field) = imported(native, &cells, config);
     let target = ScanTarget::decode(native, field.clone()).expect("the scan decodes the field");
     same_selected(name, &target, &cells, config);
-    let (page, failure) = scanned(target, &cells, config, PART_LIMIT, memory())
+    let page = scanned(target, &cells, config, PART_LIMIT, memory())
         .unwrap_or_else(|e| panic!("{name}: phase A failed: {e}"));
     match today {
         Ok(today) => {
-            assert!(failure.is_none(), "{name}: {failure:?}");
+            let page = page.unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(page.ranges(), [(0, cells.len())], "{name}");
             let decoded = page
                 .read(0, &all(cells.len()), field.data_type(), &memory())
@@ -290,10 +287,7 @@ fn same(name: &str, native: &FieldType, cells: Vec<Cell>, config: &Arc<EvalConfi
             // The page itself, not a copy, is what the reader gets.
             assert!(Arc::ptr_eq(&decoded, page.column(0).unwrap()), "{name}");
         }
-        Err(error) => {
-            let (_, message) = failure.unwrap_or_else(|| panic!("{name}: expected {error}"));
-            assert_eq!(message, error, "{name}");
-        }
+        Err(error) => assert_eq!(page.err(), Some(error), "{name}"),
     }
 }
 
@@ -370,8 +364,9 @@ fn count_keys_decode_the_word() {
         Cell::Null,
     ];
     let target = ScanTarget::decode(&native, word).unwrap();
-    let (page, failure) = scanned(target, &cells, &config, PART_LIMIT, memory()).unwrap();
-    assert!(failure.is_none());
+    let page = scanned(target, &cells, &config, PART_LIMIT, memory())
+        .unwrap()
+        .unwrap();
     let keys = page.column(0).unwrap();
     let keys = keys
         .as_any()
@@ -595,10 +590,9 @@ fn vectors_from_payloads_and_datums() {
     same("VECTOR", &native, cells, &config);
 }
 
-/// A decode error keeps the rows before it; the import fails with the same
-/// error on the same row.
+/// A decode error fails the column with the error of the import.
 #[test]
-fn decode_error_keeps_rows_before_it() {
+fn a_corrupt_datum_fails_the_column() {
     let config = config();
     let mut ctx = EvalContext::new(config.clone());
     let native = field(FieldTypeTp::Short, 6, 0, FieldTypeFlag::empty());
@@ -609,16 +603,9 @@ fn decode_error_keeps_rows_before_it() {
         value(&mut ctx, Datum::Bytes(b"x".to_vec())),
         value(&mut ctx, Datum::I64(4)),
     ];
-    same("corrupt datum", &native, cells.clone(), &config);
-    let (today, field) = imported(&native, &cells, &config);
+    let (today, _) = imported(&native, &cells, &config);
     assert!(today.unwrap_err().contains("Unsupported datum flag"));
-    let target = ScanTarget::decode(&native, field.clone()).unwrap();
-    let (page, failure) = scanned(target, &cells, &config, PART_LIMIT, memory()).unwrap();
-    assert_eq!(failure.unwrap().0, 2);
-    assert_eq!(page.rows(), 2);
-    let (prefix, _) = imported(&native, &cells[..2], &config);
-    let decoded = page.read(0, &all(2), field.data_type(), &memory()).unwrap();
-    assert_eq!(decoded.as_ref(), prefix.unwrap().as_ref());
+    same("corrupt datum", &native, cells, &config);
 }
 
 #[test]
@@ -754,11 +741,11 @@ fn out_of_range_integer_fails_where_the_import_truncates() {
         let (today, field) = imported(&native, &cells, &config);
         assert!(today.is_ok(), "{word}");
         let target = ScanTarget::decode(&native, field).unwrap();
-        let (page, failure) = scanned(target, &cells, &config, PART_LIMIT, memory()).unwrap();
-        let (row, error) = failure.expect("out of range");
-        assert_eq!(row, 1);
+        let error = scanned(target, &cells, &config, PART_LIMIT, memory())
+            .unwrap()
+            .err()
+            .expect("out of range");
         assert!(error.contains("does not fit its declared"), "{error}");
-        assert_eq!(page.rows(), 1);
     }
 }
 
@@ -773,9 +760,8 @@ fn invalid_calendar_fails_the_decode() {
     let cells = vec![Cell::V2(packed.to_le_bytes().to_vec())];
     let field = imported(&native, &[], &config).1;
     let target = ScanTarget::decode(&native, field).unwrap();
-    let (page, failure) = scanned(target, &cells, &config, PART_LIMIT, memory()).unwrap();
-    assert_eq!(failure.unwrap().0, 0);
-    assert_eq!(page.rows(), 0);
+    let page = scanned(target, &cells, &config, PART_LIMIT, memory()).unwrap();
+    assert!(page.is_err());
 }
 
 /// A page whose variable-width bytes exceed the page limit splits into
@@ -793,8 +779,9 @@ fn large_strings_split_the_page() {
         .collect();
     let (today, field) = imported(&native, &cells, &config);
     let target = ScanTarget::decode(&native, field.clone()).unwrap();
-    let (page, failure) = scanned(target, &cells, &config, 10, memory()).unwrap();
-    assert!(failure.is_none());
+    let page = scanned(target, &cells, &config, 10, memory())
+        .unwrap()
+        .unwrap();
     assert_eq!(page.ranges(), [(0, 2), (2, 3), (5, 2)]);
     let decoded = page.read(0, &all(7), field.data_type(), &memory()).unwrap();
     assert_eq!(decoded.as_ref(), today.unwrap().as_ref());
@@ -811,13 +798,15 @@ fn large_strings_split_the_page() {
             Some(&b"gggg"[..]),
         ]
     );
-    // A single cell above the limit fails at its row.
+    // A single cell above the limit fails the column.
     let mut cells = cells;
     cells[4] = Cell::V2(vec![b'z'; 11]);
     let target = ScanTarget::decode(&native, field).unwrap();
-    let (page, failure) = scanned(target, &cells, &config, 10, memory()).unwrap();
-    assert_eq!(failure.unwrap().0, 4);
-    assert_eq!(page.rows(), 4);
+    let error = scanned(target, &cells, &config, 10, memory())
+        .unwrap()
+        .err()
+        .expect("an oversized cell");
+    assert!(error.contains("a cell of 11 bytes"), "{error}");
 }
 
 /// The real limit: Arrow Binary's i32 offsets.
@@ -830,8 +819,9 @@ fn byte_pages_split_at_i32_offsets() {
     let cells = vec![cell.clone(), cell.clone(), cell];
     let field = imported(&native, &[], &config).1;
     let target = ScanTarget::decode(&native, field).unwrap();
-    let (page, failure) = scanned(target, &cells, &config, PART_LIMIT, memory()).unwrap();
-    assert!(failure.is_none());
+    let page = scanned(target, &cells, &config, PART_LIMIT, memory())
+        .unwrap()
+        .unwrap();
     assert_eq!(page.ranges(), [(0, 2), (2, 1)]);
 }
 
@@ -854,7 +844,7 @@ fn quota_denial_fails_the_page() {
         let target = ScanTarget::decode(&native, field.clone()).unwrap();
         let error = match scanned(target, &cells, &config, PART_LIMIT, memory) {
             Err(phase_a) => phase_a,
-            Ok((_, failure)) => failure.expect("denied").1,
+            Ok(page) => page.err().expect("denied"),
         };
         assert!(error.contains("Denied"), "{capacity}: {error}");
         assert_eq!(quota.in_use(), 0, "{capacity}");
@@ -877,8 +867,9 @@ fn stored_cells_write_native_datums() {
         Cell::Default(datum::encode_value(&mut ctx, &[Datum::Dec(d)]).unwrap()),
     ];
     let target = ScanTarget::stored(&native).unwrap();
-    let (page, failure) = scanned(target, &cells, &config, PART_LIMIT, memory()).unwrap();
-    assert!(failure.is_none());
+    let page = scanned(target, &cells, &config, PART_LIMIT, memory())
+        .unwrap()
+        .unwrap();
     assert!(!page.has(0));
     let stored = page.stored(0).unwrap();
     for (row, cell) in cells.iter().enumerate() {
@@ -889,7 +880,9 @@ fn stored_cells_write_native_datums() {
     // An integer word writes as a decoded integer column does.
     let handle = field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::UNSIGNED);
     let target = ScanTarget::stored(&handle).unwrap();
-    let (page, _) = scanned(target, &[Cell::Int(-1)], &config, PART_LIMIT, memory()).unwrap();
+    let page = scanned(target, &[Cell::Int(-1)], &config, PART_LIMIT, memory())
+        .unwrap()
+        .unwrap();
     let stored = page.stored(0).unwrap();
     let mut datum = Vec::new();
     stored.write_datum(0, &handle, &mut datum).unwrap();
@@ -921,7 +914,7 @@ fn restore_replaces_the_staged_key_datum() {
     sink.restore_last(0, b"a  ").unwrap();
     assert_eq!(sink.last_datum(0), None);
     sink.push_null(0).unwrap();
-    assert!(sink.publish(2, &mut ctx).is_none());
+    sink.publish(2);
     let mut page = handle.take(2).unwrap().unwrap();
     page.activate(0, &[0, 1], &mut ctx).unwrap();
     assert_eq!(page.demand.as_ref().unwrap().decoded.capacity(), 0);
@@ -950,7 +943,7 @@ fn publish_records_the_in_receipt() {
         v2(&mut ctx, &native, ScalarValue::Int(Some(1 << 40))),
     ];
     let mut staged = 0;
-    for round in 0..2 {
+    for _ in 0..2 {
         sink.begin_page(cells.len());
         for cell in &cells {
             let Cell::V2(payload) = cell else {
@@ -959,7 +952,7 @@ fn publish_records_the_in_receipt() {
             staged += payload.len();
             sink.push_v2(0, payload).unwrap();
         }
-        assert!(sink.publish(cells.len(), &mut ctx).is_none(), "{round}");
+        sink.publish(cells.len());
         let mut page = handle.take(cells.len()).unwrap().unwrap();
         page.activate(0, &[1, 0, 1], &mut ctx).unwrap();
         page.activate(0, &[0], &mut ctx).unwrap();
@@ -967,7 +960,7 @@ fn publish_records_the_in_receipt() {
     }
     // An empty page records nothing.
     sink.begin_page(1);
-    assert!(sink.publish(0, &mut ctx).is_none());
+    sink.publish(0);
     let receipts = capture.take_boundary();
     assert_eq!(receipts.len(), 2);
     for receipt in &receipts {
@@ -1003,7 +996,7 @@ fn a_selected_read_decodes_only_its_rows() {
     let capture = RouteCapture::new("scan".into(), "selected".into());
     let mut sink = handle.sink(memory, Some(capture.clone()));
     stage(&mut sink, N, &cells).unwrap();
-    assert!(sink.publish(N, &mut ctx).is_none());
+    sink.publish(N);
     let mut page = handle.take(N).unwrap().unwrap();
     let even: Vec<usize> = (0..N).step_by(2).collect();
     host.grants.lock().unwrap().clear();
@@ -1075,7 +1068,7 @@ fn a_selected_read_takes_strings_of_a_divided_page() {
         let (handle, sink) = sink_of(target, memory());
         let mut sink = sink.with_part_limit(10);
         stage(&mut sink, 7, &cells).unwrap();
-        assert!(sink.publish(7, &mut ctx).is_none());
+        sink.publish(7);
         let mut page = handle.take(7).unwrap().unwrap();
         assert_eq!(page.ranges(), [(0, 2), (2, 3), (5, 2)], "{tp:?}");
         let check = |array: ArrayRef, rows: &[usize]| {
@@ -1126,7 +1119,6 @@ fn first_use_reads_only_the_claimed_page_and_never_the_native_slot() {
     });
     let mem = memory();
     let mut sink = handle.sink(mem.clone(), None);
-    let mut ctx = EvalContext::new(config.clone());
     let mut columns = LazyBatchColumnVec::from(vec![
         LazyBatchColumn::raw_with_capacity(0),
         LazyBatchColumn::raw_with_capacity(2),
@@ -1142,7 +1134,7 @@ fn first_use_reads_only_the_claimed_page_and_never_the_native_slot() {
     columns.assert_columns_equal_length();
     assert!(matches!(columns[0], LazyBatchColumn::External(2)));
     assert_eq!(&columns[1].raw()[1], native_datum(&native, &Cell::Int(9)));
-    assert!(sink.publish(columns.rows_len(), &mut ctx).is_none());
+    sink.publish(columns.rows_len());
     let mut page = handle.take(2).unwrap().unwrap();
     let got = bound
         .arrays(&mut columns, &[1, 0, 1], &mem, Some(&mut page))
@@ -1265,8 +1257,8 @@ fn staged_of(sink: &ScanSink) -> &Staged {
 }
 
 /// Publish the page and drop it: its slots go back to the sink.
-fn recycle(handle: &DirectColumns, sink: &mut ScanSink, rows: usize, ctx: &mut EvalContext) {
-    assert!(sink.publish(rows, ctx).is_none());
+fn recycle(handle: &DirectColumns, sink: &mut ScanSink, rows: usize) {
+    sink.publish(rows);
     drop(handle.take(rows).unwrap().unwrap());
 }
 
@@ -1344,10 +1336,10 @@ fn a_page_admits_each_column_once() {
         let cells = word_cells(&mut ctx, C);
         stage(&mut sink, C, &cells).unwrap();
         assert_eq!(host.staging(), [9 * C]);
-        recycle(&handle, &mut sink, C, &mut ctx);
+        recycle(&handle, &mut sink, C);
         stage(&mut sink, C, &cells).unwrap();
         assert_eq!(host.staging(), [9 * C]);
-        recycle(&handle, &mut sink, C, &mut ctx);
+        recycle(&handle, &mut sink, C);
         let cells = word_cells(&mut ctx, 2 * C);
         stage(&mut sink, 2 * C, &cells).unwrap();
         assert_eq!(host.staging(), [9 * C, 18 * C]);
@@ -1470,7 +1462,7 @@ fn each_row_v2_word_is_decoded_once() {
                 "{name}"
             );
         }
-        assert!(sink.publish(N, &mut ctx).is_none());
+        sink.publish(N);
         let mut page = handle.take(N).unwrap().unwrap();
         page.activate(0, &all(N), &mut ctx).unwrap();
         assert_eq!(decodes(), N, "{name}");
@@ -1484,7 +1476,7 @@ fn each_row_v2_word_is_decoded_once() {
         V2_DECODES.with(|n| n.set(0));
         let (handle, mut sink) = sink_of(ScanTarget::stored(&native).unwrap(), memory());
         stage(&mut sink, N, &cells).unwrap();
-        assert!(sink.publish(N, &mut ctx).is_none());
+        sink.publish(N);
         let page = handle.take(N).unwrap().unwrap();
         let stored = page.stored(0).unwrap();
         for (row, cell) in cells.iter().enumerate() {
@@ -1563,8 +1555,8 @@ fn under_quota(
             Ok(()) => {
                 let mut ctx = EvalContext::new(config.clone());
                 match converted(&sink, cells.len(), &mut ctx, PART_LIMIT) {
-                    Ok((_, None)) => Staging::Done,
-                    Ok((_, Some((_, error)))) | Err(error) => Staging::Decode(error.to_string()),
+                    Ok(_) => Staging::Done,
+                    Err(error) => Staging::Decode(error.to_string()),
                 }
             }
         }
@@ -1580,8 +1572,7 @@ fn need(target: &ScanTarget, cells: &[Cell], config: &Arc<EvalConfig>) -> usize 
         let (_handle, mut sink) = sink_of(target.clone(), memory);
         stage(&mut sink, cells.len(), cells).unwrap();
         let mut ctx = EvalContext::new(config.clone());
-        let (_, failure) = converted(&sink, cells.len(), &mut ctx, PART_LIMIT).unwrap();
-        assert!(failure.is_none());
+        converted(&sink, cells.len(), &mut ctx, PART_LIMIT).unwrap();
     }
     host.peak()
 }
@@ -1750,7 +1741,7 @@ fn receipts_count_the_stored_bytes_of_word_cells() {
         let capture = RouteCapture::new("scan".into(), "word receipt".into());
         let mut sink = handle.sink(memory(), Some(capture.clone()));
         stage(&mut sink, rows, &cells).unwrap();
-        assert!(sink.publish(rows, &mut ctx).is_none());
+        sink.publish(rows);
         let mut page = handle.take(rows).unwrap().unwrap();
         page.activate(0, &all(rows), &mut ctx).unwrap();
         drop(page);
@@ -1867,7 +1858,7 @@ fn restore_replaces_a_datum_of_a_word_slot() {
     sink.push_datum(0, &long).unwrap();
     sink.push_null(0).unwrap();
     assert_eq!(staged_of(&sink).bytes.len(), 9);
-    assert!(sink.publish(4, &mut ctx).is_none());
+    sink.publish(4);
     let mut page = handle.take(4).unwrap().unwrap();
     page.activate(0, &all(4), &mut ctx).unwrap();
     let ints = page.column(0).unwrap();
@@ -1879,8 +1870,8 @@ fn restore_replaces_a_datum_of_a_word_slot() {
 }
 
 /// Datums of 6 and 7 bytes are held in their word, of 8 and 9 bytes in the
-/// arena. On both sides of that boundary the values, the errors and their
-/// rows, and the encoder's datums are today's.
+/// arena. On both sides of that boundary the values, the errors and the
+/// encoder's datums are today's.
 #[test]
 fn datums_across_the_word_boundary() {
     let config = config();
@@ -1933,7 +1924,7 @@ fn datums_across_the_word_boundary() {
 
         let (handle, mut sink) = sink_of(ScanTarget::stored(&native).unwrap(), memory());
         stage(&mut sink, cells.len(), &cells).unwrap();
-        assert!(sink.publish(cells.len(), &mut ctx).is_none());
+        sink.publish(cells.len());
         let page = handle.take(cells.len()).unwrap().unwrap();
         let stored = page.stored(0).unwrap();
         for (row, cell) in cells.iter().enumerate() {
@@ -1951,21 +1942,9 @@ fn datums_across_the_word_boundary() {
             ] {
                 assert_eq!(corrupt.len(), len);
                 let cells = vec![Cell::Datum(datums[0].clone()), Cell::Datum(corrupt)];
-                same(
-                    &format!("{name} corrupt {len}"),
-                    &native,
-                    cells.clone(),
-                    &config,
-                );
-                let (_, failure) = scanned(
-                    decoded(&native, &config),
-                    &cells,
-                    &config,
-                    PART_LIMIT,
-                    memory(),
-                )
-                .unwrap();
-                assert_eq!(failure.map(|(row, _)| row), Some(1), "{name} {len}");
+                let (today, _) = imported(&native, &cells, &config);
+                assert!(today.is_err(), "{name} {len}");
+                same(&format!("{name} corrupt {len}"), &native, cells, &config);
             }
         }
     }
@@ -2010,15 +1989,15 @@ fn a_larger_page_reserves_exactly_its_capacity() {
             stage(&mut sink, rows, &cells).unwrap();
             assert_eq!(host.staging(), admitted(&pages), "{word} {rows}");
             assert_eq!(staged_of(&sink).cells.capacity, capacity, "{word} {rows}");
-            recycle(&handle, &mut sink, rows, &mut ctx);
+            recycle(&handle, &mut sink, rows);
         }
     }
 }
 
 /// A datum of 0xffff bytes or more is referenced through an 8-byte length
 /// before it in the arena. Only a corrupt cell is that long in a word
-/// column: it reads back whole, fails at its row with native's error, and
-/// the encoder writes it verbatim.
+/// column: it reads back whole, fails with native's error, and the encoder
+/// writes it verbatim.
 #[test]
 fn a_datum_past_the_short_reference() {
     let config = config();
@@ -2048,20 +2027,12 @@ fn a_datum_past_the_short_reference() {
         assert!(matches!(staged.source(1), Source::Datum(d) if d == long.as_slice()));
         assert_eq!(staged.stored_len(1), len, "{name}");
 
+        assert!(imported(&native, &cells, &config).0.is_err(), "{name}");
         same(&name, &native, cells.clone(), &config);
-        let (_, failure) = scanned(
-            decoded(&native, &config),
-            &cells,
-            &config,
-            PART_LIMIT,
-            memory(),
-        )
-        .unwrap();
-        assert_eq!(failure.map(|(row, _)| row), Some(1), "{name}");
 
         let (handle, mut sink) = sink_of(ScanTarget::stored(&native).unwrap(), memory());
         stage(&mut sink, cells.len(), &cells).unwrap();
-        assert!(sink.publish(cells.len(), &mut ctx).is_none());
+        sink.publish(cells.len());
         let page = handle.take(cells.len()).unwrap().unwrap();
         let stored = page.stored(0).unwrap();
         for (row, cell) in cells.iter().enumerate() {

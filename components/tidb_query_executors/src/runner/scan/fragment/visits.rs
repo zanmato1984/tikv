@@ -319,10 +319,7 @@ fn first_use_spans_all_arrow_parts_before_exposing_any_survivors() {
                         sink.push_int(1, 1).unwrap();
                     }
                 }
-                assert!(
-                    sink.publish(5, &mut EvalContext::new(config.clone()))
-                        .is_none()
-                );
+                sink.publish(5);
                 let out = block_on(stream.next_batch(32));
                 if bad_kept {
                     assert!(out.logical_rows.is_empty());
@@ -426,7 +423,7 @@ fn receipt_follows_survivors_across_scan_parts() {
                     sink.push_int(1, i).unwrap();
                 }
             }
-            assert!(sink.publish(5, &mut EvalContext::new(config)).is_none());
+            sink.publish(5);
             let output = block_on(stream.next_batch(32));
             if limit == 3 {
                 assert_eq!(output.is_drained.unwrap(), BatchExecIsDrain::Drain);

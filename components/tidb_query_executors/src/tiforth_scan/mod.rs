@@ -51,6 +51,7 @@ use std::sync::{Arc, Mutex};
 use arrow_array::ArrayRef;
 use arrow_schema::{DataType, Field, FieldRef, Fields, TimeUnit};
 use codec::number::MAX_VARINT64_LENGTH;
+pub(crate) use decode::set_prefix;
 pub(crate) use gather::gather;
 use smallvec::SmallVec;
 use tidb_query_common::{Result, error::Error};
@@ -73,7 +74,6 @@ use tipb::FieldType;
 #[cfg(any(test, feature = "testexport"))]
 use crate::runner::{BoundaryReceipt, RouteCapture};
 use crate::{
-    interface::BatchExecuteResult,
     tiforth_direct::{DirectColumns, DirectPage, Part},
     tiforth_field::TIKV_CARRIERS,
 };
@@ -139,9 +139,8 @@ pub trait ArrowSink: Send + 'static {
     /// Record the number of complete rows in each externally owned column.
     fn fill_placeholders(&self, columns: &mut LazyBatchColumnVec, rows: usize);
 
-    /// Phase B over the first `rows` rows. Returns the row whose decode failed
-    /// first and its error; the page then holds the rows before it.
-    fn publish(&mut self, rows: usize, ctx: &mut EvalContext) -> Option<(usize, Error)>;
+    /// Hand the first `rows` rows of the page to its readers.
+    fn publish(&mut self, rows: usize);
 }
 
 /// The native scan: no column is claimed.
@@ -195,33 +194,7 @@ impl ArrowSink for NoSink {
     fn fill_placeholders(&self, _: &mut LazyBatchColumnVec, _: usize) {}
 
     #[inline(always)]
-    fn publish(&mut self, _: usize, _: &mut EvalContext) -> Option<(usize, Error)> {
-        None
-    }
-}
-
-/// Publish a scan batch to the executor. Native expression input decoding
-/// fails the whole batch if a stored cell cannot be decoded. The codec can
-/// retain a physical prefix for diagnosis, but none of it is eligible for
-/// evaluation. An existing phase-A error still wins.
-pub(crate) fn publish_page(
-    sink: &mut impl ArrowSink,
-    ctx: &mut EvalContext,
-    result: &mut BatchExecuteResult,
-) {
-    let rows = result.physical_columns.rows_len();
-    if let Some((kept, error)) = sink.publish(rows, ctx) {
-        for column in result.physical_columns.as_mut_slice() {
-            column.truncate(kept);
-        }
-        result.logical_rows.clear();
-        if result.is_drained.is_ok() {
-            result.is_drained = Err(error);
-        }
-    }
-    if ctx.warnings.warning_cnt > 0 {
-        result.warnings.merge(&mut ctx.take_warnings());
-    }
+    fn publish(&mut self, _: usize) {}
 }
 
 pub(crate) fn memory_error(error: MemoryError) -> Error {
@@ -1220,9 +1193,13 @@ impl ArrowSink for ScanSink {
         }
     }
 
-    fn publish(&mut self, rows: usize, _ctx: &mut EvalContext) -> Option<(usize, Error)> {
-        let claims = self.handle.claims()?.clone();
-        let mut pending = self.slots.take()?;
+    fn publish(&mut self, rows: usize) {
+        let Some(claims) = self.handle.claims().cloned() else {
+            return;
+        };
+        let Some(mut pending) = self.slots.take() else {
+            return;
+        };
         let stored: Vec<_> = pending
             .iter_mut()
             .map(|slot| match slot {
@@ -1264,7 +1241,6 @@ impl ArrowSink for ScanSink {
         let mut page = DirectPage::new(rows, parts, stored.into(), claims);
         page.demand = Some(input);
         self.handle.publish(page);
-        None
     }
 }
 
@@ -1379,13 +1355,10 @@ impl Demand {
             self.receipt.ns += timer.saturating_elapsed().as_nanos() as u64;
             self.receipt.bytes += bytes;
         }
-        match converted {
-            Ok((column, None)) => Ok(Some(column)),
-            Ok((_, Some((_, error)))) | Err(error) => {
-                self.spare = None;
-                Err(error)
-            }
+        if converted.is_err() {
+            self.spare = None;
         }
+        converted.map(Some)
     }
 
     /// Decode just `rows` of a column, as `data_type`: rows of one Arrow page
@@ -1425,22 +1398,18 @@ impl Demand {
             let stored = rows.iter().map(|&row| slot.staged.stored_len(row) as u64);
             self.receipt.bytes += stored.sum::<u64>();
         }
-        match converted {
-            Ok((mut column, None)) => Ok(column.pop().map(|(_, array)| array)),
-            Ok((_, Some((_, error)))) | Err(error) => {
-                self.spare = None;
-                Err(error)
-            }
+        if converted.is_err() {
+            self.spare = None;
         }
+        Ok(converted?.pop().map(|(_, array)| array))
     }
 }
 
 /// One physical column, by the first row of each part of the page.
 pub(crate) type Decoded = SmallVec<[(usize, ArrayRef); 1]>;
 
-/// The codec exposes a valid prefix for differential tests. A bound
-/// expression rejects the batch on any failure, including a late part.
-/// Row k of the result is the staged row `at(k)`.
+/// Row k of the result is the staged row `at(k)`. A failure on any row fails
+/// the whole column.
 fn convert(
     slot: &Slot,
     rows: usize,
@@ -1449,8 +1418,8 @@ fn convert(
     memory: &HostMemory,
     ranges: &[(usize, usize)],
     part_limit: usize,
-) -> Result<(Decoded, Option<(usize, Error)>)> {
-    let (pending, mut failure) = decode::column(
+) -> Result<Decoded> {
+    let pending = decode::column(
         slot.target.decode.as_ref().expect("claimed input"),
         &slot.target.native,
         &slot.staged,
@@ -1459,30 +1428,10 @@ fn convert(
         ctx,
         memory,
     )?;
-    let mut limit = failure.as_ref().map_or(rows, |(row, _)| *row);
-    if let decode::Pending::Var(column) = &pending {
-        // Only a cell in a part of its own can exceed the limit.
-        if slot.staged.bytes.len().max(slot.staged.default.len()) > part_limit {
-            if let Some(row) = (0..limit).find(|&row| column.units(row) > part_limit) {
-                limit = row;
-                failure = Some((
-                    row,
-                    other_err!(
-                        "TiForth scan: a cell of {} bytes exceeds the Arrow offsets of a page",
-                        column.units(row)
-                    ),
-                ));
-            }
-        }
-    }
-    let valid = ranges
-        .iter()
-        .take_while(|(start, _)| *start == 0 || *start < limit)
-        .map(|&(start, len)| (start, len.min(limit - start)));
     let mut parts = SmallVec::new();
     match pending {
         decode::Pending::Fixed(array) => {
-            for (start, len) in valid {
+            for &(start, len) in ranges {
                 parts.push(if len == array.len() {
                     (start, array.clone())
                 } else {
@@ -1491,7 +1440,17 @@ fn convert(
             }
         }
         decode::Pending::Var(column) => {
-            for (start, len) in valid {
+            // Only a cell in a part of its own can exceed the limit.
+            if slot.staged.bytes.len().max(slot.staged.default.len()) > part_limit {
+                let mut units = (0..rows).map(|row| column.units(row));
+                if let Some(units) = units.find(|&units| units > part_limit) {
+                    return Err(other_err!(
+                        "TiForth scan: a cell of {} bytes exceeds the Arrow offsets of a page",
+                        units
+                    ));
+                }
+            }
+            for &(start, len) in ranges {
                 parts.push(if len == 0 {
                     (start, column.empty())
                 } else {
@@ -1500,5 +1459,5 @@ fn convert(
             }
         }
     }
-    Ok((parts, failure))
+    Ok(parts)
 }

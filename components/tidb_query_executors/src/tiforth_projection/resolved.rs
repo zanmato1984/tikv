@@ -52,11 +52,13 @@ use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
 
 use super::{binary::BinaryInput, column_values, diagnostic};
 use crate::{
+    tiforth_bigint::column_offset,
     tiforth_field::{TIKV_CARRIERS, wire},
     tiforth_resolved::{
         LocalBindError, RequestStatement, attempt, binding_error, decline_catalog_call,
         host_binding, node_kind, record_decline, record_reason, unrenderable_call,
     },
+    tiforth_scan::set_prefix,
 };
 
 /// Apply the shared wire field rules to a declaration this reader decodes.
@@ -84,13 +86,7 @@ fn input_field<'a>(expr: &'a Expr, native: &'a [FieldType]) -> &'a FieldType {
     if expr.get_tp() != ExprType::ColumnRef {
         return hint;
     }
-    let Some(field) = expr
-        .get_val()
-        .read_i64()
-        .ok()
-        .and_then(|slot| usize::try_from(slot).ok())
-        .and_then(|slot| native.get(slot))
-    else {
+    let Some(field) = column_offset(expr).and_then(|slot| native.get(slot)) else {
         // referenced() reports malformed offsets and out-of-range slots.
         return hint;
     };
@@ -756,10 +752,8 @@ fn leaf(
     let mut v = expr.get_val();
     match expr.get_tp() {
         ExprType::ColumnRef => {
-            let slot = usize::try_from(v.read_i64().map_err(|e| diagnostic(format!("{e:?}")))?)
-                .map_err(|e| diagnostic(format!("{e:?}")))?;
-            let slot = scope
-                .physical(slot)
+            let slot = column_offset(expr)
+                .and_then(|slot| scope.physical(slot))
                 .and_then(|slot| position(columns, slot, ty))
                 .ok_or_else(|| diagnostic("unknown resolved column slot"))?;
             BoundExpression::column(slot, input).map_err(|e| diagnostic(format!("{e:?}")))
@@ -1204,9 +1198,7 @@ impl SourceColumns {
                 let mut map = BitmapLayout::try_new(rows.len(), 0)
                     .and_then(|l| l.try_allocate(memory, VALID))
                     .map_err(|e| diagnostic(format!("{e:?}")))?;
-                for earlier in 0..index {
-                    map.as_mut_bytes()[earlier / 8] |= 1 << (earlier % 8);
-                }
+                set_prefix(map.as_mut_bytes(), index);
                 validity = Some(map);
             }
         }
@@ -1279,11 +1271,7 @@ fn integer_input<T: IntegerWord>(
             let mut map = BitmapLayout::try_new(rows.len(), 0)
                 .and_then(|l| l.try_allocate(memory, VALID))
                 .map_err(|e| diagnostic(format!("{e:?}")))?;
-            let (prefix, tail) = map.as_mut_bytes().split_at_mut(index / 8);
-            prefix.fill(0xff);
-            if index % 8 != 0 {
-                tail[0] = (1u8 << (index % 8)) - 1;
-            }
+            set_prefix(map.as_mut_bytes(), index);
             validity = Some(map);
         }
     }
@@ -1299,8 +1287,7 @@ fn referenced(
     columns: &mut SmallVec<[(usize, SqlType); 4]>,
 ) -> Result<()> {
     if expr.get_tp() == ExprType::ColumnRef {
-        let slot =
-            usize::try_from(expr.get_val().read_i64().map_err(diagnostic)?).map_err(diagnostic)?;
+        let slot = column_offset(expr).ok_or_else(|| diagnostic("invalid input column offset"))?;
         let declared = (slot, field_type(input_field(expr, native))?);
         if !columns.contains(&declared) {
             columns.push(declared);
@@ -1559,10 +1546,8 @@ pub(crate) fn projection_fields(
         .iter()
         .map(|e| {
             if e.get_tp() == ExprType::ColumnRef {
-                let slot = e.get_val().read_i64().map_err(diagnostic)?;
-                let index = usize::try_from(slot).map_err(diagnostic)?;
-                return native
-                    .get(index)
+                return column_offset(e)
+                    .and_then(|slot| native.get(slot))
                     .cloned()
                     .ok_or_else(|| diagnostic("unknown native output slot"));
             }
@@ -1651,11 +1636,7 @@ fn needs_native_values(
                 .is_ok_and(|decimal| go_decimal_constant(decimal, expr).is_none());
         }
         if expr.get_tp() == ExprType::ColumnRef {
-            return expr
-                .get_val()
-                .read_i64()
-                .ok()
-                .and_then(|slot| usize::try_from(slot).ok())
+            return column_offset(expr)
                 .and_then(|slot| native.get(slot))
                 .is_some_and(invalid_temporal_precision);
         }
@@ -1735,13 +1716,7 @@ fn upstream_import(
 /// An input of a breaker (`inputs`) is an argument itself.
 fn cast_boolean_arguments<'e>(exprs: &'e [Expr], slots: &[usize], inputs: bool) -> Cow<'e, [Expr]> {
     fn reads(expr: &Expr, slots: &[usize]) -> bool {
-        expr.get_tp() == ExprType::ColumnRef
-            && expr
-                .get_val()
-                .read_i64()
-                .ok()
-                .and_then(|slot| usize::try_from(slot).ok())
-                .is_some_and(|slot| slots.contains(&slot))
+        column_offset(expr).is_some_and(|slot| slots.contains(&slot))
     }
     fn cast(column: &Expr) -> Expr {
         let mut cast = Expr::default();

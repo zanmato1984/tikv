@@ -87,13 +87,6 @@ impl BufferVec {
         self.data.extend_from_slice(buffer.as_ref());
     }
 
-    /// Appends `n` empty buffers to the back.
-    #[inline]
-    pub fn push_empty_n(&mut self, n: usize) {
-        let end = self.data.len();
-        self.offsets.resize(self.offsets.len() + n, end);
-    }
-
     /// Appends multiple buffer parts together as one buffer to the back.
     #[inline]
     pub fn concat_extend<T, I>(&mut self, buffer_parts: I)
@@ -632,21 +625,6 @@ mod tests {
         assert_eq!(v.total_len(), 4);
         assert!(!v.is_empty());
         assert_eq!(format!("{:?}", v), "[null, ACBB00CC, null]");
-    }
-
-    #[test]
-    fn test_push_empty_n() {
-        let mut v = BufferVec::new();
-        v.push_empty_n(0);
-        assert!(v.is_empty());
-        v.push([0xAA]);
-        v.push_empty_n(2);
-        v.push([0xBB, 0xCC]);
-        assert_eq!(v.len(), 4);
-        assert_eq!(v.total_len(), 3);
-        assert_eq!(format!("{:?}", v), "[AA, null, null, BBCC]");
-        v.truncate(2);
-        assert_eq!(format!("{:?}", v), "[AA, null]");
     }
 
     #[test]

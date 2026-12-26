@@ -7,7 +7,7 @@ description = "A vector query engine to run TiDB pushed down executors"
 license = "Apache-2.0"
 
 [features]
-testexport = []
+testexport = ["dep:serde_json"]
 
 [dependencies]
 arrow-array = "=60.2.0"
@@ -36,7 +36,7 @@ log_wrappers = { workspace = true }
 match-template = "0.0.1"
 protobuf = { version = "2.8", features = ["bytes"] }
 rand = "0.8"
-serde_json = "1"
+serde_json = { version = "1", optional = true }
 slog = { workspace = true }
 slog-global = { workspace = true }
 smallvec = "1.4"
@@ -53,5 +53,6 @@ yatp = { workspace = true }
 [dev-dependencies]
 tracker = { workspace = true }
 anyhow = "1.0"
+serde_json = "1"
 tidb_query_codegen = { workspace = true }
 tipb_helper = { workspace = true }

@@ -197,6 +197,7 @@ impl RequestStatement {
 }
 
 /// A manually built executor has a resolved EvalConfig and no wire DAG.
+#[cfg(test)]
 pub(crate) fn statement_settings(config: &EvalConfig) -> Result<StatementSettings, Decline> {
     settings_in_zone(config, request_zone(config, None)?)
 }

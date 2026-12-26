@@ -104,14 +104,6 @@ impl ArrowPage {
             .as_ref()
             .map_or(self.batch.num_rows(), |rows| rows.len())
     }
-
-    /// Keep the first `rows` rows.
-    fn limit(&mut self, rows: usize) {
-        match &mut self.rows {
-            Some(selected) => *selected = selected.slice(0, rows),
-            None => self.batch = Arc::new(self.batch.slice(0, rows)),
-        }
-    }
 }
 
 /// The write-back a TiForth root uses for the TiKV columns it returns. It
@@ -226,25 +218,6 @@ impl ArrowOutput {
             permutation: self.permutation.clone(),
             pages: std::mem::take(&mut self.pages),
         })
-    }
-
-    /// Keep the first `rows` rows, as LIMIT keeps a prefix of the logical
-    /// rows.
-    pub(crate) fn truncate(&mut self, rows: usize) {
-        let mut left = rows;
-        let mut kept = 0;
-        for page in &mut self.pages {
-            if left == 0 {
-                break;
-            }
-            let len = page.len();
-            if len > left {
-                page.limit(left);
-            }
-            left -= len.min(left);
-            kept += 1;
-        }
-        self.pages.truncate(kept);
     }
 
     /// Today's write-back converts every column of every page, in page and

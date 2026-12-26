@@ -1147,7 +1147,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                             )?
                     }
                     Some(_) => Binding::Native("K26".into()),
-                    None => Binding::Native("K26".into()),
+                    None => Binding::Native("switch_off".into()),
                 };
                 match plan {
                     Binding::Bound(()) => {

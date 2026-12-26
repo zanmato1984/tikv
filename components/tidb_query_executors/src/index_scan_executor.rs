@@ -223,9 +223,9 @@ impl<S: Storage, F: KvFormat, D: ArrowSink> BatchExecutor for BatchIndexScanExec
 
     #[inline]
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
-        let mut result = self.0.next_batch(scan_rows).await;
-        let imp = self.0.imp_mut();
-        crate::tiforth_scan::publish_page(&mut imp.sink, &mut imp.context, &mut result);
+        let result = self.0.next_batch(scan_rows).await;
+        let sink = &mut self.0.imp_mut().sink;
+        sink.publish(result.physical_columns.rows_len());
         result
     }
 
@@ -4491,8 +4491,8 @@ mod tests {
         claimed.finish_rows(&mut claimed_columns, pairs.len());
         claimed_columns.assert_columns_equal_length();
         assert_eq!(claimed_columns.rows_len(), pairs.len());
+        claimed.sink.publish(pairs.len());
         let mut ctx = EvalContext::default();
-        assert!(claimed.sink.publish(pairs.len(), &mut ctx).is_none());
         let page = handle.take(pairs.len()).unwrap().unwrap();
         for (slot, field) in template.schema.iter().enumerate() {
             let stored = page.stored(slot).expect("every column is claimed");
