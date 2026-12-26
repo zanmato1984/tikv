@@ -71,7 +71,7 @@ use crate::{
         diagnostic,
         resolved::{
             Binding, BoundColumns, Conditions, InputColumns, Operand, Role, Scope, SourceColumns,
-            moved_layouts, projection_fields, report,
+            moved_layouts, projection_fields, reported,
         },
     },
     tiforth_resolved::RequestStatement,
@@ -657,8 +657,8 @@ impl Builder {
                 std::mem::take(&mut segments[0].input.columns),
                 scan.schema,
                 memory.clone(),
+                Conditions::new(&config),
             ),
-            Conditions::new(&config),
             counters,
             #[cfg(feature = "testexport")]
             Watch::new(watched),
@@ -668,13 +668,15 @@ impl Builder {
             ExpressionConfig::default()
                 .context(context)
                 .diagnostics(move |_, level, condition| {
-                    report(
-                        shared.conditions(),
+                    let error = reported(
+                        #[cfg(feature = "testexport")]
                         level,
                         condition,
                         #[cfg(feature = "testexport")]
                         shared.watch.observer(),
-                    )
+                    )?;
+                    shared.source().conditions.report(level, error);
+                    Ok(())
                 })
         });
         let entry = |stage: Option<usize>| Entry {

@@ -2,10 +2,7 @@
 
 //! Lower already-resolved tipb expressions to TiForth. Result fields are the
 //! host's wire declarations and each column refers to the actual child slot.
-use std::{
-    borrow::Cow,
-    sync::{Arc, Mutex},
-};
+use std::{borrow::Cow, sync::Arc};
 
 use arrow_array::{
     ArrayRef, DurationNanosecondArray, Float64Array, NullArray, PrimitiveArray, StructArray,
@@ -926,7 +923,7 @@ impl Conditions {
         drain_warnings(&mut self.warnings, warnings);
     }
 
-    fn report(&mut self, level: ConditionLevel, error: CodecError) {
+    pub(crate) fn report(&mut self, level: ConditionLevel, error: CodecError) {
         match level {
             ConditionLevel::Warning => self.warnings.append_warning(error),
             ConditionLevel::Error => self.error = Some(error),
@@ -934,14 +931,13 @@ impl Conditions {
     }
 }
 
-/// Take one condition a program reports into `conditions`. `observe` returns
-/// the trace of the executor whose stage reports it.
-pub(crate) fn report(
-    conditions: &Mutex<Conditions>,
-    level: ConditionLevel,
+/// TiKV's error for one condition a program reports. `observer` is the trace
+/// of the executor whose stage reports it.
+pub(crate) fn reported(
+    #[cfg(feature = "testexport")] level: ConditionLevel,
     report: RenderedCondition<'_>,
     #[cfg(feature = "testexport")] observer: Option<&crate::tiforth_projection_test::Observer>,
-) -> std::result::Result<(), KernelError> {
+) -> std::result::Result<CodecError, KernelError> {
     let error = render(report).ok_or(KernelError::TypeMismatch)?;
     #[cfg(feature = "testexport")]
     if let Some(watch) = observer {
@@ -960,8 +956,7 @@ pub(crate) fn report(
             ));
         }
     }
-    conditions.lock().unwrap().report(level, error);
-    Ok(())
+    Ok(error)
 }
 
 fn render(report: RenderedCondition<'_>) -> Option<CodecError> {

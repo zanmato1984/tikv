@@ -3,8 +3,13 @@
 //! The scan, CPU steps and output pages share the request deadline.
 //! Give yatp the same 1 ms scheduling interval as RangesScanner. A
 //! cooperative wait is separate from a request for more source data.
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -15,26 +20,45 @@ use tikv_util::{
 
 const TIME_SLICE: Duration = Duration::from_millis(1);
 
-#[derive(Default)]
+/// The time slice that the operators of a request share. One worker at a time
+/// runs them.
 struct Slice {
-    started: Option<Instant>,
+    origin: Instant,
+    /// When the slice ends, in nanoseconds after `origin`; 0 before the first.
+    ends: AtomicU64,
     #[cfg(test)]
-    yielding: bool,
+    yielding: AtomicBool,
 }
 
-#[derive(Clone, Default)]
+impl Slice {
+    fn nanos(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.origin).as_nanos() as u64
+    }
+
+    fn start(&self, now: u64) {
+        self.ends.store(now + TIME_SLICE.as_nanos() as u64, Relaxed);
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Budget {
     /// The deadline on the clock that times a slice, so that one reading
     /// answers for both.
     ends: Option<Instant>,
-    slice: Arc<Mutex<Slice>>,
+    slice: Arc<Slice>,
 }
 
 impl Budget {
     pub(crate) fn new(deadline: Option<Deadline>) -> Self {
+        let origin = Instant::now();
         Self {
-            ends: deadline.map(|deadline| Instant::now() + deadline.remaining_duration()),
-            ..Self::default()
+            ends: deadline.map(|deadline| origin + deadline.remaining_duration()),
+            slice: Arc::new(Slice {
+                origin,
+                ends: AtomicU64::new(0),
+                #[cfg(test)]
+                yielding: AtomicBool::new(false),
+            }),
         }
     }
 
@@ -45,8 +69,12 @@ impl Budget {
         if self.ends.is_some_and(|ends| ends <= now) {
             return Err(DeadlineError);
         }
-        let started = *self.slice.lock().unwrap().started.get_or_insert(now);
-        Ok(now.saturating_duration_since(started) < TIME_SLICE)
+        let now = self.slice.nanos(now);
+        let ends = self.slice.ends.load(Relaxed);
+        if ends == 0 {
+            self.slice.start(now);
+        }
+        Ok(ends == 0 || now < ends)
     }
 
     /// Yield the worker: the slice has ended. The next one starts only when
@@ -57,21 +85,29 @@ impl Budget {
         yatp::task::future::reschedule().await;
         #[cfg(test)]
         self.set_yielding(false);
-        self.slice.lock().unwrap().started = Some(Instant::now());
+        self.slice.start(self.slice.nanos(Instant::now()));
+    }
+}
+
+#[cfg(test)]
+impl Default for Budget {
+    fn default() -> Self {
+        Self::new(None)
     }
 }
 
 #[cfg(test)]
 impl Budget {
     pub(super) fn yielding(&self) -> bool {
-        self.slice.lock().unwrap().yielding
+        self.slice.yielding.load(Relaxed)
     }
 
     fn set_yielding(&self, yielding: bool) {
-        self.slice.lock().unwrap().yielding = yielding;
+        self.slice.yielding.store(yielding, Relaxed);
     }
 
     pub(super) fn expire_slice(&self) {
-        self.slice.lock().unwrap().started = Some(Instant::now() - TIME_SLICE * 2);
+        // Long ago, but not the 0 of a request without a slice.
+        self.slice.ends.store(1, Relaxed);
     }
 }
