@@ -1480,3 +1480,127 @@ fn adjacent_sinks_share_one_result_channel_chain() {
         assert_eq!(counts, summaries, "{routes:?}");
     }
 }
+
+/// The summary counts the batches that each executor returned. TiForth
+/// returns the batches of native, with one difference. Native returns all
+/// groups of a HashAgg in one batch. TiForth returns them in pages of up to
+/// `BATCH_MAX_SIZE`: all of them at once, beside the state of the groups,
+/// would raise the peak memory. Each page after the first is one more
+/// iteration of the aggregate and of the executors behind it.
+#[test]
+fn every_executor_counts_the_iterations_of_native() {
+    let integer = field(FieldTypeTp::LongLong, 20, FieldTypeFlag::NOT_NULL.bits());
+    let fields = [integer.clone(), integer.clone()];
+    // Three rows in each group.
+    let hash = grouped(&fields, &[1], vec![count(literal(1))]).get_executors()[1].clone();
+    let mut runs = hash.clone();
+    runs.set_tp(ExecType::TypeStreamAgg);
+    let scalar = grouped(&fields, &[], vec![count(literal(1))]).get_executors()[1].clone();
+    let top = |limit| ordered(&fields, &[(0, true)], limit).get_executors()[1].clone();
+    let counts = field(FieldTypeTp::LongLong, 20, FieldTypeFlag::UNSIGNED.bits());
+    let groups = [counts, integer];
+    let keys = project(vec![column(1, &groups)]);
+    let sort = |limit| ordered(&groups, &[(1, true)], limit).get_executors()[1].clone();
+    let filter = selection(vec![call(NeInt, column(0, &fields), literal(7))]);
+    let limit = |rows| {
+        let mut exec = Executor::default();
+        exec.set_tp(ExecType::TypeLimit);
+        exec.mut_limit().set_limit(rows);
+        exec
+    };
+    let mut differences = Vec::new();
+    // Beside the executors, the first one that returns groups page by page.
+    for (stages, first_paged) in [
+        (vec![hash.clone()], Some(1)),
+        (vec![filter.clone(), hash.clone()], Some(2)),
+        (vec![hash.clone(), keys.clone()], Some(1)),
+        (vec![hash.clone(), sort(5)], None),
+        (vec![hash.clone(), sort(5000)], None),
+        (vec![hash, limit(4)], None),
+        (vec![runs.clone()], None),
+        (vec![filter.clone(), runs.clone(), keys], None),
+        (vec![runs, limit(4)], None),
+        (vec![scalar], None),
+        (vec![top(5)], None),
+        (vec![filter.clone(), top(5)], None),
+        (vec![top(2000)], None),
+        (vec![filter, limit(100)], None),
+    ] {
+        let kinds: Vec<_> = stages.iter().map(|exec| exec.get_tp()).collect();
+        let mut request = dag(
+            std::iter::once(scan(&fields)).chain(stages).collect(),
+            vec![0],
+        );
+        request.set_flags(482);
+        let sorts_groups = kinds == [ExecType::TypeAggregation, ExecType::TypeTopN];
+        let mut below = request.clone();
+        below.mut_executors().pop();
+        // No row, less than one scan batch, a full one, several of them, one
+        // full page of groups, one group more, and three pages.
+        for rows in [0, 20, 32, 200, 3072, 3073, 9000] {
+            if sorts_groups && rows > 3 * BATCH_MAX_SIZE as i64 {
+                // Native panics when a TopN gets more groups in one batch.
+                continue;
+            }
+            let input: Vec<_> = (0..rows)
+                .map(|i| vec![Datum::I64(i), Datum::I64(i / 3)])
+                .collect();
+            let (store, range) = fixture_storage(&request, &input);
+            for (page, max_keys) in [
+                (None, None),
+                (Some(5), None),
+                (Some(64), None),
+                (Some(4096), None),
+                (None, Some(32)),
+                (None, Some(33)),
+            ] {
+                let run = |enabled| {
+                    let (result, routes) =
+                        submit_page(&request, &store, &range, page, max_keys, enabled);
+                    let (response, resume) = result.unwrap();
+                    assert!(!response.has_error());
+                    let iterations: Vec<_> = response
+                        .get_execution_summaries()
+                        .iter()
+                        .map(|summary| summary.get_num_iterations())
+                        .collect();
+                    (iterations, resume, routes)
+                };
+                let case = format!("{kinds:?}, {rows} rows, page {page:?}, keys {max_keys:?}");
+                let (mut expected, mut native_resume, _) = run(false);
+                let (iterations, resume, routes) = run(true);
+                if page.is_none() && max_keys.is_none() {
+                    let mut above_scan = routes.iter().skip(1);
+                    assert!(above_scan.all(|r| r["engine"] == "tiforth"), "{case}");
+                    let pages = (rows as u64).div_ceil(3).div_ceil(BATCH_MAX_SIZE as u64);
+                    for calls in &mut expected[first_paged.unwrap_or(kinds.len() + 1)..] {
+                        *calls += pages.saturating_sub(1);
+                    }
+                }
+                match kinds[..] {
+                    // Native reports the end of the scan even if the HashAgg
+                    // stopped at the page, and the rows behind the page are
+                    // never read. TiForth hands back what is left, as native
+                    // does without the TopN.
+                    [ExecType::TypeAggregation, ExecType::TypeTopN] => {
+                        let (groups, _) =
+                            submit_page(&below, &store, &range, page, max_keys, false);
+                        native_resume = groups.unwrap().1;
+                    }
+                    // At the key budget native drops the groups and asks for
+                    // more. In TiForth the LIMIT has its rows.
+                    [ExecType::TypeAggregation, ExecType::TypeLimit] if max_keys.is_some() => {
+                        native_resume = None;
+                    }
+                    _ => {}
+                }
+                if (&iterations, &resume) != (&expected, &native_resume) {
+                    differences.push(format!(
+                        "{case}: {iterations:?} {resume:?}, expected {expected:?} {native_resume:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(differences.is_empty(), "{differences:#?}");
+}

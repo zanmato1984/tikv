@@ -349,7 +349,8 @@ fn deadline_after_first_count_page() {
             &mut ctx,
         ))
         .unwrap();
-        assert!(state.is_remain());
+        // All groups come with the last scan batch.
+        assert_eq!(state.stop(), chunk.has_rows_data());
     }
     let retained = page.take().unwrap();
     let mut bytes = chunk.get_rows_data();

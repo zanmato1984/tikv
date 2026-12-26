@@ -127,6 +127,12 @@ impl Run {
         self.run.push(page, last).map_err(failure)
     }
 
+    /// Whether the last page of the result is out, except for rows that the
+    /// steps behind the breaker hold.
+    pub(crate) fn result_ended(&self) -> bool {
+        self.run.result_ended()
+    }
+
     /// Run until the scan or the result is due. The deadline is checked
     /// before every BP step, and between two steps the worker can go to
     /// another request.
