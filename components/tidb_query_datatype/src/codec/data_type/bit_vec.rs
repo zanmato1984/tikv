@@ -37,6 +37,23 @@ impl BitVec {
         }
     }
 
+    /// Append an all-valid range, writing complete bitmap words at once.
+    pub(super) fn extend_ones(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let old = self.length;
+        let new = old.checked_add(count).expect("bitmap length overflow");
+        self.data.resize(Self::upper_bound(new), u64::MAX);
+        if old % BITS != 0 {
+            self.data[old / BITS] |= u64::MAX << (old % BITS);
+        }
+        if new % BITS != 0 {
+            self.data[new / BITS] &= (1u64 << (new % BITS)) - 1;
+        }
+        self.length = new;
+    }
+
     pub fn replace(&mut self, idx: usize, value: bool) {
         assert!(idx < self.length);
         let mask = (1_u64) << (idx & (BITS - 1));
@@ -311,5 +328,34 @@ mod tests {
             cnt += 1;
         }
         assert_eq!(cnt, size);
+    }
+}
+
+#[cfg(test)]
+mod extend_ones_tests {
+    use super::BitVec;
+
+    #[test]
+    fn preserves_prefix_and_future_nulls_across_word_boundaries() {
+        for old in [0, 1, 63, 64, 65, 127] {
+            for count in [0, 1, 63, 64, 65, 129] {
+                let mut actual = BitVec::with_capacity(0);
+                for i in 0..old + 3 {
+                    actual.push(i % 3 != 0);
+                }
+                actual.truncate(old);
+                actual.extend_ones(count);
+                actual.push(false);
+                let expected: Vec<_> = (0..old)
+                    .map(|i| i % 3 != 0)
+                    .chain(std::iter::repeat_n(true, count))
+                    .chain([false])
+                    .collect();
+                assert_eq!(
+                    (0..actual.len()).map(|i| actual.get(i)).collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
     }
 }
