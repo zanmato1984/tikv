@@ -142,6 +142,8 @@ impl Run {
                     .map(|page| Step::Output(Some(page)))
                     .map_err(diagnostic),
                 Turn::Finished => Ok(Step::Output(None)),
+                // No operator here starts work outside the run.
+                Turn::Waiting => Err(failure(PushError::Stuck.into())),
             };
         }
     }
