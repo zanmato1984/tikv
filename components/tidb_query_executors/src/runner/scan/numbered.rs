@@ -276,8 +276,9 @@ pub(super) fn aggregate(tp: ExprType, result: FieldType, argument: Expr) -> Expr
     call
 }
 
-/// COUNT, MIN, MAX and FIRST of the three columns that TiDB sends as an
-/// argument, after the keys.
+/// The aggregates that TiDB sends over an ENUM, a BIT and a YEAR column, and
+/// the keys. The result types are those of `typeInfer4Sum` and
+/// `typeInfer4BitFuncs` (pkg/expression/aggregation/base_func.go).
 fn aggregation(tp: ExecType, input: &Input, keys: &[usize]) -> (Executor, Vec<u32>) {
     let mut executor = Executor::default();
     executor.set_tp(tp);
@@ -296,6 +297,23 @@ fn aggregation(tp: ExecType, input: &Input, keys: &[usize]) -> (Executor, Vec<u3
         ] {
             plan.mut_agg_func()
                 .push(aggregate(tp, result, argument.clone()));
+        }
+    }
+    // The number of an ENUM: SUM casts the column, and TiDB marks the argument
+    // of a bit function.
+    let double = field(FieldTypeTp::Double, 23, -1, FieldTypeFlag::BINARY);
+    let decimal = field(FieldTypeTp::NewDecimal, 25, 0, FieldTypeFlag::BINARY);
+    for (argument, result) in [(ENUM, &double), (BIT, &double), (YEAR, &decimal)] {
+        let argument = input.column(argument);
+        plan.mut_agg_func()
+            .push(aggregate(ExprType::Sum, result.clone(), argument));
+    }
+    let flags = FieldTypeFlag::BINARY | FieldTypeFlag::UNSIGNED;
+    for argument in [input.enum_number(), input.column(BIT), input.column(YEAR)] {
+        for tp in [ExprType::AggBitAnd, ExprType::AggBitOr, ExprType::AggBitXor] {
+            let bits = field(FieldTypeTp::LongLong, 21, 0, flags);
+            plan.mut_agg_func()
+                .push(aggregate(tp, bits, argument.clone()));
         }
     }
     for &key in keys {
