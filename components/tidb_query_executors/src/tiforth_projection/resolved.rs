@@ -1570,14 +1570,28 @@ fn column_layout(ty: SqlType) -> PhysicalLayout {
     }
 }
 
-/// The declared columns of the Projection `desc`, whose outputs are `bound`.
-/// Only the last Projection's columns cross the writer boundary. Inspect the
-/// actual child field for a column reference and the bound layout for every
-/// result, including branch expressions.
+/// The layouts of the child's columns that `exprs` are. They are refused as
+/// bound columns are, but nothing has to be bound to forward them.
+pub(crate) fn moved_layouts(
+    exprs: &[Expr],
+    native: &[FieldType],
+    statement: &RequestStatement,
+) -> Result<SmallVec<[PhysicalLayout; 8]>> {
+    statement.context()?;
+    exprs
+        .iter()
+        .map(|expr| Ok(column_layout(field_type(input_field(expr, native))?)))
+        .collect()
+}
+
+/// The declared columns of the Projection `desc`, whose outputs have
+/// `layouts`. Only the last Projection's columns cross the writer boundary.
+/// Inspect the actual child field for a column reference and the layout of
+/// every result, including branch expressions.
 pub(crate) fn projection_fields(
     desc: &Projection,
     native: &[FieldType],
-    bound: &[BoundExpression],
+    layouts: impl IntoIterator<Item = PhysicalLayout>,
     id: &str,
 ) -> Result<Vec<FieldType>> {
     let result = desc
@@ -1593,9 +1607,9 @@ pub(crate) fn projection_fields(
             Ok(e.get_field_type().clone())
         })
         .collect::<Result<Vec<_>>>()?;
-    for (field, expression) in result.iter().zip(bound) {
+    for (field, layout) in result.iter().zip(layouts) {
         host_binding()
-            .check_output(&wire(field), expression.physical_layout())
+            .check_output(&wire(field), layout)
             .map_err(diagnostic)?;
     }
     attempt(id);

@@ -70,7 +70,7 @@ use crate::{
     tiforth_projection::{
         diagnostic,
         resolved::{
-            Binding, Conditions, InputColumns, Operand, Role, Scope, SourceColumns,
+            Binding, Conditions, InputColumns, Operand, Role, Scope, SourceColumns, moved_layouts,
             projection_fields, report,
         },
     },
@@ -403,18 +403,21 @@ impl Builder {
         statement: &RequestStatement,
     ) -> Result<Binding<()>> {
         let exprs = desc.get_exprs();
-        let mark = self.mark();
+        let counts = exprs.iter().map(|expr| self.is_count(expr)).collect();
+        if let Some(offsets) = self.moved(exprs) {
+            let layouts = moved_layouts(exprs, &self.fields, statement)?;
+            let fields = projection_fields(desc, &self.fields, layouts, id)?;
+            self.counts = counts;
+            self.alias(slot, id, offsets, fields);
+            return Ok(Binding::Bound(()));
+        }
         let outputs = match self.bind(exprs, statement, id, Role::Output)? {
             Binding::Bound(outputs) => outputs,
             Binding::Native(reason) => return Ok(Binding::Native(reason)),
         };
-        let fields = projection_fields(desc, &self.fields, &outputs, id)?;
-        self.counts = exprs.iter().map(|expr| self.is_count(expr)).collect();
-        if let Some(offsets) = self.moved(exprs) {
-            self.restore(mark);
-            self.alias(slot, id, &offsets, fields);
-            return Ok(Binding::Bound(()));
-        }
+        let layouts = outputs.iter().map(BoundExpression::physical_layout);
+        let fields = projection_fields(desc, &self.fields, layouts, id)?;
+        self.counts = counts;
         let schema = outputs
             .iter()
             .zip(&fields)
@@ -482,12 +485,12 @@ impl Builder {
     }
 
     /// A Projection that only moves columns has no pipe.
-    fn alias(&mut self, slot: usize, id: &str, offsets: &[usize], fields: Vec<FieldType>) {
+    fn alias(&mut self, slot: usize, id: &str, mut offsets: Vec<usize>, fields: Vec<FieldType>) {
         self.fields = fields.into();
-        self.aliases = Some(match &self.aliases {
-            None => offsets.to_vec(),
-            Some(prior) => offsets.iter().map(|&slot| prior[slot]).collect(),
-        });
+        if let Some(prior) = &self.aliases {
+            offsets.iter_mut().for_each(|slot| *slot = prior[*slot]);
+        }
+        self.aliases = Some(offsets);
         let stage = self.charges.len() - 1;
         self.node(slot, ExecType::TypeProjection, stage, false, id);
     }
