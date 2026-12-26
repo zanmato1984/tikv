@@ -539,6 +539,60 @@ fn vectors_are_keys_extrema_and_first_rows() {
     }
 }
 
+/// The sum that leaves BIGINT is condition 1690 with the text Go's
+/// `types.AddInt64` and `types.AddUint64` give it.
+#[test]
+fn an_out_of_range_sum_int_keeps_its_condition() {
+    let unsigned = FieldTypeFlag::UNSIGNED.bits();
+    let fields = [
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, 0),
+        field(FieldTypeTp::LongLong, 20, unsigned),
+    ];
+    let input = [
+        vec![Datum::I64(7), Datum::I64(i64::MAX), Datum::U64(u64::MAX)],
+        vec![Datum::I64(7), Datum::Null, Datum::Null],
+        vec![Datum::I64(7), Datum::I64(1), Datum::U64(1)],
+    ];
+    for (slot, text) in [
+        (
+            1,
+            "BIGINT value is out of range in '(9223372036854775807, 1)'",
+        ),
+        (
+            2,
+            "BIGINT UNSIGNED value is out of range in '(18446744073709551615, 1)'",
+        ),
+    ] {
+        let declared = fields[slot].clone();
+        let sum = partial(ExprType::SumInt, column(slot, &fields), declared);
+        for (tp, keys) in [
+            (ExecType::TypeAggregation, vec![0]),
+            (ExecType::TypeStreamAgg, vec![0]),
+            (ExecType::TypeStreamAgg, vec![]),
+        ] {
+            let mut request = grouped(&fields, &keys, vec![sum.clone()]);
+            request.mut_executors()[1].set_tp(tp);
+            let (store, range) = fixture_storage(&request, &input);
+            for page in [None, Some(128)] {
+                let [off, on] = [false, true].map(|enabled| {
+                    let (result, _) = submit_page(&request, &store, &range, page, None, enabled);
+                    let error = result.unwrap_err();
+                    let tidb_query_common::error::ErrorInner::Evaluate(error) = *error.0 else {
+                        panic!("expected an evaluation error")
+                    };
+                    crate::runner::evaluation_response(&error)
+                });
+                assert_eq!(off.get_error().get_code(), 1690);
+                let mut expected = SelectResponse::default();
+                expected.mut_error().set_code(1690);
+                expected.mut_error().set_msg(text.into());
+                assert_eq!(on, expected, "{tp:?} {keys:?} {page:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn integer_sum_and_avg_subtotals() {
     let fields = [

@@ -4,7 +4,7 @@
 //! a scan page by returning, so it parks nothing and wakes nobody.
 use broken_pipeline::{PipelineTypes, SharedPipeOp};
 use tidb_query_common::{Result, error::Error};
-use tiforth_functions::aggregate::DistinctCountError;
+use tidb_query_datatype::{codec::error::ERR_DATA_OUT_OF_RANGE, expr::Error as EvaluationError};
 use tiforth_memory::HostMemory;
 use tiforth_operator::{
     Batch,
@@ -164,9 +164,9 @@ pub(crate) fn failure(error: RunError) -> Error {
         RunError::Expression(error) => expression(error.into()),
         RunError::Deadline(error) => error.into(),
         RunError::Ordering(error) => other_err!("TiForth TopN: {}", error),
-        RunError::Operator(AggregateError::Distinct(DistinctCountError::BadNumber)) => {
-            tidb_query_datatype::expr::Error::tiforth_sql_condition(8029, b"Bad Number".to_vec())
-                .into()
+        // Go's text and code: the client reads an out of range SUM_INT.
+        RunError::Operator(AggregateError::SumIntOverflow(error)) => {
+            EvaluationError::Eval(error.to_string(), ERR_DATA_OUT_OF_RANGE).into()
         }
         error => diagnostic(error),
     }
