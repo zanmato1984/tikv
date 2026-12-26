@@ -6,8 +6,6 @@
 
 use std::{borrow::Cow, num::NonZeroUsize, sync::Arc};
 
-#[cfg(test)]
-use arrow_schema::Field;
 use arrow_schema::{DataType, Schema, SchemaRef};
 use async_trait::async_trait;
 use tidb_query_common::{Result, metrics::ExecutorName, storage::IntervalRange};
@@ -50,7 +48,10 @@ use crate::{
     tiforth_direct::DirectColumns,
     tiforth_field::{column_offset, reads_number},
     tiforth_memory::OperatorMemory,
-    tiforth_projection::resolved::{Binding, Operand, Role},
+    tiforth_projection::{
+        check_received,
+        resolved::{Binding, Operand, Role},
+    },
     tiforth_resolved::RequestStatement,
     tiforth_run::{Run, Step, diagnostic},
     tiforth_stream::linear::{Builder, Charge, Compiled, Stages, field_of},
@@ -614,49 +615,6 @@ impl Builder {
     }
 }
 
-/// `schema` with each field's nullability set. The operator's own schema is
-/// returned when every field already matches, and each matching field is
-/// shared otherwise.
-fn with_field_nullability(
-    schema: &arrow_schema::SchemaRef,
-    nullable: impl Fn(usize) -> bool,
-) -> Arc<Schema> {
-    let fields = schema.fields();
-    if fields
-        .iter()
-        .enumerate()
-        .all(|(slot, field)| field.is_nullable() == nullable(slot))
-    {
-        return schema.clone();
-    }
-    Arc::new(Schema::new_with_metadata(
-        fields
-            .iter()
-            .enumerate()
-            .map(|(slot, field)| {
-                if field.is_nullable() == nullable(slot) {
-                    field.clone()
-                } else {
-                    Arc::new(field.as_ref().clone().with_nullable(nullable(slot)))
-                }
-            })
-            .collect::<Vec<arrow_schema::FieldRef>>(),
-        schema.metadata().clone(),
-    ))
-}
-
-pub(crate) fn host_output_schema(
-    physical: &arrow_schema::SchemaRef,
-    output: &[FieldType],
-) -> Result<Arc<Schema>> {
-    if physical.fields().len() != output.len() {
-        return Err(diagnostic("unexpected blocking result count"));
-    }
-    Ok(with_field_nullability(physical, |slot| {
-        crate::tiforth_field::wire(&output[slot]).declared_nullable()
-    }))
-}
-
 /// Runs a fragment whose first breaker has to see its input first. Ordered
 /// groups can be delivered during the scan.
 pub(crate) struct BlockingExec<Src: BatchExecutor> {
@@ -666,7 +624,6 @@ pub(crate) struct BlockingExec<Src: BatchExecutor> {
     run: Option<Run>,
     /// What the host gets: the last page, or the columns `aliases` of it.
     fields: Arc<[FieldType]>,
-    declared: SchemaRef,
     aliases: Option<Vec<usize>>,
     /// Progress of the scalar or ordered aggregate within this request.
     emitted: u64,
@@ -686,7 +643,6 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         head: BlockingHead,
         compiled: Compiled,
         fields: Arc<[FieldType]>,
-        declared: SchemaRef,
         aliases: Option<Vec<usize>>,
         direct: DirectColumns,
         _routes: &Routes,
@@ -707,7 +663,6 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
             stages: compiled.stages,
             run: Some(run),
             fields,
-            declared,
             aliases,
             emitted: 0,
             has_input: false,
@@ -728,8 +683,7 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
             if let Some(aliases) = &self.aliases {
                 *page = Arc::new(page.project(aliases).map_err(diagnostic)?);
             }
-            tiforth_types::check_declared_at(&self.declared, page, 0..page.num_rows())
-                .map_err(diagnostic)?;
+            check_received(&self.fields, page, 0..page.num_rows())?;
             #[cfg(feature = "testexport")]
             if self.stages.emitted().is_none() {
                 let first = page.columns().first().map(|first| first.as_any());
@@ -1243,28 +1197,6 @@ impl BlockingPlan {
             .finish_blocking(src, None, &Routes::new(true, None))
             .unwrap()
     }
-}
-
-/// TK-4: a host declaration that matches the operator's schema is that
-/// schema; a differing field is the only one rebuilt.
-#[test]
-fn host_output_schema_shares_what_already_matches() {
-    let physical: arrow_schema::SchemaRef = Arc::new(Schema::new(vec![
-        Field::new("key_0", DataType::Int64, true),
-        Field::new("aggregate_0", DataType::Int64, false),
-    ]));
-    let nullable = FieldType::from(FieldTypeTp::LongLong);
-    let mut not_null = nullable.clone();
-    not_null.set_flag(FieldTypeFlag::NOT_NULL.bits());
-    let same = host_output_schema(&physical, &[nullable.clone(), not_null]).unwrap();
-    assert!(Arc::ptr_eq(&same, &physical));
-    let relaxed = host_output_schema(&physical, &[nullable.clone(), nullable]).unwrap();
-    assert!(Arc::ptr_eq(
-        relaxed.fields().first().unwrap(),
-        physical.fields().first().unwrap()
-    ));
-    assert!(relaxed.field(1).is_nullable());
-    assert!(!physical.field(1).is_nullable());
 }
 
 /// A TopN takes along the value of an ENUM. A key that reads its number is
