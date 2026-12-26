@@ -54,7 +54,7 @@ impl Arguments {
     fn add(&mut self, expr: &Expr) -> Result<usize> {
         let next = self.exprs.len();
         if expr.get_tp() == ExprType::ColumnRef {
-            let offset = crate::tiforth_bigint::column_offset(expr)
+            let offset = crate::tiforth_field::column_offset(expr)
                 .ok_or_else(|| diagnostic("invalid input column offset"))?;
             if let Some((_, slot)) = self.columns.iter().find(|(i, _)| *i == offset) {
                 return Ok(*slot);
@@ -74,7 +74,7 @@ fn count_field() -> FieldType {
 }
 
 fn field(expr: &Expr, native: &[FieldType]) -> Result<FieldType> {
-    if let Some(slot) = crate::tiforth_bigint::column_offset(expr) {
+    if let Some(slot) = crate::tiforth_field::column_offset(expr) {
         return native
             .get(slot)
             .cloned()

@@ -115,7 +115,17 @@ impl Watch {
         let Some((observer, role)) = self.running() else {
             return;
         };
-        let schema = || observed_schema(&Arc::new(Schema::new(fields.to_vec())), columns);
+        // A stored NULL relaxes a NOT NULL field.
+        let schema = || {
+            let relaxed = fields.iter().zip(columns).map(|(field, column)| {
+                if column.null_count() == 0 || field.is_nullable() {
+                    field.clone()
+                } else {
+                    Arc::new(field.as_ref().clone().with_nullable(true))
+                }
+            });
+            Arc::new(Schema::new(relaxed.collect::<Vec<_>>()))
+        };
         let mut trace = observer.lock().unwrap();
         #[cfg(test)]
         trace

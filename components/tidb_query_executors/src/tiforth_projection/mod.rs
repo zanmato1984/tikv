@@ -3,7 +3,6 @@
 //! Bind a Projection pipe and encode its output at a native consumer.
 mod binary;
 mod column_values;
-mod dual;
 pub(crate) mod resolved;
 #[cfg(test)]
 use std::sync::Arc;
@@ -18,7 +17,6 @@ pub(crate) use column_values::{
     civil_cell, civil_column, civil_time, coefficient, decimal_digits, fitted_decimal, json_cell,
     working_decimal, working_decimal_cell,
 };
-pub(crate) use dual::{DualLocate, DualProjection, check_dual_locate};
 use tidb_query_common::{Result, error::Error};
 use tidb_query_datatype::codec::{
     batch::{LazyBatchColumn, LazyBatchColumnVec},
@@ -30,25 +28,6 @@ use tipb::FieldType;
 
 #[cfg(all(test, feature = "testexport"))]
 use crate::interface::BatchExecutor;
-
-/// Whether an expression reads a slot that the preceding Projection of the
-/// same fragment (`upstream`) bound as BOOLEAN.
-pub(crate) fn reads_boolean_upstream(
-    exprs: &[tipb::Expr],
-    upstream: Option<&[arrow_schema::FieldRef]>,
-) -> bool {
-    fn reads(expr: &tipb::Expr, upstream: &[arrow_schema::FieldRef]) -> bool {
-        if expr.get_tp() == tipb::ExprType::ColumnRef {
-            return crate::tiforth_bigint::column_offset(expr)
-                .and_then(|slot| upstream.get(slot))
-                .is_some_and(|field| field.data_type() == &DataType::Boolean);
-        }
-        expr.get_children()
-            .iter()
-            .any(|child| reads(child, upstream))
-    }
-    upstream.is_some_and(|upstream| exprs.iter().any(|expr| reads(expr, upstream)))
-}
 
 pub(crate) fn diagnostic(error: impl std::fmt::Display) -> Error {
     other_err!("TiForth projection: {}", error)

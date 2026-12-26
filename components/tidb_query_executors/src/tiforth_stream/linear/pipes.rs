@@ -8,7 +8,7 @@ use arrow_array::Array;
 use tiforth_operator::row_program::RowProgram;
 
 use super::*;
-use crate::{tiforth_count::product::Error, tiforth_projection::DualProjection};
+use crate::tiforth_count::product::Error;
 
 /// Where the rows of a breaker's result are counted: at the first pipe that
 /// takes them.
@@ -210,75 +210,5 @@ impl PipeOperator<Types> for LimitPipe {
             shared.leave(self.stage, page.len());
         }
         Ok(output)
-    }
-}
-
-/// The two LOCATE calls over one pair of columns.
-pub(super) struct DualPipe {
-    pub(super) projection: DualProjection,
-    /// Its operands among the columns of the segment.
-    pub(super) columns: [usize; 3],
-    pub(super) view: View,
-    /// The operands come from the scan page, not from the page of the pipe
-    /// before.
-    pub(super) scan: bool,
-    pub(super) stage: usize,
-    pub(super) entry: Entry,
-}
-
-impl DualPipe {
-    fn run(&self, input: Batch) -> Result<Batch, Error> {
-        let shared = &self.entry.shared;
-        self.entry.take(&input);
-        shared.enter(self.stage, input.len());
-        let page = if self.scan {
-            // A column nothing read before is converted once: in the order
-            // the calls name them, as the row program does.
-            let mut order = [0, 1, 2];
-            order.sort_unstable_by_key(|&at| self.columns[at]);
-            let mut arrays: [Option<ArrayRef>; 3] = [const { None }; 3];
-            for at in order {
-                let column = self.columns[at];
-                let mut array = Vec::with_capacity(1);
-                shared.read(&input, column..column + 1, false, &mut array)?;
-                arrays[at] = array.pop();
-            }
-            let arrays = arrays.into_iter().flatten().collect();
-            with_columns(&input, &self.view.schema, arrays)?
-        } else {
-            self.view.read(&input)?
-        };
-        #[cfg(feature = "testexport")]
-        shared
-            .watch
-            .read(&page, self.view.schema.fields(), page.page().columns());
-        let output = self.projection.project(&page)?;
-        shared.leave(self.stage, output.len());
-        #[cfg(feature = "testexport")]
-        shared.watch.project(self.stage, &output);
-        Ok(output)
-    }
-}
-
-impl PipeOperator<Types> for DualPipe {
-    fn name(&self) -> &str {
-        "projection"
-    }
-
-    fn pipe(
-        &self,
-        _: &TaskContext<Types>,
-        _task: usize,
-        input: Option<Batch>,
-    ) -> Result<OpOutput<Batch>, Error> {
-        #[cfg(feature = "testexport")]
-        self.entry.shared.watch.pipe(self.stage, _task, &input);
-        let input = input.ok_or_else(|| invalid("missing binary LOCATE input"))?;
-        let output = self.run(input);
-        #[cfg(feature = "testexport")]
-        if output.is_err() {
-            self.entry.shared.watch.fail();
-        }
-        output.map(OpOutput::PipeEven)
     }
 }

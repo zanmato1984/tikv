@@ -63,8 +63,6 @@ pub struct Trace {
     pub arrow_null_counts: Vec<usize>,
     pub shared_columns: Vec<(usize, usize)>,
     pub encoded_schema: Vec<FieldType>,
-    pub locate_binds: usize,
-    pub locate_calls: Vec<(String, usize, Vec<usize>, usize)>,
     /// The Arrow schema, rows and buffer bytes of the first input page the
     /// TiForth Projection imports.
     pub projection_input: Option<(arrow_schema::SchemaRef, usize, usize)>,

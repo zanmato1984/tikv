@@ -6,8 +6,6 @@
 //! source page order.
 pub(crate) mod linear;
 #[cfg(all(test, feature = "testexport"))]
-mod locate;
-#[cfg(all(test, feature = "testexport"))]
 pub(crate) mod probe;
 use std::{
     num::NonZeroUsize,

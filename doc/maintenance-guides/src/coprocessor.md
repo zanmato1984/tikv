@@ -63,8 +63,8 @@ An unsupported output keeps the entire projection native.
 
 When the shared scalar catalog declines a bound call, the adapter hands the
 unchanged Selection or Projection descriptor to TiKV's native executor. A
-failure after execution begins follows the normal error path. The LOCATE
-adapter delivers warnings from a warning-only scan, Selection and Projection
+failure after execution begins follows the normal error path. A chain
+delivers warnings from a warning-only scan, Selection and Projection
 as batches, with Selection before Projection for each row. Reads with possible
 terminal errors keep their delivery boundary.
 

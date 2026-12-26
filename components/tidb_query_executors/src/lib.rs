@@ -39,7 +39,6 @@ mod simple_aggr_executor;
 mod slow_hash_aggr_executor;
 mod stream_aggr_executor;
 mod table_scan_executor;
-mod tiforth_bigint;
 #[cfg(test)]
 mod tiforth_construction_test;
 mod tiforth_count;

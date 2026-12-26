@@ -22,18 +22,14 @@ behind a Cargo feature; #52 merged the two revisions:
 
 - `tiforth_selection` routes ordered integer comparisons through its
   integer plan and every other resolved predicate through `typed`;
-- `tiforth_projection` holds the catalog binder, the binary and dual LOCATE
-  projections and the resolved-expression binder;
+- `tiforth_projection` holds the catalog binder and the resolved-expression
+  binder;
 - `tiforth_count` holds the grouped COUNT, prepared HashAgg and simple
   aggregation adapters;
-- `tiforth_stream` holds the driver and the binary LOCATE fragment;
+- `tiforth_stream` holds the driver;
 - `runner/host_parity.rs` holds both suites' cases (`runner/locate*.rs` for
   the LOCATE suite). The Endpoint tests (`src/coprocessor/endpoint_tiforth_*_test.rs`)
   build with `testexport`.
-
-The binary LOCATE projection binds each request's literal as runtime
-parameter 0 of TiForth's product `Projection`, built from the shared bound
-call (TiForth Raft #refine:#33 decision D3).
 
 ## Linking TiForth and tipb
 

@@ -11,12 +11,12 @@ use tidb_query_common::error::{Error, EvaluateError};
 use tidb_query_datatype::expr::EvalConfig;
 use tiforth_functions::{
     cast::CivilTimeZone,
-    scalar::{BoundCall, RegistryError, SessionCapabilities},
+    scalar::RegistryError,
     statement::{StatementContext, StatementSettings},
 };
 use tiforth_host_binding::{
-    AggregateMode, ConstantKind, Decline, HostBinding, NodeKind, ScalarSig, WireCall,
-    WireDagSettings, semantics::HostSemantics, settings_from_dag_in_zone,
+    AggregateMode, ConstantKind, Decline, HostBinding, NodeKind, ScalarSig, WireDagSettings,
+    semantics::HostSemantics, settings_from_dag_in_zone,
 };
 use tiforth_operator::{UnsupportedOperator, expression_program::ProgramError};
 use tipb::{AggFunctionMode, Expr, ExprType};
@@ -45,16 +45,6 @@ pub(crate) fn host_binding() -> &'static HostBinding {
     })
 }
 
-/// Bind a resolved call exactly as the plan states it, under the request's
-/// statement snapshot. TiKV offers no session services in a coprocessor
-/// batch.
-pub(crate) fn bind_call(
-    call: &WireCall<'_>,
-    statement: &StatementSettings,
-) -> Result<BoundCall, Decline> {
-    host_binding().bind_call(call, SessionCapabilities::default(), statement)
-}
-
 /// The first call under `expr`, operands first, whose failures TiKV cannot
 /// render ([`unrenderable`]). It is checked before the shared tree walk binds
 /// the expression.
@@ -68,7 +58,7 @@ pub(crate) fn unrenderable_call(expr: &Expr) -> Option<&'static str> {
     unrenderable(scalar_sig(expr))
 }
 
-pub(crate) fn scalar_sig(expr: &Expr) -> ScalarSig {
+fn scalar_sig(expr: &Expr) -> ScalarSig {
     ScalarSig::from_raw(expr.get_sig() as i32)
 }
 

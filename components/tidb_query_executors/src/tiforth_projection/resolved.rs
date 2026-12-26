@@ -54,8 +54,7 @@ use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
 
 use super::{binary::BinaryInput, column_values, diagnostic};
 use crate::{
-    tiforth_bigint::column_offset,
-    tiforth_field::{TIKV_CARRIERS, wire},
+    tiforth_field::{TIKV_CARRIERS, column_offset, wire},
     tiforth_resolved::{
         RequestStatement, attempt, host_binding, node_kind, record_decline, record_reason,
         unrenderable_call,
@@ -1425,36 +1424,6 @@ impl InputColumns {
         Ok(())
     }
 
-    /// The columns of a stage that binds no expression: `exprs` name them,
-    /// and each of `operands` is one. Returns where the operands are.
-    pub(crate) fn operands(
-        &mut self,
-        exprs: &[Expr],
-        operands: &[Expr],
-        scope: &Scope<'_>,
-    ) -> Result<Vec<usize>> {
-        let before = self.len();
-        let result = exprs
-            .iter()
-            .try_for_each(|expr| self.reference(expr, scope))
-            .and_then(|()| {
-                let operand = |expr| {
-                    let mut column = SmallVec::new();
-                    referenced(expr, scope.native, &mut column)?;
-                    let (slot, declared) = column[0];
-                    scope
-                        .physical(slot)
-                        .and_then(|slot| position(&self.columns, slot, declared))
-                        .ok_or_else(|| diagnostic("unknown source slot"))
-                };
-                operands.iter().map(operand).collect()
-            });
-        if result.is_err() {
-            self.truncate(before);
-        }
-        result
-    }
-
     /// Bind the expressions of one stage. Every refusal runs in its order,
     /// and a refusal leaves the columns as they were.
     pub(crate) fn bind(
@@ -2067,8 +2036,8 @@ mod render_codes {
 
     /// Known gaps, not translated: JSON_UNQUOTE's 3140 (json_unquote.rs:217)
     /// has no decoder, and a host-supplied external call diagnostic
-    /// (session.rs:24) cannot occur here because bind_call rejects a call
-    /// that may suspend. A request whose JSON_UNQUOTE reports 3140 fails with
+    /// (session.rs:24) cannot occur here because the coprocessor offers no
+    /// session service. A request whose JSON_UNQUOTE reports 3140 fails with
     /// TypeMismatch until the bind-time check by code declines it.
     #[test]
     fn known_gaps_stay_visible() {
@@ -2082,5 +2051,89 @@ mod render_codes {
             ))
             .is_none()
         );
+    }
+}
+
+/// The integer pages a segment reads from TiKV's columns.
+#[cfg(test)]
+mod integer_inputs {
+    use arrow_array::{Array, Int32Array, Int64Array, UInt32Array};
+    use tidb_query_datatype::codec::datum::{Datum, DatumEncoder};
+    use tikv_util::memory::MemoryQuota;
+
+    use super::*;
+
+    fn input(
+        mut column: LazyBatchColumn,
+        rows: &[usize],
+        field: &Field,
+        memory: &HostMemory,
+    ) -> ArrayRef {
+        let native = match field.data_type() {
+            DataType::Int64 => FieldTypeTp::LongLong,
+            _ => FieldTypeTp::Long,
+        };
+        let mut reader = SourceColumns::new([native.into()].into(), Arc::default());
+        reader
+            .array(0, field, &mut column, rows, memory, None)
+            .unwrap()
+    }
+
+    #[test]
+    fn pages_materialize_the_bitmap_at_the_first_null() {
+        let rows: Vec<_> = (0..17).collect();
+        let quota = Arc::new(MemoryQuota::new(4096));
+        let memory = crate::tiforth_memory::host_memory(quota.clone());
+        for nullable in [true, false] {
+            let field = Field::new("value", DataType::Int64, nullable);
+            for first in [None, Some(0), Some(1), Some(7), Some(8), Some(16)] {
+                let expected: Vec<_> = rows
+                    .iter()
+                    .map(|&i| (Some(i) != first).then_some(i as i64))
+                    .collect();
+                let column = LazyBatchColumn::Decoded(VectorValue::Int(expected.clone().into()));
+                let page = input(column, &rows, &field, &memory);
+                let array = page.as_any().downcast_ref::<Int64Array>().unwrap();
+                assert_eq!(array.iter().collect::<Vec<_>>(), expected);
+                assert_eq!(array.nulls().is_some(), first.is_some());
+                drop(page);
+                assert_eq!(quota.in_use(), 0);
+            }
+        }
+    }
+
+    // A narrower declaration is imported at its own width: a raw column is
+    // decoded straight into it, a decoded one is narrowed.
+    #[test]
+    fn narrow_declarations_import_at_their_width() {
+        let rows = [2, 0, 1];
+        let words = [Some(-8_388_608), None, Some(8_388_607)];
+        let quota = Arc::new(MemoryQuota::new(4096));
+        let memory = crate::tiforth_memory::host_memory(quota.clone());
+        let mut raw = LazyBatchColumn::raw_with_capacity(words.len());
+        let mut ctx = EvalContext::default();
+        for word in words {
+            let datum = word.map_or(Datum::Null, Datum::I64);
+            let mut encoded = Vec::new();
+            encoded.write_datum(&mut ctx, &[datum], false).unwrap();
+            raw.mut_raw().push(&encoded);
+        }
+        let decoded = LazyBatchColumn::Decoded(VectorValue::Int(words.to_vec().into()));
+        let expected = [Some(8_388_607), Some(-8_388_608), None];
+        let field = Field::new("start", DataType::Int32, true);
+        for column in [raw, decoded] {
+            let page = input(column, &rows, &field, &memory);
+            let array = page.as_any().downcast_ref::<Int32Array>().unwrap();
+            assert_eq!(array.iter().collect::<Vec<_>>(), expected);
+            drop(page);
+            assert_eq!(quota.in_use(), 0);
+        }
+        // An unsigned declaration keeps the low bits of TiKV's word.
+        let unsigned =
+            LazyBatchColumn::Decoded(VectorValue::Int(vec![Some(u32::MAX as i64)].into()));
+        let field = Field::new("value", DataType::UInt32, false);
+        let page = input(unsigned, &[0], &field, &memory);
+        let array = page.as_any().downcast_ref::<UInt32Array>().unwrap();
+        assert_eq!(array.value(0), u32::MAX);
     }
 }

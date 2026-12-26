@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use broken_pipeline::SharedSinkOp;
 #[cfg(feature = "testexport")]
 pub(crate) use pipes::CountTrace;
-use pipes::{DualPipe, Entry, LimitPipe, ProgramPipe, View};
+use pipes::{Entry, LimitPipe, ProgramPipe, View};
 pub(crate) use source::Charge;
 use source::{Host, Shared, Source, index};
 pub(crate) use stages::Stages;
@@ -65,13 +65,15 @@ use tipb::{ExecType, Expr, ExprType, FieldType, Selection};
 use watch::{Role as Watched, Watch};
 
 use super::*;
+#[cfg(feature = "testexport")]
+use crate::tiforth_projection_test::{Observer, lookup};
 use crate::{
     interface::*,
     runner::routes::Routes,
     tiforth_count::{BlockingExec, BlockingHead, CountExec, CountHead, host_output_schema},
     tiforth_direct::{DirectChain, DirectColumns, DirectPage},
     tiforth_projection::{
-        DualLocate, check_dual_locate, diagnostic, reads_boolean_upstream,
+        diagnostic,
         resolved::{
             Binding, Conditions, InputColumns, Role, Scope, SourceColumns, projection_fields,
             report, requires_native_typed_value,
@@ -79,11 +81,6 @@ use crate::{
     },
     tiforth_resolved::RequestStatement,
     tiforth_wire::WriteBack,
-};
-#[cfg(feature = "testexport")]
-use crate::{
-    tiforth_bigint::observed_schema,
-    tiforth_projection_test::{Observer, lookup},
 };
 
 /// The executors that read one page.
@@ -100,16 +97,6 @@ struct Segment {
 /// What one pipe does. Later executors can extend the last one.
 enum Step {
     Program(Program),
-    Dual {
-        locate: Box<DualLocate>,
-        segment: usize,
-        columns: [usize; 3],
-        output: SchemaRef,
-        stage: usize,
-        entry: Option<usize>,
-        #[cfg(feature = "testexport")]
-        observer: Option<Observer>,
-    },
     Limit {
         limit: Arc<Limit>,
         stage: usize,
@@ -267,14 +254,14 @@ impl Builder {
         segment.input.truncate(mark);
     }
 
-    /// Run `f` with the columns of the segment and what its expressions bind
-    /// against.
-    fn scoped<T>(
+    /// Bind expressions over the page of the last node.
+    pub(crate) fn bind(
         &mut self,
+        exprs: &[Expr],
         statement: &RequestStatement,
         id: &str,
-        f: impl FnOnce(&mut InputColumns, &Scope<'_>) -> Result<T>,
-    ) -> Result<T> {
+        role: Role,
+    ) -> Result<Binding<Vec<BoundExpression>>> {
         let segment = self.segments.last_mut().expect("a segment");
         let page = segment.page.as_ref().filter(|_| segment.projected);
         let scope = Scope {
@@ -285,22 +272,11 @@ impl Builder {
             statement,
             id,
         };
-        let result = f(&mut segment.input, &scope)?;
+        let result = segment.input.bind(exprs, &scope, role)?;
         if self.context.is_none() {
             self.context = Some(statement.context()?);
         }
         Ok(result)
-    }
-
-    /// Bind expressions over the page of the last node.
-    pub(crate) fn bind(
-        &mut self,
-        exprs: &[Expr],
-        statement: &RequestStatement,
-        id: &str,
-        role: Role,
-    ) -> Result<Binding<Vec<BoundExpression>>> {
-        self.scoped(statement, id, |input, scope| input.bind(exprs, scope, role))
     }
 
     /// A new stage. Stage 0 is the scan page.
@@ -417,15 +393,6 @@ impl Builder {
         if desc.has_child() || !desc.get_rpn_exprs().is_empty() {
             return Ok(Binding::Native("K28".into()));
         }
-        let segment = self.segment();
-        let page = segment.page.as_ref().filter(|_| segment.projected);
-        // LOCATE reads each slot as its FieldType declares it.
-        if !reads_boolean_upstream(exprs, page.map(|page| &page.fields()[..])) {
-            if let Some(locate) = check_dual_locate(desc, &self.fields, statement.settings()) {
-                self.dual(slot, id, desc, locate, statement)?;
-                return Ok(Binding::Bound(()));
-            }
-        }
         if requires_native_typed_value(exprs, &self.fields, &self.config) {
             return Ok(Binding::Native("K12".into()));
         }
@@ -492,37 +459,6 @@ impl Builder {
         });
     }
 
-    fn dual(
-        &mut self,
-        slot: usize,
-        id: &str,
-        desc: &tipb::Projection,
-        locate: DualLocate,
-        statement: &RequestStatement,
-    ) -> Result<()> {
-        let operands = DualLocate::operands(desc);
-        let columns = self.scoped(statement, id, |input, scope| {
-            input.operands(desc.get_exprs(), operands, scope)
-        })?;
-        let columns = columns.try_into().expect("LOCATE has three operands");
-        let output = locate.output_schema();
-        let fields = locate.outputs.to_vec();
-        let entry = self.uncounted.take();
-        let stage = self.stage(None);
-        self.steps.push(Step::Dual {
-            locate: Box::new(locate),
-            segment: self.segments.len() - 1,
-            columns,
-            output: output.clone(),
-            stage,
-            entry,
-            #[cfg(feature = "testexport")]
-            observer: lookup(id),
-        });
-        self.projected(slot, id, stage, output, fields);
-        Ok(())
-    }
-
     /// The columns `exprs` move, if they are plain columns of the scan or of
     /// a breaker, each read once. A Projection's page has one writer for each
     /// slot, so its columns are not moved.
@@ -537,7 +473,7 @@ impl Builder {
         exprs
             .iter()
             .map(|expr| {
-                let slot = crate::tiforth_bigint::column_offset(expr)?;
+                let slot = crate::tiforth_field::column_offset(expr)?;
                 (!std::mem::replace(seen.get_mut(slot)?, true)).then_some(slot)
             })
             .collect()
@@ -782,35 +718,6 @@ impl Builder {
                         &memory,
                         tasks,
                     )?)
-                }
-                Step::Dual {
-                    locate,
-                    segment,
-                    columns,
-                    output,
-                    stage,
-                    entry: from,
-                    #[cfg(feature = "testexport")]
-                    observer,
-                } => {
-                    let input = &segments[segment].input.columns;
-                    let fields = columns.map(|at| schemas[segment].fields()[at].clone());
-                    Arc::new(DualPipe {
-                        projection: locate.build(
-                            output,
-                            memory.clone(),
-                            #[cfg(feature = "testexport")]
-                            observer,
-                        ),
-                        columns,
-                        view: View {
-                            slots: columns.iter().map(|&at| input[at].slot).collect(),
-                            schema: Arc::new(Schema::new(fields.to_vec())),
-                        },
-                        scan: segments[segment].page.is_none(),
-                        stage,
-                        entry: entry(from),
-                    })
                 }
                 Step::Limit {
                     limit,

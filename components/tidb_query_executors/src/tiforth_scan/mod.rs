@@ -314,12 +314,6 @@ impl ScanTarget {
         })
     }
 
-    /// Whether the slot stages each cell as one 64-bit word (the word
-    /// layout, 9 bytes a row) rather than variable cells (20 bytes a row).
-    #[cfg(all(test, feature = "testexport"))]
-    pub(crate) fn stages_words(&self) -> bool {
-        self.check.is_word()
-    }
 }
 
 impl Kind {
