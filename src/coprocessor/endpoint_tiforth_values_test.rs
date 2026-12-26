@@ -1051,7 +1051,12 @@ fn tiforth_working_decimal_across_endpoint_projections() {
     let mut division_wire: &[u8] = &[9, 9, 0x89, 0xef, 0x21, 0xaa];
     let mut tenth_wire: &[u8] = &[1, 1, 0x81];
     let division = literal(ExprType::MysqlDecimal, &declared, division_wire);
-    let tenth = literal(ExprType::MysqlDecimal, &declared, tenth_wire);
+    // Go declares the literal 0.1 with its own digits.
+    let tenth = literal(
+        ExprType::MysqlDecimal,
+        &field(FieldTypeTp::NewDecimal, 1, 1),
+        tenth_wire,
+    );
     let division_result = division_wire.read_decimal().unwrap();
     let tenth_result = tenth_wire.read_decimal().unwrap();
     let max = Json::from_u64(u64::MAX).unwrap();
@@ -1113,7 +1118,7 @@ fn tiforth_working_decimal_across_endpoint_projections() {
             vec![call(
                 ScalarFuncSig::EqDecimal,
                 &boolean,
-                vec![tenth.clone(), tenth.clone()],
+                vec![division.clone(), division.clone()],
             )],
             vec![Datum::I64(1)],
             true,
@@ -1148,14 +1153,14 @@ fn tiforth_working_decimal_across_endpoint_projections() {
             true,
         ),
         (
-            "literal-cast-json-unsigned-native",
+            "literal-cast-json-unsigned-arrow",
             vec![call(
                 ScalarFuncSig::CastJsonAsInt,
                 &unsigned,
                 vec![max_literal],
             )],
             vec![Datum::U64(u64::MAX)],
-            false,
+            true,
         ),
         (
             "literal-cast-json-signed-arrow",
@@ -1216,7 +1221,7 @@ fn tiforth_working_decimal_across_endpoint_projections() {
                         .collect::<Vec<_>>(),
                     [
                         "FixedSizeBinary(40)",
-                        "FixedSizeBinary(40)",
+                        "Decimal128(1, 1)",
                         "Binary",
                         "Binary",
                         "Binary",
@@ -1357,7 +1362,6 @@ fn tiforth_type_representatives_through_endpoint() {
         (0, 6, "zero_date_warning"),
     ] {
         let use_literals = input_case != "columns";
-        let literal_native = use_literals && input_case != "literals";
         let mut columns = columns.clone();
         columns[3].set_decimal(fsp);
         let fields: Vec<_> = columns
@@ -1482,8 +1486,6 @@ fn tiforth_type_representatives_through_endpoint() {
         })
         .collect::<Vec<_>>();
 
-        let mut native_error = None;
-        let mut native_warnings = None;
         for enabled in [false, true] {
             let encoder = observe(&label);
             let stages = native_selections::observe_with_projection(dag.get_executors());
@@ -1512,27 +1514,30 @@ fn tiforth_type_representatives_through_endpoint() {
             };
             let trace = projection.trace.lock().unwrap();
             let invalid_fsp = matches!(fsp, -2 | 7);
-            let delegated = enabled && !invalid_fsp && !literal_native;
+            let delegated = enabled && !invalid_fsp;
             assert_eq!(trace.opens.len(), usize::from(delegated), "{trace:?}");
-            assert_eq!(trace.native, usize::from(!delegated), "{trace:?}");
+            assert_eq!(trace.native, usize::from(!enabled), "{trace:?}");
             assert_eq!(endpoint.settled_memory_quota_in_use_for_test(), 0);
             if invalid_fsp {
+                // No Go plan has this declaration. Native finds it when it
+                // decodes the first value, TiForth when it binds the plan.
                 assert_eq!(trace.bind_attempts, 0, "{trace:?}");
-                assert!(outer.get_other_error().is_empty(), "{label}: {outer:?}");
-                assert!(response.has_error(), "{label}: {response:?}");
                 assert!(actual.is_empty(), "{label}: {actual:02x?}");
                 assert_eq!(response.get_warning_count(), 0, "{label}: {response:?}");
                 assert!(response.get_warnings().is_empty(), "{label}: {response:?}");
                 let error = response.get_error();
-                assert_eq!(
-                    error.get_msg(),
-                    "invalid data type: Failed to decode datum payload as duration",
-                    "{label}: {response:?}"
-                );
                 if enabled {
-                    assert_eq!(Some(error), native_error.as_ref(), "{label}: {response:?}");
+                    let refusal = outer.get_other_error();
+                    let declared = format!("decimal {fsp}");
+                    assert!(refusal.contains(&declared), "{label}: {outer:?}");
+                    assert!(!response.has_error(), "{label}: {response:?}");
                 } else {
-                    native_error = Some(error.clone());
+                    assert!(outer.get_other_error().is_empty(), "{label}: {outer:?}");
+                    assert_eq!(
+                        error.get_msg(),
+                        "invalid data type: Failed to decode datum payload as duration",
+                        "{label}: {response:?}"
+                    );
                 }
                 eprintln!(
                     "TYPE_129_TIKV_FSP fsp={fsp} bp={enabled} native={} opens={} other_error={:?} data_code={} data_error={:?} warnings={} wire={actual:02x?}",
@@ -1547,26 +1552,14 @@ fn tiforth_type_representatives_through_endpoint() {
             }
             assert!(outer.get_other_error().is_empty(), "{outer:?}");
             assert!(!response.has_error(), "{response:?}");
-            if input_case == "zero_date_warning" {
-                assert!(response.get_warning_count() > 0, "{response:?}");
-            } else {
-                assert_eq!(response.get_warning_count(), 0, "{response:?}");
-            }
-            let warnings = (
-                response.get_warning_count(),
-                response.get_warnings().to_vec(),
-            );
-            if enabled {
-                assert_eq!(Some(warnings), native_warnings, "{label}");
-            } else {
-                native_warnings = Some(warnings);
-            }
+            // Native checks a zero DATE constant again when it compiles the
+            // plan. Go reads a constant as it is (`Constant.EvalTime`).
+            let warns = input_case == "zero_date_warning" && !enabled;
+            assert_eq!(response.get_warning_count() > 0, warns, "{response:?}");
+            assert_eq!(response.get_warnings().is_empty(), !warns, "{response:?}");
             assert_eq!(actual, expected, "{label}, TiForth={enabled}");
             assert_eq!(encoder.trace.lock().unwrap().encoded_schema, output_fields);
-            let record = if literal_native {
-                assert_eq!(trace.bind_attempts, 0, "{trace:?}");
-                "TYPE_129_TIKV_LITERAL_NATIVE"
-            } else if use_literals {
+            let record = if use_literals {
                 assert_eq!(
                     trace.bind_attempts,
                     if enabled { 6 } else { 0 },

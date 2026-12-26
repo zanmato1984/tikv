@@ -22,8 +22,6 @@ fn tiforth_projection_outputs_through_endpoint() {
 
     use crate::storage::txn::tests::{must_commit, must_prewrite_put};
 
-    // The binder can read every source below. Only a subset can be
-    // projected back to TiKV, even if no scalar function is involved.
     let columns: Vec<_> = [
         (FieldTypeTp::Date, 10, 0),
         (FieldTypeTp::Date, 10, 0),
@@ -145,52 +143,35 @@ fn tiforth_projection_outputs_through_endpoint() {
             );
         };
     let mut cases = vec![
-        ("date", vec![slot(0)], true),
+        ("date", vec![slot(0)]),
         (
             "from_days",
             vec![call(ScalarFuncSig::FromDays, 0, vec![slot(9)])],
-            true,
         ),
         (
             "ifnull",
             vec![call(ScalarFuncSig::IfNullTime, 0, vec![slot(0), slot(1)])],
-            true,
         ),
         (
             "coalesce",
             vec![call(ScalarFuncSig::CoalesceTime, 0, vec![slot(0), slot(1)])],
-            true,
         ),
         (
             "cast",
             vec![call(ScalarFuncSig::CastIntAsReal, 6, vec![slot(8)])],
-            true,
         ),
         (
             "multiply-real",
             vec![call(ScalarFuncSig::MultiplyReal, 6, vec![slot(6), slot(6)])],
-            true,
         ),
-        ("mixed", vec![slot(0), slot(6)], true),
+        ("mixed", vec![slot(0), slot(6)]),
+        ("datetime", vec![slot(2)]),
+        ("timestamp", vec![slot(3)]),
+        ("duration", vec![slot(4)]),
+        ("float", vec![slot(5)]),
+        ("double", vec![slot(6)]),
+        ("vector", vec![slot(7)]),
     ];
-    for (i, name) in [
-        "datetime",
-        "timestamp",
-        "duration",
-        "float",
-        "double",
-        "vector",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        // Keep the positive list explicit. VectorFloat32 is still input-only.
-        let writable = matches!(
-            name,
-            "datetime" | "timestamp" | "duration" | "float" | "double"
-        );
-        cases.push((name, vec![slot(i + 2)], writable));
-    }
     // A DATETIME column read declared with fsp 3 is still an alias: native
     // and TiForth both type a column read by the column it reads (fsp 0),
     // whatever it declares. No plain column read binds to a type other than
@@ -200,13 +181,13 @@ fn tiforth_projection_outputs_through_endpoint() {
     // that read by the column too, so the alias is the native type there.
     let mut datetime_fsp = slot(2);
     datetime_fsp.mut_field_type().set_decimal(3);
-    cases.push(("datetime-fsp", vec![datetime_fsp], true));
+    cases.push(("datetime-fsp", vec![datetime_fsp]));
     // The column a plain column read names, if the expression is one.
     let input = |expr: &Expr| {
         (expr.get_tp() == ExprType::ColumnRef)
             .then(|| &fields[expr.get_val().read_i64().unwrap() as usize])
     };
-    for (label, exprs, writable) in cases {
+    for (label, exprs) in cases {
         // Plain column reads only: TiForth forwards them unread as an alias.
         let aliased = exprs.iter().all(|expr| input(expr).is_some());
         // Native RPN types a column read by the column it reads, whatever
@@ -215,7 +196,6 @@ fn tiforth_projection_outputs_through_endpoint() {
             .iter()
             .map(|expr| input(expr).unwrap_or(expr.get_field_type()).clone())
             .collect();
-        let rejected_code = exprs.last().unwrap().get_field_type().get_tp();
         let mut dag = DagRequest::default();
         let mut scan = Executor::default();
         scan.set_tp(ExecType::TypeTableScan);
@@ -281,89 +261,93 @@ fn tiforth_projection_outputs_through_endpoint() {
                 label,
                 "date" | "mixed" | "datetime" | "timestamp" | "duration" | "datetime-fsp"
             );
-            if writable {
-                let date = [
-                    Datum::U64(LEAP),
+            let date = [
+                Datum::U64(LEAP),
+                Datum::Null,
+                Datum::U64(0),
+                Datum::Null,
+                Datum::U64(PARTIAL),
+            ];
+            let double = |value| {
+                [
+                    Datum::F64(value),
                     Datum::Null,
-                    Datum::U64(0),
                     Datum::Null,
-                    Datum::U64(PARTIAL),
-                ];
-                let double = |value| {
-                    [
-                        Datum::F64(value),
+                    Datum::Null,
+                    Datum::Null,
+                ]
+            };
+            let expected = match label {
+                "date" => date.to_vec(),
+                "from_days" => {
+                    // Go TiDB 455ad14a, builtinFromDaysSig.evalTime.
+                    // Native returns zero at year 10000 instead of NULL
+                    // and narrows 2^32+366 to 366 before its range check.
+                    const FIRST_DAY: u64 = ((13 + 1) * 32 + 1) << 41;
+                    vec![
+                        Datum::U64(LEAP),
+                        if enabled { Datum::Null } else { Datum::U64(0) },
+                        Datum::U64(if enabled { 0 } else { FIRST_DAY }),
                         Datum::Null,
-                        Datum::Null,
-                        Datum::Null,
-                        Datum::Null,
+                        Datum::U64(FIRST_DAY),
                     ]
-                };
-                let expected = match label {
-                    "date" => date.to_vec(),
-                    "from_days" => {
-                        // Go TiDB 455ad14a, builtinFromDaysSig.evalTime.
-                        // Native returns zero at year 10000 instead of NULL
-                        // and narrows 2^32+366 to 366 before its range check.
-                        const FIRST_DAY: u64 = ((13 + 1) * 32 + 1) << 41;
-                        vec![
-                            Datum::U64(LEAP),
-                            if enabled { Datum::Null } else { Datum::U64(0) },
-                            Datum::U64(if enabled { 0 } else { FIRST_DAY }),
-                            Datum::Null,
-                            Datum::U64(FIRST_DAY),
-                        ]
-                    }
-                    "ifnull" | "coalesce" => {
-                        let mut expected = date.to_vec();
-                        expected[1] = Datum::U64(LEAP);
-                        expected
-                    }
-                    "cast" => double(-41.0).to_vec(),
-                    "float" => double(-0.5).to_vec(),
-                    "double" => double(2.75).to_vec(),
-                    "datetime" | "timestamp" | "datetime-fsp" => {
-                        let mut expected = vec![Datum::Null; 5];
-                        expected[0] = Datum::U64(clock);
-                        expected
-                    }
-                    "duration" => {
-                        let duration = Duration::parse(&mut ctx, "-31:30:45.001234", 6).unwrap();
-                        let mut expected = vec![Datum::Null; 5];
-                        expected[0] = Datum::I64(duration.to_nanos());
-                        expected
-                    }
-                    "multiply-real" => double(7.5625).to_vec(),
-                    "mixed" => date
-                        .into_iter()
-                        .zip(double(2.75))
-                        .flat_map(|(date, real)| [date, real])
-                        .collect(),
-                    _ => panic!("missing projected rows for {label}"),
-                };
-                assert_eq!(
-                    datum::decode(&mut data.as_slice()).unwrap(),
-                    expected,
-                    "{label}"
-                );
-                // An alias forwards the scan's compact table values on both
-                // routes: TiForth remaps its slots without reading the
-                // columns. A materialized time uses a packed key instead.
-                // A bound plain column read keeps no fixed byte form; its
-                // values are compared with native's below.
-                if !(enabled && flattened && !aliased) {
-                    let wire = if flattened {
-                        datum::encode_value(&mut ctx, &expected)
-                    } else {
-                        datum::encode_key(&mut ctx, &expected)
-                    }
-                    .unwrap();
-                    assert_eq!(data, wire, "{label} enabled={enabled}");
                 }
-                println!(
-                    "Projection {label} enabled={enabled} schema={expected_fields:?} wire={} decoded={expected:?}",
-                    hex::encode(&data)
-                );
+                "ifnull" | "coalesce" => {
+                    let mut expected = date.to_vec();
+                    expected[1] = Datum::U64(LEAP);
+                    expected
+                }
+                "cast" => double(-41.0).to_vec(),
+                "float" => double(-0.5).to_vec(),
+                "double" => double(2.75).to_vec(),
+                "datetime" | "timestamp" | "datetime-fsp" => {
+                    let mut expected = vec![Datum::Null; 5];
+                    expected[0] = Datum::U64(clock);
+                    expected
+                }
+                "vector" => {
+                    let vector = VectorFloat32::from_f32(vec![1.0, 2.0]).unwrap();
+                    let mut expected = vec![Datum::Null; 5];
+                    expected[0] = Datum::VectorFloat32(vector);
+                    expected
+                }
+                "duration" => {
+                    let duration = Duration::parse(&mut ctx, "-31:30:45.001234", 6).unwrap();
+                    let mut expected = vec![Datum::Null; 5];
+                    expected[0] = Datum::I64(duration.to_nanos());
+                    expected
+                }
+                "multiply-real" => double(7.5625).to_vec(),
+                "mixed" => date
+                    .into_iter()
+                    .zip(double(2.75))
+                    .flat_map(|(date, real)| [date, real])
+                    .collect(),
+                _ => panic!("missing projected rows for {label}"),
+            };
+            assert_eq!(
+                datum::decode(&mut data.as_slice()).unwrap(),
+                expected,
+                "{label}"
+            );
+            // An alias forwards the scan's compact table values on both
+            // routes: TiForth remaps its slots without reading the
+            // columns. A materialized time uses a packed key instead.
+            // A bound plain column read keeps no fixed byte form; its
+            // values are compared with native's below.
+            if !(enabled && flattened && !aliased) {
+                let wire = if flattened {
+                    datum::encode_value(&mut ctx, &expected)
+                } else {
+                    datum::encode_key(&mut ctx, &expected)
+                }
+                .unwrap();
+                assert_eq!(data, wire, "{label} enabled={enabled}");
             }
+            println!(
+                "Projection {label} enabled={enabled} schema={expected_fields:?} wire={} decoded={expected:?}",
+                hex::encode(&data)
+            );
             assert_eq!(
                 encoder.trace.lock().unwrap().encoded_schema,
                 expected_fields,
@@ -388,27 +372,18 @@ fn tiforth_projection_outputs_through_endpoint() {
                 panic!("missing projection")
             };
             let trace = stage.trace.lock().unwrap();
-            let routed = enabled && writable;
             let receipts = capture.take_boundary();
-            if routed {
+            if enabled {
                 assert_out(&receipts, 5, data_len, label, aliased);
             } else {
                 assert!(receipts.is_empty(), "{label}: {receipts:?}");
             }
-            if routed {
+            if enabled {
                 assert_eq!(trace.opens, ["projection"], "{label}: {trace:?}");
             } else {
                 assert!(trace.opens.is_empty(), "{label}: {trace:?}");
             }
-            assert_eq!(trace.native, usize::from(!routed), "{label}: {trace:?}");
-            if enabled && !writable {
-                assert_eq!(
-                    trace.catalog_decline.as_deref(),
-                    Some(format!("the host cannot write field type code {rejected_code}").as_str()),
-                    "{label}: {trace:?}"
-                );
-                assert_eq!(trace.bind_attempts, 0, "{label}: {trace:?}");
-            }
+            assert_eq!(trace.native, usize::from(!enabled), "{label}: {trace:?}");
             assert_eq!(endpoint.settled_memory_quota_in_use_for_test(), 0);
             println!(
                 "projection output {label}: on={enabled} opens={:?} native={} decline={:?}",
@@ -416,43 +391,41 @@ fn tiforth_projection_outputs_through_endpoint() {
             );
             // The same rows as TypeChunk, after the observations above.
             drop(trace);
-            if writable {
-                let mut chunk_dag = dag.clone();
-                chunk_dag.set_encode_type(EncodeType::TypeChunk);
-                let mut chunk_request = request.clone();
-                chunk_request.set_data(chunk_dag.write_to_bytes().unwrap());
-                let outer = block_on(endpoint.parse_and_handle_unary_request(chunk_request, None));
-                assert!(
-                    !outer.has_region_error() && outer.get_other_error().is_empty(),
-                    "{label}: {outer:?}"
-                );
-                let res: SelectResponse = protobuf::parse_from_bytes(outer.get_data()).unwrap();
-                assert!(!res.has_error(), "{label}: {res:?}");
-                assert_eq!(res.get_encode_type(), EncodeType::TypeChunk, "{label}");
-                let mut chunk_data = Vec::new();
-                let mut decoded = 0;
-                for chunk in res.get_chunks() {
-                    let mut bytes = chunk.get_rows_data();
-                    decoded += Chunk::decode_for_test(&mut bytes, &expected_fields)
-                        .unwrap()
-                        .num_rows();
-                    assert!(bytes.is_empty(), "{label}");
-                    chunk_data.extend_from_slice(chunk.get_rows_data());
-                }
-                assert_eq!(decoded, 5, "{label}");
-                let receipts = capture.take_boundary();
-                if enabled {
-                    assert_out(&receipts, 5, chunk_data.len(), label, aliased);
-                    // A real result has one chunk image on both routes.
-                    if matches!(label, "cast" | "multiply-real" | "float" | "double") {
-                        assert_eq!(native_chunk.as_ref(), Some(&chunk_data), "{label}");
-                    }
-                } else {
-                    assert!(receipts.is_empty(), "{label}: {receipts:?}");
-                    native_chunk = Some(chunk_data);
-                }
-                assert_eq!(endpoint.settled_memory_quota_in_use_for_test(), 0);
+            let mut chunk_dag = dag.clone();
+            chunk_dag.set_encode_type(EncodeType::TypeChunk);
+            let mut chunk_request = request.clone();
+            chunk_request.set_data(chunk_dag.write_to_bytes().unwrap());
+            let outer = block_on(endpoint.parse_and_handle_unary_request(chunk_request, None));
+            assert!(
+                !outer.has_region_error() && outer.get_other_error().is_empty(),
+                "{label}: {outer:?}"
+            );
+            let res: SelectResponse = protobuf::parse_from_bytes(outer.get_data()).unwrap();
+            assert!(!res.has_error(), "{label}: {res:?}");
+            assert_eq!(res.get_encode_type(), EncodeType::TypeChunk, "{label}");
+            let mut chunk_data = Vec::new();
+            let mut decoded = 0;
+            for chunk in res.get_chunks() {
+                let mut bytes = chunk.get_rows_data();
+                decoded += Chunk::decode_for_test(&mut bytes, &expected_fields)
+                    .unwrap()
+                    .num_rows();
+                assert!(bytes.is_empty(), "{label}");
+                chunk_data.extend_from_slice(chunk.get_rows_data());
             }
+            assert_eq!(decoded, 5, "{label}");
+            let receipts = capture.take_boundary();
+            if enabled {
+                assert_out(&receipts, 5, chunk_data.len(), label, aliased);
+                // A real result has one chunk image on both routes.
+                if matches!(label, "cast" | "multiply-real" | "float" | "double") {
+                    assert_eq!(native_chunk.as_ref(), Some(&chunk_data), "{label}");
+                }
+            } else {
+                assert!(receipts.is_empty(), "{label}: {receipts:?}");
+                native_chunk = Some(chunk_data);
+            }
+            assert_eq!(endpoint.settled_memory_quota_in_use_for_test(), 0);
         }
     }
 }
