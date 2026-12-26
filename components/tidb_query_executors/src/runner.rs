@@ -65,11 +65,8 @@ use routes::{Engine, Routes};
 
 pub use crate::tiforth_memory::OperatorQuota;
 use crate::{
-    interface::ArrowOutput,
-    tiforth_grouped::AggregateKind,
-    tiforth_memory::OperatorMemory,
-    tiforth_projection::resolved::Binding,
-    tiforth_stream::linear::Builder,
+    interface::ArrowOutput, tiforth_grouped::AggregateKind, tiforth_memory::OperatorMemory,
+    tiforth_projection::resolved::Binding, tiforth_stream::linear::Builder,
     tiforth_wire::ResponseEncoder,
 };
 

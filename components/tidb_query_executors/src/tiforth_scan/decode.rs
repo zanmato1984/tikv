@@ -420,9 +420,7 @@ pub(crate) fn read_json<'a>(reader: &mut &'a [u8]) -> Option<JsonRef<'a>> {
     };
     let len = match code {
         // An element count, then the size of the whole value.
-        JsonType::Object | JsonType::Array => {
-            NumberCodec::decode_u32_le(value.get(4..8)?) as usize
-        }
+        JsonType::Object | JsonType::Array => NumberCodec::decode_u32_le(value.get(4..8)?) as usize,
         JsonType::String => prefixed(0)?,
         // The MySQL type comes before the length.
         JsonType::Opaque => prefixed(1)?,
