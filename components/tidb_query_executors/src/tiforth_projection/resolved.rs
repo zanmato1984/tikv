@@ -29,12 +29,11 @@ use tidb_query_datatype::{
     },
     expr::{Error as CodecError, EvalConfig, EvalContext, EvalWarnings},
 };
-use tiforth_collation::charset::CharsetCondition;
 use tiforth_expression::BoundExpression;
 #[cfg(test)]
 use tiforth_functions::statement::StatementSettings;
 use tiforth_functions::{
-    cast::IntegerCondition,
+    diagnostic::message,
     scalar::{ConditionLevel, KernelError, RegistryError, Scalar, SessionCapabilities},
 };
 use tiforth_host_binding::{
@@ -55,7 +54,7 @@ use crate::{
     tiforth_field::{TIKV_CARRIERS, wire},
     tiforth_resolved::{
         LocalBindError, RequestStatement, attempt, binding_error, decline_catalog_call,
-        host_binding, node_kind, record_decline, record_reason, unrenderable_call,
+        host_binding, node_kind, record_decline, record_reason,
     },
 };
 
@@ -607,12 +606,7 @@ fn lower(
 ) -> LowerResult<BoundExpression> {
     call_declarations(expr)?;
     let id = lowering.scope.id;
-    let statement = lowering.scope.statement.settings();
-    if let Some(sig) = unrenderable_call(expr) {
-        attempt(id);
-        decline_catalog_call(id, &LocalBindError::Unrenderable(sig));
-        return Err(LowerError::CatalogDeclined("K14".into()));
-    }
+    let increment = lowering.scope.statement.settings().div_precision_increment;
     let mut tree = Resolved {
         input,
         columns,
@@ -621,9 +615,9 @@ fn lower(
     // TiKV offers no session services in a coprocessor batch.
     let services = SessionCapabilities::default();
     let bound = if predicate {
-        host_binding().bind_predicate(&mut tree, expr, services, statement)
+        host_binding().bind_predicate(&mut tree, expr, services, increment)
     } else {
-        host_binding().bind_tree(&mut tree, expr, services, statement)
+        host_binding().bind_tree(&mut tree, expr, services, increment)
     };
     bound.map_err(|error| match error {
         // `on_decline` recorded the reason: the plan stays native.
@@ -933,7 +927,9 @@ pub(crate) fn report(
     report: RenderedCondition<'_>,
     #[cfg(feature = "testexport")] observer: Option<&crate::tiforth_projection_test::Observer>,
 ) -> std::result::Result<(), KernelError> {
-    let error = render(report).ok_or(KernelError::TypeMismatch)?;
+    let message = message(report).ok_or(KernelError::DiagnosticSink)?;
+    let error =
+        CodecError::tiforth_sql_condition(i32::from(report.template.mysql_code), message);
     #[cfg(feature = "testexport")]
     if let Some(watch) = observer {
         if let Some((message, code)) = error.evaluation_message() {
@@ -953,84 +949,6 @@ pub(crate) fn report(
     }
     conditions.lock().unwrap().report(level, error);
     Ok(())
-}
-
-fn render(report: RenderedCondition<'_>) -> Option<CodecError> {
-    if tiforth_functions::scalar::decimal_overflow().with_rendered(|overflow| report == overflow) {
-        return Some(CodecError::overflow("", ""));
-    }
-    // The string cast family reports character lengths. A DATETIME(6)
-    // can take 26 characters, beyond the width of decimal integer text.
-    if report.template.mysql_code == 1406 {
-        let [field, len] = report.template.signed_args;
-        if report.template.template_id != 1406
-            || report.template.sqlstate != *b"22001"
-            || !report.byte_args.is_empty()
-            || !(0..len).contains(&field)
-        {
-            return None;
-        }
-        return Some(CodecError::tiforth_sql_condition(
-            1406,
-            format!("Data Too Long, field len {field}, data len {len}").into_bytes(),
-        ));
-    }
-    // CONCAT over max_allowed_packet: 1301 with Go's text, a warning or the
-    // statement's error (#refine:#76).
-    if let Some(overflow) = tiforth_functions::scalar::AllowedPacketOverflow::from_report(report) {
-        return Some(CodecError::tiforth_sql_condition(
-            i32::from(report.template.mysql_code),
-            overflow.message(),
-        ));
-    }
-    let message = if let Some(integer) = IntegerCondition::from_report(report) {
-        match integer {
-            IntegerCondition::Truncated(bytes) => [
-                b"Truncated incorrect INTEGER value: '".as_slice(),
-                bytes,
-                b"'",
-            ]
-            .concat(),
-            IntegerCondition::OutOfRange { unsigned, prefix } => {
-                let tp = if unsigned {
-                    b"BIGINT UNSIGNED".as_slice()
-                } else {
-                    b"BIGINT".as_slice()
-                };
-                [tp, b" value is out of range in '", prefix, b"'"].concat()
-            }
-            IntegerCondition::SignedComplement => {
-                b"Cast to signed converted positive out-of-range integer to its negative complement"
-                    .to_vec()
-            }
-        }
-    } else if let Some(numeric) = tiforth_functions::cast::NumericCondition::from_report(report) {
-        numeric.message()
-    } else {
-        match CharsetCondition::from_report(report)? {
-            CharsetCondition::CannotConvert { value, from, to } => [
-                b"Cannot convert string '".as_slice(),
-                value,
-                b"' from ",
-                from,
-                b" to ",
-                to,
-            ]
-            .concat(),
-            CharsetCondition::InvalidCharacter { charset, hex } => [
-                b"Invalid ".as_slice(),
-                charset,
-                b" character string: '",
-                hex,
-                b"'",
-            ]
-            .concat(),
-        }
-    };
-    Some(CodecError::tiforth_sql_condition(
-        i32::from(report.template.mysql_code),
-        message,
-    ))
 }
 
 /// Reads the columns of a scan page as the Arrow arrays a program binds.
@@ -1904,232 +1822,5 @@ impl BoundInputs {
                 )
             })
             .collect()
-    }
-}
-
-/// Every SQL condition TiForth reports, hand-collected from its non-test
-/// sources at #refine:#76 (tiforth 7c13d4eb): render must translate each one
-/// a bindable call can report, or the reporter fails the whole request with
-/// TypeMismatch. The list is not derived from declarations, so it can miss a
-/// new condition; making it complete is the bind-time check by code that
-/// follows S3-2.
-#[cfg(test)]
-mod render_codes {
-    use tiforth_collation::charset::CharsetCondition;
-    use tiforth_functions::{
-        cast::{IntegerCondition, cast_hybrid_number_as_signed, unsigned_overflow},
-        scalar::{AllowedPacketOverflow, decimal_overflow},
-    };
-    use tiforth_types::statement::{RenderedCondition, SqlCondition};
-
-    use super::render;
-
-    fn literal(
-        code: u16,
-        state: &[u8; 5],
-        template_id: u32,
-        signed: i64,
-        byte_args: &'static [&'static [u8]],
-    ) -> RenderedCondition<'static> {
-        RenderedCondition::new(
-            SqlCondition {
-                mysql_code: code,
-                sqlstate: *state,
-                template_id,
-                signed_args: [signed, 0],
-            },
-            byte_args,
-        )
-    }
-
-    fn rendered(report: RenderedCondition<'_>) -> Option<(i32, String)> {
-        render(report).and_then(|error| {
-            error
-                .evaluation_message()
-                .map(|(message, code)| (code, message.to_owned()))
-        })
-    }
-
-    #[test]
-    fn string_width_renders_only_well_formed_reports() {
-        let mut report = literal(1406, b"22001", 1406, 1, &[]);
-        for (field, len) in [(1, 2), (0, 1), (19, 20), (20, 21), (21, 26), (23, 26)] {
-            report.template.signed_args = [field, len];
-            assert_eq!(
-                rendered(report),
-                Some((
-                    1406,
-                    format!("Data Too Long, field len {field}, data len {len}")
-                ))
-            );
-        }
-        for args in [[0, 0], [-1, 2], [2, 2], [5, 2]] {
-            report.template.signed_args = args;
-            assert!(render(report).is_none());
-        }
-        for mut other in [
-            literal(1406, b"HY000", 1406, 1, &[]),
-            literal(1406, b"22001", 1292, 1, &[]),
-            literal(1406, b"22001", 1406, 1, &[b"stale"]),
-        ] {
-            other.template.signed_args[1] = 2;
-            assert!(render(other).is_none());
-        }
-    }
-
-    #[test]
-    fn every_reported_condition_renders() {
-        // (source, report, expected code)
-        let cases: Vec<(&str, Option<(i32, String)>, i32)> = vec![
-            (
-                "1292 INTEGER (cast.rs:46)",
-                IntegerCondition::Truncated(b"1a")
-                    .report_with(|condition| condition.with_rendered(rendered)),
-                1292,
-            ),
-            (
-                "1690 BIGINT prefix (cast.rs:46, integer_operations.rs:154)",
-                IntegerCondition::OutOfRange {
-                    unsigned: false,
-                    prefix: b"+",
-                }
-                .report_with(|condition| condition.with_rendered(rendered)),
-                1690,
-            ),
-            (
-                "1690 BIGINT UNSIGNED prefix",
-                IntegerCondition::OutOfRange {
-                    unsigned: true,
-                    prefix: b"*",
-                }
-                .report_with(|condition| condition.with_rendered(rendered)),
-                1690,
-            ),
-            (
-                "8030 signed complement (cast.rs:180)",
-                IntegerCondition::SignedComplement
-                    .report_with(|condition| condition.with_rendered(rendered)),
-                8030,
-            ),
-            (
-                "1292 DOUBLE (real.rs:234)",
-                rendered(literal(1292, b"22007", 0x1292_0003, 0, &[b"DOUBLE", b"1x"])),
-                1292,
-            ),
-            (
-                "1292 FLOAT (json_cast.rs:43)",
-                rendered(literal(1292, b"22007", 0x1292_0003, 0, &[b"FLOAT", b"1x"])),
-                1292,
-            ),
-            (
-                "1292 BINARY (real.rs:324)",
-                rendered(literal(1292, b"22007", 0x1292_0003, 0, &[b"BINARY", b"1x"])),
-                1292,
-            ),
-            (
-                "1292 DECIMAL (signed_cast.rs:125)",
-                rendered(literal(
-                    1292,
-                    b"22007",
-                    0x1292_0003,
-                    0,
-                    &[b"DECIMAL", b"1.5"],
-                )),
-                1292,
-            ),
-            (
-                "1292 time rounding (temporal.rs:144)",
-                rendered(literal(
-                    1292,
-                    b"22007",
-                    0x1292_0002,
-                    0,
-                    &[b"time", b"20240101"],
-                )),
-                1292,
-            ),
-            (
-                "1690 double overflow (real.rs:67)",
-                cast_hybrid_number_as_signed(u64::MAX)
-                    .unwrap_err()
-                    .with_rendered(rendered),
-                1690,
-            ),
-            (
-                "1690 unsigned overflow (numeric_condition.rs:15)",
-                unsigned_overflow(u64::MAX).with_rendered(rendered),
-                1690,
-            ),
-            (
-                "1690 bare overflow (signed_cast.rs:132)",
-                rendered(literal(1690, b"22003", 0x1690_0005, 0, &[])),
-                1690,
-            ),
-            (
-                "1690 decimal overflow (decimal.rs:210)",
-                decimal_overflow().with_rendered(rendered),
-                1690,
-            ),
-            (
-                "1300 invalid character (charset.rs:289)",
-                CharsetCondition::InvalidCharacter {
-                    charset: b"gbk",
-                    hex: b"80",
-                }
-                .report_with(|condition| condition.with_rendered(rendered)),
-                1300,
-            ),
-            (
-                "3854 cannot convert (charset.rs:289)",
-                CharsetCondition::CannotConvert {
-                    value: b"\\x80",
-                    from: b"binary",
-                    to: b"gbk",
-                }
-                .report_with(|condition| condition.with_rendered(rendered)),
-                3854,
-            ),
-            (
-                "1301 allowed packet (concat.rs:175)",
-                rendered(literal(1301, b"HY000", 1301, 1024, &[b"concat"])),
-                1301,
-            ),
-        ];
-        for (source, rendered, code) in cases {
-            let (actual, message) = rendered.unwrap_or_else(|| panic!("{source}: not rendered"));
-            assert_eq!(actual, code, "{source}: {message}");
-        }
-        assert_eq!(
-            rendered(literal(1301, b"HY000", 1301, 1024, &[b"concat"]))
-                .unwrap()
-                .1,
-            String::from_utf8(
-                AllowedPacketOverflow {
-                    function: b"concat",
-                    limit: 1024
-                }
-                .message()
-            )
-            .unwrap()
-        );
-    }
-
-    /// Known gaps, not translated: JSON_UNQUOTE's 3140 (json_unquote.rs:217)
-    /// has no decoder, and a host-supplied external call diagnostic
-    /// (session.rs:24) cannot occur here because bind_call rejects a call
-    /// that may suspend. A request whose JSON_UNQUOTE reports 3140 fails with
-    /// TypeMismatch until the bind-time check by code declines it.
-    #[test]
-    fn known_gaps_stay_visible() {
-        assert!(
-            render(literal(
-                3140,
-                b"22032",
-                3140,
-                0,
-                &[b"The document root must not be followed by other values."],
-            ))
-            .is_none()
-        );
     }
 }

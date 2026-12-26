@@ -3,6 +3,7 @@
 use std::{
     cell::OnceCell,
     sync::{Arc, OnceLock},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use arrow_schema::ArrowError;
@@ -12,35 +13,25 @@ use tidb_query_datatype::expr::EvalConfig;
 use tiforth_functions::{
     cast::CivilTimeZone,
     scalar::{BoundCall, RegistryError, SessionCapabilities, UnsupportedCall},
-    statement::{StatementContext, StatementSettings},
+    statement::{StatementContext, StatementInstant, StatementSettings},
 };
 use tiforth_host_binding::{
     AggregateMode, ConstantKind, Decline, HostBinding, NodeKind, ScalarSig, WireCall,
-    WireDagSettings, semantics::HostSemantics, settings_from_dag_in_zone,
+    WireDagSettings, semantics::HostSemantics, settings_from_dag,
 };
 use tiforth_operator::{UnsupportedOperator, expression_program::ProgramError};
 use tipb::{AggFunctionMode, Expr, ExprType};
+
+use crate::tiforth_projection::diagnostic;
+
+/// MySQL's ER_UNKNOWN_ERROR, the code of a Go error that has none.
+const ERR_UNKNOWN: i32 = 1105;
 
 #[derive(Debug)]
 pub(crate) enum LocalBindError {
     /// The shared binding refused the call: the plan stays native.
     Declined(Decline),
-    /// TiKV cannot render a failure the call can produce: the plan stays
-    /// native.
-    Unrenderable(&'static str),
     RequiresWait,
-}
-
-/// Calls whose failures TiKV cannot render (#refine:#76, #refine:#88).
-/// JSON_UNQUOTE reports 3140 through `render`, which does not know it, and
-/// returns `InvalidJsonUnicode` for a lone surrogate escape; both reached the
-/// client as a TiForth kernel error instead of a JSON error. Decline until
-/// both are rendered.
-fn unrenderable(sig: ScalarSig) -> Option<&'static str> {
-    match sig {
-        ScalarSig::JSON_UNQUOTE_SIG => Some("JsonUnquoteSig"),
-        _ => None,
-    }
 }
 
 /// TiKV's process-wide binding: the standard catalog, the Go row semantics
@@ -62,29 +53,17 @@ pub(crate) fn bind_call(
     call: &WireCall<'_>,
     statement: &StatementSettings,
 ) -> Result<BoundCall, LocalBindError> {
-    if let Some(sig) = unrenderable(call.sig) {
-        return Err(LocalBindError::Unrenderable(sig));
-    }
     let call = host_binding()
-        .bind_call(call, SessionCapabilities::default(), statement)
+        .bind_call(
+            call,
+            SessionCapabilities::default(),
+            statement.div_precision_increment,
+        )
         .map_err(LocalBindError::Declined)?;
     if call.requirements().may_suspend() {
         return Err(LocalBindError::RequiresWait);
     }
     Ok(call)
-}
-
-/// The first call under `expr`, operands first, whose failures TiKV cannot
-/// render ([`unrenderable`]): the shared tree walk binds the expression
-/// without [`bind_call`], so the walk's host checks it first.
-pub(crate) fn unrenderable_call(expr: &Expr) -> Option<&'static str> {
-    if let Some(found) = expr.get_children().iter().find_map(unrenderable_call) {
-        return Some(found);
-    }
-    if expr.get_tp() != ExprType::ScalarFunc {
-        return None;
-    }
-    unrenderable(scalar_sig(expr))
 }
 
 pub(crate) fn scalar_sig(expr: &Expr) -> ScalarSig {
@@ -140,21 +119,28 @@ pub(crate) fn request_zone(
     }
 }
 
-/// The request's statement settings in a zone `request_zone` resolved.
+/// The request's statement settings in a zone `request_zone` resolved. This
+/// reads the node's clock, which NOW() returns: a request makes its settings
+/// once.
 pub(crate) fn settings_in_zone(
     config: &EvalConfig,
     zone: CivilTimeZone,
 ) -> Result<StatementSettings, Decline> {
-    let dag = WireDagSettings {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|now| {
+            StatementInstant::from_unix(i64::try_from(now.as_secs()).ok()?, now.subsec_nanos())
+        })
+        .ok_or(Decline::Statement("request clock"))?;
+    settings_from_dag(&WireDagSettings {
         flags: config.request_flags,
         sql_mode: config.request_sql_mode,
-        time_zone_name: "",
-        time_zone_offset: 0,
-        local_time_zone: None,
         div_precision_increment: Some(u32::from(config.div_precision_increment)),
         max_allowed_packet: config.max_allowed_packet,
-    };
-    settings_from_dag_in_zone(&dag, zone)
+        time_zone: zone,
+        now,
+    })
 }
 
 /// The request's statement settings and, once a binder first needs it, the
@@ -289,14 +275,9 @@ pub(crate) fn operator_error(id: &str, e: UnsupportedOperator) -> Error {
 pub(crate) fn decline_catalog_call(id: &str, error: &LocalBindError) -> bool {
     match error {
         LocalBindError::Declined(decline) => record_decline(id, decline),
-        LocalBindError::Unrenderable(sig) => record_reason(id, || unrenderable_message(sig)),
         LocalBindError::RequiresWait => return false,
     }
     true
-}
-
-fn unrenderable_message(sig: &str) -> String {
-    format!("TiKV cannot render the failures of {sig}")
 }
 
 /// Record why the TiForth route was declined for this executor.
@@ -332,7 +313,6 @@ pub(crate) fn binding_error(id: &str, error: LocalBindError) -> Error {
             );
         }
         LocalBindError::Declined(decline) => decline_message(&decline),
-        LocalBindError::Unrenderable(sig) => unrenderable_message(sig),
     };
     condition(
         id,
@@ -342,38 +322,57 @@ pub(crate) fn binding_error(id: &str, error: LocalBindError) -> Error {
     )
 }
 
-/// Both Projection adapters expose a compute diagnostic for a failed
-/// expression. Preserve its text at the TiKV boundary (including quota
-/// refusals) without treating a native or Arrow failure as a program error.
-pub(crate) fn projection_failure(error: ArrowError) -> ArrowError {
+/// The request's error for an expression that failed: Go's text for an error
+/// a row raised without a MySQL code, and a diagnostic otherwise (quota
+/// refusals included). A native or Arrow failure keeps its own text.
+pub(crate) fn expression_failure(error: ArrowError) -> Error {
     let ArrowError::ExternalError(cause) = &error else {
-        return error;
+        return diagnostic(error);
     };
-    match cause.downcast_ref::<ProgramError>() {
-        Some(ProgramError::MissingInput) => {
-            ArrowError::ComputeError("projection needs input".into())
+    let Some(program) = cause.downcast_ref::<ProgramError>() else {
+        return diagnostic(error);
+    };
+    match (program, program.client_text()) {
+        (_, Some(msg)) => EvaluateError::Custom {
+            code: ERR_UNKNOWN,
+            msg,
         }
-        Some(program) => ArrowError::ComputeError(format!("expression projection: {program:?}")),
-        None => error,
+        .into(),
+        (ProgramError::MissingInput, None) => diagnostic("projection needs input"),
+        (program, None) => diagnostic(format!("expression projection: {program:?}")),
     }
 }
 
 #[test]
-fn projection_quota_denial_keeps_its_diagnostic_without_relabeling_native_errors() {
+fn an_expression_failure_keeps_its_diagnostic() {
+    use tidb_query_common::error::ErrorInner;
     use tiforth_expression::ExecutionError;
+    use tiforth_functions::scalar::KernelError;
     use tiforth_memory::MemoryError;
 
-    let denial = ProgramError::Execution(ExecutionError::Memory(MemoryError::Denied));
+    let shown = |error: ArrowError| {
+        let ErrorInner::Evaluate(error) = *expression_failure(error).0 else {
+            panic!("expected an evaluation error");
+        };
+        (error.code(), error.to_string())
+    };
+    let program = |error| shown(ProgramError::Execution(error).into());
+    let (code, text) = program(ExecutionError::Memory(MemoryError::Denied));
+    assert_eq!(code, 10000);
+    assert!(
+        text.ends_with("expression projection: Execution(Memory(Denied))"),
+        "{text}"
+    );
     assert_eq!(
-        projection_failure(denial.into()).to_string(),
-        "Compute error: expression projection: Execution(Memory(Denied))"
+        program(ExecutionError::Kernel(KernelError::InvalidJsonUnicode {
+            active: 0,
+            escape: *b"d800",
+        })),
+        (1105, "Invalid unicode: d800".to_owned())
     );
     let native = Error::from(EvaluateError::DeadlineExceeded);
-    let other = projection_failure(ArrowError::ExternalError(Box::new(native)));
-    let ArrowError::ExternalError(cause) = other else {
-        panic!("expected the native error");
-    };
-    assert!(cause.is::<Error>());
+    let (_, text) = shown(ArrowError::ExternalError(Box::new(native)));
+    assert!(!text.contains("expression projection"), "{text}");
 }
 
 #[cfg(test)]

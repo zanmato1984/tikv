@@ -1,21 +1,19 @@
 // JSON_UNQUOTE through the real unary coprocessor endpoint with the TiForth
-// switch off and on (#refine:#76, #refine:#88). TiKV cannot render the
-// failures TiForth's JSON_UNQUOTE produces: the 3140 report for an invalid
-// quoted document and InvalidJsonUnicode for a lone surrogate escape. Before
-// this decline both failed the request with a TiForth kernel error instead of
-// native TiKV's JSON error. The binding now declines JsonUnquoteSig, so with
-// the switch on the plan is native and every response equals the switch off,
-// valid and invalid inputs, strict and truncating. Each input is its own
-// one-row request over VARCHAR(600) utf8mb4_bin `a`, with the field types Go
-// 455ad14a plans (jsonUnquoteFunctionClass: VAR_STRING, the operand's flen,
-// BINARY flag).
+// switch off and on. With the switch on, TiForth evaluates it and every row,
+// error code and error text is Go 455ad14a's (`builtinJSONUnquoteSig`,
+// `types.UnquoteString`): an invalid quoted document is 3140 and a lone
+// surrogate escape is an error without a MySQL code, which the client reads
+// as 1105. Native TiKV returns the same rows and fails on the same inputs
+// with texts of its own. Each input is its own one-row request over
+// VARCHAR(600) utf8mb4_bin `a`, with the field types Go plans
+// (jsonUnquoteFunctionClass: VAR_STRING, the operand's flen, BINARY flag).
 #[test]
-fn tiforth_json_unquote_declines_to_native() {
+fn tiforth_json_unquote_through_endpoint() {
     use codec::prelude::NumberEncoder;
     use tidb_query_datatype::{
         FieldTypeFlag, FieldTypeTp,
         codec::{
-            datum::Datum,
+            datum::{self, Datum},
             table::{encode_row, encode_row_key},
         },
         expr::EvalContext,
@@ -83,17 +81,26 @@ fn tiforth_json_unquote_declines_to_native() {
     ));
     unquote.set_children(vec![slot(1, &text_field)].into());
 
-    // (label, a)
-    let inputs: Vec<(&str, &[u8])> = vec![
-        ("valid", b"\"abc\""),
-        ("unquoted", b"abc"),
-        ("bad_hex_escape", b"\"\\uzzzz\""),
-        ("lone_surrogate", b"\"\\ud800\""),
-        ("trailing", b"\"a\"b\""),
+    const INVALID: (i32, &str) = (
+        3140,
+        "Invalid JSON text: The document root must not be followed by other values.",
+    );
+    // (label, a, Go's value or error)
+    type Go = Result<&'static [u8], (i32, &'static str)>;
+    let inputs: Vec<(&str, &[u8], Go)> = vec![
+        ("valid", b"\"abc\"", Ok(b"abc")),
+        ("unquoted", b"abc", Ok(b"abc")),
+        ("bad_hex_escape", b"\"\\uzzzz\"", Err(INVALID)),
+        (
+            "lone_surrogate",
+            b"\"\\ud800\"",
+            Err((1105, "Invalid unicode: d800")),
+        ),
+        ("trailing", b"\"a\"b\"", Err(INVALID)),
     ];
     const TABLE: i64 = 1377;
     let mut engine = TestEngineBuilder::new().build().unwrap();
-    for (index, (_, value)) in inputs.iter().enumerate() {
+    for (index, (_, value, _)) in inputs.iter().enumerate() {
         let key = encode_row_key(TABLE, index as i64 + 1);
         let record = encode_row(
             &mut EvalContext::default(),
@@ -109,7 +116,7 @@ fn tiforth_json_unquote_declines_to_native() {
         engine,
     ));
     let mut failures = Vec::new();
-    for (index, (label, _)) in inputs.iter().enumerate() {
+    for (index, (label, _, go)) in inputs.iter().enumerate() {
         for flags in [0u64, 2] {
             let mut responses = Vec::new();
             let id = format!("json-unquote-{label}");
@@ -193,16 +200,12 @@ fn tiforth_json_unquote_declines_to_native() {
                     outer.get_other_error(),
                     outer.has_region_error(),
                 );
-                if outer.has_region_error() || !trace.opens.is_empty() || trace.native != 1 {
+                if outer.has_region_error()
+                    || trace.opens.is_empty() == enabled
+                    || trace.native != usize::from(!enabled)
+                    || trace.catalog_decline.is_some()
+                {
                     failures.push(format!("{id} flags {flags} on={enabled}: route"));
-                }
-                let expected_decline = enabled
-                    .then(|| "TiKV cannot render the failures of JsonUnquoteSig".to_string());
-                if trace.catalog_decline != expected_decline {
-                    failures.push(format!(
-                        "{id} flags {flags} on={enabled}: decline {:?}",
-                        trace.catalog_decline
-                    ));
                 }
                 responses.push((
                     rows,
@@ -212,16 +215,25 @@ fn tiforth_json_unquote_declines_to_native() {
                     outer.get_other_error().to_string(),
                 ));
             }
-            if responses[0] != responses[1] {
-                failures.push(format!(
-                    "{label} flags {flags}: off {:?} on {:?}",
-                    responses[0], responses[1]
-                ));
-            }
-            // Valid inputs return their row; invalid ones fail natively.
-            let valid = matches!(*label, "valid" | "unquoted");
-            if valid == responses[0].0.is_empty() || valid != (responses[0].2 == 0) {
-                failures.push(format!("{label} flags {flags}: {:?}", responses[0]));
+            let expected = match go {
+                Ok(value) => {
+                    let row = [Datum::I64(index as i64 + 1), Datum::Bytes(value.to_vec())];
+                    let row = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
+                    (row, 0, String::new())
+                }
+                Err((code, text)) => (Vec::new(), *code, text.to_string()),
+            };
+            for (enabled, (rows, warnings, code, text, other)) in
+                [false, true].into_iter().zip(responses)
+            {
+                let matches = if enabled || go.is_ok() {
+                    (rows, code, text) == expected
+                } else {
+                    rows.is_empty() && code != 0
+                };
+                if !matches || !warnings.is_empty() || !other.is_empty() {
+                    failures.push(format!("{label} flags {flags} on={enabled}: response"));
+                }
             }
         }
     }

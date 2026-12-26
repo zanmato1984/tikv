@@ -477,7 +477,7 @@ fn fragment_errors_keep_native_sql_codes_and_report_program_failures() {
     assert_eq!(native.to_string(), "native truncation");
 
     let failure = ProgramError::Layout(tiforth_types::ErrorCode::NullabilityViolation);
-    let err = diagnostic(crate::tiforth_resolved::projection_failure(failure.into()));
+    let err = crate::tiforth_resolved::expression_failure(failure.into());
     let ErrorInner::Evaluate(program) = *err.0 else {
         panic!("expected a TiForth diagnostic");
     };
