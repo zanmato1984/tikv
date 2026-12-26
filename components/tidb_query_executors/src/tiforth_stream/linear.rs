@@ -50,12 +50,12 @@ use tiforth_functions::statement::StatementContext;
 use tiforth_memory::{HostMemory, ScalarLayout, SiteId};
 use tiforth_operator::{
     expression_program::ExpressionConfig,
-    limit::Limit,
+    limit::{KeyedLimit, Limit},
     row_program::{RowInput, RowOutput, RowProgram},
 };
 use tiforth_pipeline::push::Breaker;
 use tiforth_types::{RecordBatchRows, record_batch_with_source_validity};
-use tipb::{ExecType, Expr, ExprType, FieldType, Selection};
+use tipb::{ByItem, ExecType, Expr, ExprType, FieldType, Selection};
 #[cfg(feature = "testexport")]
 use watch::{Role as Watched, Watch};
 
@@ -106,6 +106,8 @@ enum Step {
     Program(Program),
     Limit {
         limit: Arc<Limit>,
+        /// What evaluates the keys it counts by.
+        keys: Option<Program>,
         stage: usize,
         entry: Option<usize>,
     },
@@ -510,29 +512,86 @@ impl Builder {
         self.node(slot, ExecType::TypeProjection, stage, false, id);
     }
 
-    pub(crate) fn limit(&mut self, slot: usize, id: &str, count: u64, over_scan: bool) {
-        let limit = Arc::new(Limit::new(0, count));
+    /// Bind a LIMIT over the rows of the last node. One with keys reads its
+    /// rows in order, so its stage has one task.
+    pub(crate) fn limit(
+        &mut self,
+        slot: usize,
+        id: &str,
+        request: &tipb::Limit,
+        statement: &RequestStatement,
+        over_scan: bool,
+    ) -> Result<Binding<()>> {
+        let count = request.get_limit();
+        let ties = request.get_truncate_key_expr();
+        let partition = request.get_partition_by();
+        let (limit, keys) = if ties.is_empty() && partition.is_empty() {
+            (Limit::new(0, count), None)
+        } else {
+            let (rule, exprs): (_, Vec<&Expr>) = if partition.is_empty() {
+                (KeyedLimit::WithTies, ties.iter().collect())
+            } else if ties.is_empty() {
+                let exprs = partition.iter().map(ByItem::get_expr);
+                (KeyedLimit::PerRun, exprs.collect())
+            } else {
+                return Err(other_err!(
+                    "Limit with both partition_by and truncate_key_expr"
+                ));
+            };
+            let bound = match self.bind(exprs, statement, id, Role::Input)? {
+                Binding::Bound(bound) => bound,
+                Binding::Native(reason) => return Ok(Binding::Native(reason)),
+            };
+            let input = self.outputs(bound.iter())?;
+            let limit = Limit::keyed(
+                input.schema.clone(),
+                &input.partition_keys(0..bound.len()),
+                rule,
+                count,
+                self.memory.clone(),
+            )
+            .map_err(diagnostic)?;
+            if self.depth == 0 {
+                self.tasks = NonZeroUsize::MIN;
+            }
+            let keys = Program {
+                segment: self.segments.len() - 1,
+                first: self.stage(None),
+                entry: None,
+                predicates: Vec::new(),
+                output: Output::Consume {
+                    parts: vec![bound],
+                    schema: input.schema,
+                },
+            };
+            (limit, Some(keys))
+        };
+        let limit = Arc::new(limit);
         if over_scan {
             self.scan_limit = Some(limit.clone());
         }
         self.empty |= count == 0 && self.depth > 0;
         self.limits.push((self.depth, limit.clone()));
         let entry = self.uncounted.take();
-        let stage = self.stage(Some(Charge {
+        // Native counts no work for a partitioned LIMIT.
+        let charge = partition.is_empty().then_some(Charge {
             name: ExecutorName::batch_limit,
             per_row: 1,
             after: false,
-        }));
+        });
+        let stage = self.stage(charge);
         #[cfg(feature = "testexport")]
         {
             self.watched[stage] = lookup(id).map(|watch| (watch, Watched::Limit));
         }
         self.steps.push(Step::Limit {
             limit,
+            keys,
             stage,
             entry,
         });
         self.node(slot, ExecType::TypeLimit, stage, false, id);
+        Ok(Binding::Bound(()))
     }
 
     /// Feed the breaker that follows with `parts`, whose columns are those of
@@ -683,30 +742,29 @@ impl Builder {
             shared: shared.clone(),
             stage,
         };
+        let mut build = |program: Program, tasks: usize| {
+            let segment = &mut segments[program.segment];
+            let bound = segment.bound()?;
+            let entry = entry(program.entry);
+            let config = programs.clone().expect("a program was bound");
+            program.build(segment, bound, entry, config, &memory, tasks)
+        };
         let mut breakers = Vec::new();
         let mut pipes: Vec<SharedPipeOp<Types>> = Vec::with_capacity(steps.len());
         for step in steps {
             let pipe: SharedPipeOp<Types> = match step {
                 Step::Program(program) => {
-                    let segment = &mut segments[program.segment];
-                    let bound = segment.bound()?;
-                    let entry = entry(program.entry);
                     let tasks = if breakers.is_empty() { tasks.get() } else { 1 };
-                    Arc::new(program.build(
-                        segment,
-                        bound,
-                        entry,
-                        programs.clone().expect("a program was bound"),
-                        &memory,
-                        tasks,
-                    )?)
+                    Arc::new(build(program, tasks)?)
                 }
                 Step::Limit {
                     limit,
+                    keys,
                     stage,
                     entry: from,
                 } => Arc::new(LimitPipe {
                     limit,
+                    keys: keys.map(|program| build(program, 1)).transpose()?,
                     stage,
                     entry: entry(from),
                 }),
@@ -919,6 +977,18 @@ impl Program {
             #[cfg(feature = "testexport")]
             projection,
         })
+    }
+}
+
+#[cfg(test)]
+impl Builder {
+    pub(crate) fn plain_limit(&mut self, slot: usize, id: &str, count: u64, over_scan: bool) {
+        let settings = crate::tiforth_resolved::statement_settings(&self.config).unwrap();
+        let mut request = tipb::Limit::default();
+        request.set_limit(count);
+        let statement = RequestStatement::new(settings);
+        let bound = self.limit(slot, id, &request, &statement, over_scan);
+        assert!(matches!(bound, Ok(Binding::Bound(()))));
     }
 }
 

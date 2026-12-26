@@ -74,7 +74,7 @@ impl Case {
         assert!(matches!(binding, Binding::Bound(())));
         if let Some(n) = self.limit {
             if !self.native_limit {
-                builder.limit(3, "limit-visits", n as u64, false);
+                builder.plain_limit(3, "limit-visits", n as u64, false);
             }
         }
         let capture = RouteCapture::new(self.id.into(), "after-cut".into());
@@ -402,7 +402,7 @@ fn receipt_follows_survivors_across_scan_parts() {
                 .selection(1, "split", filter.get_selection(), &settings)
                 .unwrap();
             assert!(matches!(bound, Binding::Bound(())));
-            builder.limit(2, "prefix", limit, false);
+            builder.plain_limit(2, "prefix", limit, false);
             let handle = DirectColumns::default();
             let mut chain = DirectChain::new(handle.clone());
             let mut stream = builder

@@ -38,6 +38,14 @@ On resume, check the new page size again. An unpaged request or a page
 at least as wide as the limit opens the actual sort under the original
 slot ID. Exercise both paths in `runner/grouped.rs`.
 
+A Limit with `truncate_key_expr` adds the rows whose key equals that of its
+last row. A Limit with `partition_by` takes the first rows of each run of
+equal keys. These read the rows in scan order, so their stage has one task.
+A budget can end a page within a run. The page then returns the first rows
+of what it scanned of that run, and the next page starts the run again. The
+reader above the scan applies the limit once more. See
+`runner/partitions.rs`.
+
 When capturing a route, record each open with the child IDs from the
 original executor list. A zero parent index means the next slot. An explicit
 index can skip a sibling such as the table scan below an index lookup.

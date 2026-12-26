@@ -166,7 +166,7 @@ fn two_tasks_share_the_bound_scan_pipeline() {
         )
         .unwrap();
     assert!(matches!(bound, Binding::Bound(())));
-    builder.limit(3, "", nodes[3].get_limit().get_limit(), false);
+    builder.plain_limit(3, "", nodes[3].get_limit().get_limit(), false);
     let mut stream = builder
         .finish(source, None, &Routes::new(true, None))
         .unwrap();
@@ -303,7 +303,7 @@ fn a_sparse_index_resumes_after_the_scanned_batch_in_both_directions() {
 }
 
 #[test]
-fn only_ordinary_limit_forwards_the_scans_columns() {
+fn every_limit_joins_the_fragment_of_its_scan() {
     // The rank at row 32 continues into the next batch. A partitioned
     // limit needs the same key as Selection even though the root does not.
     let fields = vec![field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::empty()); 3];
@@ -315,12 +315,6 @@ fn only_ordinary_limit_forwards_the_scans_columns() {
             (table::encode_index_seek_key(TABLE, INDEX, &key), vec![b'0'])
         })
         .collect();
-    let by = |slot, desc| {
-        let mut key = tipb::ByItem::default();
-        key.set_expr(column(slot, &fields));
-        key.set_desc(desc);
-        key
-    };
     let mut ordinary = Executor::default();
     ordinary.set_tp(ExecType::TypeLimit);
     ordinary.mut_limit().set_limit(32);
@@ -330,35 +324,42 @@ fn only_ordinary_limit_forwards_the_scans_columns() {
         .push(column(0, &fields));
     let mut partition = ordinary.clone();
     partition.mut_limit().set_limit(9);
-    partition.mut_limit().mut_partition_by().push(by(0, false));
-    let mut sorted = Executor::default();
-    sorted.set_tp(ExecType::TypeTopN);
-    sorted.mut_top_n().set_limit(9);
-    sorted.mut_top_n().mut_partition_by().push(by(0, false));
-    sorted.mut_top_n().mut_order_by().push(by(1, true));
-    for (id, middle, reason, count) in [
-        ("ordinary", ordinary, None, 32),
-        ("rank", rank, Some("K25"), 40),
-        ("partition", partition, Some("K26"), 27),
-        ("partition-sort", sorted, Some("K26"), 27),
-    ] {
-        let filter = selection(vec![call(
-            ScalarFuncSig::GeInt,
-            column(0, &fields),
-            literal(0),
-        )]);
+    let mut key = tipb::ByItem::default();
+    key.set_expr(column(0, &fields));
+    partition.mut_limit().mut_partition_by().push(key);
+    let filter = selection(vec![call(
+        ScalarFuncSig::GeInt,
+        column(0, &fields),
+        literal(0),
+    )]);
+    let mut key = call(ScalarFuncSig::PlusInt, column(0, &fields), literal(1));
+    key.mut_field_type().set_flen(20);
+    // The key is a column of the scan, or a Projection computes it.
+    let computed = project(vec![key, column(1, &fields), column(2, &fields)]);
+    for ((id, middle, count), below) in [
+        ("ordinary", ordinary, 32),
+        ("rank", rank, 40),
+        ("partition", partition, 27),
+    ]
+    .into_iter()
+    .flat_map(|case| [(case.clone(), &filter), (case, &computed)])
+    {
         let output = project(vec![column(2, &fields), column(1, &fields)]);
+        // Native reads a partitioned input in batches of full size, and a
+        // LIMIT returns the rows of a partition in no order.
+        let partitioned = id == "partition";
+        let encoding = [EncodeType::TypeChunk, EncodeType::TypeDefault][usize::from(partitioned)];
         let request = dag(
-            vec![index_scan(&fields), filter, middle, output],
+            vec![index_scan(&fields), below.clone(), middle, output],
             vec![0, 1],
-            EncodeType::TypeChunk,
+            encoding,
         );
-        let native = pages(&request, &entries, index_range(), None, None, None);
+        let mut native = pages(&request, &entries, index_range(), None, None, None);
         assert_eq!(native.len(), 1);
         assert!(native[0].error.is_none(), "{id} {native:?}");
         assert_eq!(native[0].summaries[3].1, count, "{id}");
         let capture = RouteCapture::new("scan-claims".into(), id.into());
-        let enabled = pages(
+        let mut enabled = pages(
             &request,
             &entries,
             index_range(),
@@ -368,21 +369,20 @@ fn only_ordinary_limit_forwards_the_scans_columns() {
         );
         let routes = capture.take();
         assert_eq!(routes.len(), 4);
-        assert_eq!(routes[1]["engine"], "tiforth");
-        assert_eq!(routes[3]["engine"], "tiforth");
-        if let Some(code) = reason {
-            assert_eq!(routes[2]["engine"], "native");
-            assert_eq!(routes[2]["reason"], code);
-        } else {
-            assert_eq!(routes[2]["engine"], "tiforth");
+        for route in &routes[1..] {
+            assert_eq!(route["engine"], "tiforth", "{id} {route}");
+        }
+        if partitioned {
+            for page in enabled.iter_mut().chain(&mut native) {
+                page.summaries.iter_mut().for_each(|summary| summary.0 = 0);
+                // Two INT cells of nine bytes each.
+                page.chunks = page.chunks.concat().chunks(18).map(Vec::from).collect();
+                page.chunks.sort_unstable();
+            }
         }
         assert_eq!(enabled, native, "native key or output changed for {id}");
         let receipts = capture.take_boundary();
-        assert_eq!(
-            receipts.iter().any(|r| r.direction == "in"),
-            reason.is_none(),
-            "scan claimed a slot needed by {id}",
-        );
+        assert!(receipts.iter().any(|r| r.direction == "in"), "{id}");
     }
 }
 

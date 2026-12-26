@@ -38,6 +38,7 @@ use tiforth_host_binding::{
     WireField,
 };
 use tiforth_memory::{BitmapLayout, HostMemory, ScalarLayout, SiteId};
+use tiforth_operator::partition_keys::PartitionKey;
 use tiforth_types::{
     DateTimeValue, DecimalIntermediateLayout, IntegerStorage, IntegerWord, LogicalField,
     LogicalSchema, PhysicalLayout, RecordBatchLayout, SqlKind, SqlType, binary_json::JsonEncoding,
@@ -1440,6 +1441,19 @@ impl BoundColumns {
             layout: Arc::new(layout),
             schema: Arc::new(Schema::new(arrow)),
         })
+    }
+
+    /// The columns at `slots` as the key of a partition.
+    pub(crate) fn partition_keys(
+        &self,
+        slots: impl IntoIterator<Item = usize>,
+    ) -> Vec<PartitionKey> {
+        let fields = self.layout.logical().fields();
+        let key = |slot: usize| PartitionKey {
+            slot,
+            sql_type: fields[slot].sql_type,
+        };
+        slots.into_iter().map(key).collect()
     }
 }
 

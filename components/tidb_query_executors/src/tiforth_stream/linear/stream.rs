@@ -143,7 +143,11 @@ impl<Src: BatchExecutor> Stream<Src> {
             &self.boundary,
         )?;
         let mut output = Delivered::default();
-        let result = self.feed(last, &mut output);
+        let mut result = self.feed(last, &mut output);
+        if self.root && !self.projected && matches!(result, Ok(None)) {
+            let completed = self.stages.shared.source().complete(&output.rows);
+            result = completed.map(|()| None);
+        }
         let (columns, mut direct) = self.stages.release();
         if !self.projected {
             child.physical_columns = columns;
