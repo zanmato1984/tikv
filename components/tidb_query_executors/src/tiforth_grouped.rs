@@ -1343,28 +1343,26 @@ fn host_output_schema_shares_what_already_matches() {
     assert!(!physical.field(1).is_nullable());
 }
 
-/// A HashAgg that refuses its shape (group progress over two input tasks)
-/// leaves the fragment as it was, without the columns its keys and arguments
-/// bound: a stage already there still finishes and reads only its own.
+/// A HashAgg whose argument TiForth does not take leaves the fragment as it
+/// was, without the column its key bound: a stage already there still finishes
+/// and reads only its own.
 #[test]
 fn a_refused_hash_aggregate_leaves_the_fragment_unchanged() {
     use tipb_helper::ExprDefBuilder;
 
-    let fields: [FieldType; 2] = [FieldTypeTp::LongLong.into(), FieldTypeTp::LongLong.into()];
+    let fields: [FieldType; 2] = [FieldTypeTp::Geometry.into(), FieldTypeTp::LongLong.into()];
     let mut count = ExprDefBuilder::aggr_func(ExprType::Count, FieldTypeTp::LongLong)
-        .push_child(ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong))
+        .push_child(ExprDefBuilder::column_ref(0, FieldTypeTp::Geometry))
         .build();
     count.set_agg_func_mode(AggFunctionMode::Partial1Mode);
-    // COUNT(col0) under GROUP BY col1: the argument is not a key, so the
-    // aggregate has both a key and an argument projection.
+    // COUNT(col0) under GROUP BY col1: the key binds before the argument is
+    // refused.
     let mut request = Aggregation::default();
     request
         .mut_group_by()
         .push(ExprDefBuilder::column_ref(1, FieldTypeTp::LongLong).build());
     request.mut_agg_func().push(count);
-    let mut config = EvalConfig::default();
-    config.paging_size = Some(64);
-    let config = Arc::new(config);
+    let config = Arc::new(EvalConfig::default());
     let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
     let quota = Arc::new(MemoryQuota::new(1 << 20));
     let quota = OperatorMemory::from(quota);
