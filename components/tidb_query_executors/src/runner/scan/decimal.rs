@@ -92,7 +92,8 @@ fn a_product_keeps_the_digits_past_its_declaration() {
                 ScalarFuncSig::IfNullDecimal,
                 declared.clone(),
                 value(),
-                constant("1", decimal(1, 0)),
+                // Go casts each operand to the type of the result.
+                constant("1.0000000", declared.clone()),
             ),
             binary(
                 ScalarFuncSig::MultiplyDecimal,

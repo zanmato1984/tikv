@@ -8,6 +8,8 @@
 //! TiDB never sends a SET column in an expression (`columnToPBExpr`), so here
 //! it is payload only. TiKV has no chunk form of it, and a response that
 //! returns one has datums.
+use tidb_query_datatype::codec::chunk::Chunk;
+
 use super::*;
 
 const ENUM: usize = 0;
@@ -197,8 +199,20 @@ impl Input {
             assert_eq!(tiforth.warnings, native.warnings);
         }
         if encode == EncodeType::TypeChunk {
+            let last = executors.last().unwrap();
+            let types = last.has_aggregation().then(|| {
+                let columns = aggregate_types(last.get_aggregation());
+                let types = output.iter().map(|&slot| columns[slot as usize].clone());
+                types.collect::<Vec<_>>()
+            });
             for (tiforth, native) in tiforth.iter().zip(&native) {
-                assert_eq!(tiforth.chunks, native.chunks);
+                assert_eq!(tiforth.chunks.len(), native.chunks.len());
+                for (tiforth, native) in tiforth.chunks.iter().zip(&native.chunks) {
+                    match &types {
+                        Some(types) => assert_eq!(cells(tiforth, types), cells(native, types)),
+                        None => assert_eq!(tiforth, native),
+                    }
+                }
             }
             return vec![];
         }
@@ -220,6 +234,46 @@ impl Input {
         assert_eq!(tiforth, native);
         native
     }
+}
+
+/// The columns of an aggregation. A partial AVG has a count and a sum. An ENUM
+/// is read as its bytes, because `Column::get_enum` expects a fixed length.
+fn aggregate_types(plan: &tipb::Aggregation) -> Vec<FieldType> {
+    let mut types = Vec::new();
+    for call in plan.get_agg_func() {
+        if call.get_tp() == ExprType::Avg {
+            types.push(bigint());
+        }
+        types.push(call.get_field_type().clone());
+    }
+    let keys = plan.get_group_by().iter();
+    types.extend(keys.map(|key| key.get_field_type().clone()));
+    for ty in &mut types {
+        if ty.as_accessor().tp() == FieldTypeTp::Enum {
+            ty.set_tp(FieldTypeTp::VarString as i32);
+        }
+    }
+    types
+}
+
+/// The cells of a chunk by their values. A DECIMAL cell also counts its
+/// integer digits, and native rounds the count of a sum up to whole words.
+fn cells(mut chunk: &[u8], types: &[FieldType]) -> Vec<String> {
+    let rows = Chunk::decode_for_test(&mut chunk, types).unwrap();
+    assert!(chunk.is_empty());
+    let mut cells = Vec::new();
+    for row in rows.iter() {
+        for (slot, ty) in types.iter().enumerate() {
+            cells.push(match row.get_datum(slot, ty).unwrap() {
+                Datum::Dec(value) => {
+                    let (.., result_fraction, _) = value.tiforth_words();
+                    format!("{value} {result_fraction}")
+                }
+                other => format!("{other:?}"),
+            });
+        }
+    }
+    cells
 }
 
 pub(super) fn function(sig: ScalarFuncSig, result: FieldType, operand: Expr) -> Expr {
