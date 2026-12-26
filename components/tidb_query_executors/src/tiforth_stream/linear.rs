@@ -314,8 +314,11 @@ impl Builder {
                 + expr.get_children().iter().map(work).sum::<u64>()
         }
         let conditions = desc.get_conditions();
-        if desc.has_child() || !desc.get_rpn_conditions().is_empty() || conditions.is_empty() {
-            return Ok(Binding::Native("K28".into()));
+        if conditions.is_empty() {
+            // As native does, it forwards its rows: it has no pipe.
+            let stage = self.charges.len() - 1;
+            self.node(slot, ExecType::TypeSelection, stage, false, id);
+            return Ok(Binding::Bound(()));
         }
         if requires_native_typed_value(conditions, &self.fields, &self.config) {
             return Ok(Binding::Native("K12".into()));
@@ -369,9 +372,6 @@ impl Builder {
         statement: &RequestStatement,
     ) -> Result<Binding<()>> {
         let exprs = desc.get_exprs();
-        if desc.has_child() || !desc.get_rpn_exprs().is_empty() {
-            return Ok(Binding::Native("K28".into()));
-        }
         if requires_native_typed_value(exprs, &self.fields, &self.config) {
             return Ok(Binding::Native("K12".into()));
         }

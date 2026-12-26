@@ -30,6 +30,11 @@
 //! must represent it with several pages. The original scan error takes
 //! precedence. Expression errors follow the separate BP prefix protocol.
 //!
+//! A claimed BIGINT column reads as Go does two kinds of cell that native
+//! rejects: a row v2 payload longer than eight bytes keeps its first eight,
+//! and a row v1 bytes or float datum goes through Go's old-row encoding
+//! (`legacy_bigint`).
+//!
 //! Limits on malformed storage and Arrow input sizes:
 //!
 //! - A stored integer outside its declared width (TINYINT through INT, and
@@ -46,12 +51,18 @@ mod gather;
 #[cfg(test)]
 mod tests;
 
-use std::sync::{Arc, Mutex};
+use std::{
+    borrow::Cow,
+    sync::{Arc, Mutex},
+};
 
 use arrow_array::ArrayRef;
 use arrow_schema::{DataType, Field, FieldRef, Fields, TimeUnit};
-use codec::number::MAX_VARINT64_LENGTH;
-pub(crate) use decode::set_prefix;
+use codec::{
+    number::{MAX_VARINT64_LENGTH, NumberCodec},
+    prelude::NumberDecoder,
+};
+pub(crate) use decode::{read_json, set_prefix};
 pub(crate) use gather::gather;
 use smallvec::SmallVec;
 use tidb_query_common::{Result, error::Error};
@@ -60,7 +71,7 @@ use tidb_query_datatype::{
     codec::{
         batch::{LazyBatchColumn, LazyBatchColumnVec},
         datum,
-        datum_codec::EvaluableDatumEncoder,
+        datum_codec::{EvaluableDatumEncoder, decode_bytes_datum},
         row::v2::{V1CompatibleEncoder, decode_v2_i64, decode_v2_u64},
     },
     expr::EvalContext,
@@ -115,7 +126,10 @@ pub trait ArrowSink: Send + 'static {
     /// A row v2 non-NULL payload.
     fn push_v2(&mut self, slot: usize, payload: &[u8]) -> Result<()>;
 
-    /// A v1 value datum, or a common handle or index key datum.
+    /// A row v1 value datum.
+    fn push_v1(&mut self, slot: usize, datum: &[u8]) -> Result<()>;
+
+    /// A common handle or index key datum.
     fn push_datum(&mut self, slot: usize, datum: &[u8]) -> Result<()>;
 
     /// The default value datum of a column missing from the row.
@@ -157,6 +171,11 @@ impl ArrowSink for NoSink {
 
     #[inline(always)]
     fn push_v2(&mut self, _: usize, _: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn push_v1(&mut self, _: usize, _: &[u8]) -> Result<()> {
         Ok(())
     }
 
@@ -405,14 +424,15 @@ impl Kind {
 }
 
 /// The scan-time check native's `write_v2_as_datum` applies to a row v2
-/// payload: an integer, date or time payload must have a valid width.
+/// payload: an integer, date or time payload must have a valid width. Only a
+/// BIGINT differs from native.
 #[derive(Clone, Copy)]
 enum V2Check {
     None,
     Signed,
     Unsigned,
-    /// BIGINT: like native `write_v2_as_datum`, a longer payload keeps its
-    /// first eight bytes (Go rowcodec `decodeInt`/`decodeUint`).
+    /// BIGINT: a longer payload keeps its first eight bytes, as Go rowcodec
+    /// `decodeInt`/`decodeUint` read it. Native rejects it.
     BigSigned,
     BigUnsigned,
 }
@@ -445,6 +465,10 @@ impl V2Check {
         !matches!(self, Self::None)
     }
 
+    fn is_bigint(self) -> bool {
+        matches!(self, Self::BigSigned | Self::BigUnsigned)
+    }
+
     /// Check a row v2 payload and return the 64-bit word it holds (an
     /// unsigned word reinterpreted), the value native's `write_v2_as_datum`
     /// writes. `None` for a slot without a check, which stages the payload.
@@ -462,6 +486,38 @@ impl V2Check {
             Self::BigUnsigned => Some(decode_v2_u64(payload.get(..8).unwrap_or(payload))? as i64),
         })
     }
+}
+
+/// The row v2 payload Go's old-row encoder makes of a row v1 bytes or float
+/// datum. An old row can hold one in a column that is now BIGINT, and Go
+/// reads the column through that payload. `None` for every other datum, and
+/// for a string no BIGINT payload has the width of: the datum stays as
+/// stored and fails its decode. Native reads every stored datum as it is.
+fn legacy_bigint(datum: &[u8]) -> Option<Cow<'_, [u8]>> {
+    let (&flag, mut stored) = datum.split_first()?;
+    let payload = match flag {
+        datum::COMPACT_BYTES_FLAG => {
+            let len = stored.read_var_i64().ok()?;
+            if usize::try_from(len).ok()? != stored.len() {
+                return None;
+            }
+            Cow::Borrowed(stored)
+        }
+        datum::BYTES_FLAG => Cow::Owned(decode_bytes_datum(datum).ok()??),
+        datum::FLOAT_FLAG if stored.len() == 8 => {
+            // Go's `codec.EncodeFloat`: its sign comparison also determines
+            // the encoding of -0 and NaN.
+            let number = NumberCodec::decode_f64(stored);
+            let bits = if number >= 0.0 {
+                number.to_bits() | (1 << 63)
+            } else {
+                !number.to_bits()
+            };
+            Cow::Owned(bits.to_be_bytes().to_vec())
+        }
+        _ => return None,
+    };
+    (matches!(payload.len(), 1 | 2 | 4) || payload.len() >= 8).then_some(payload)
 }
 
 /// A row v2 payload, as stored (variable layout).
@@ -1126,6 +1182,18 @@ impl ArrowSink for ScanSink {
         let slot = self.slot(slot)?;
         let word = slot.target.check.word(payload)?;
         slot.staged.push_v2(word, payload)
+    }
+
+    #[inline]
+    fn push_v1(&mut self, slot: usize, datum: &[u8]) -> Result<()> {
+        let slot = self.slot(slot)?;
+        if slot.target.check.is_bigint() {
+            if let Some(payload) = legacy_bigint(datum) {
+                let word = slot.target.check.word(&payload)?;
+                return slot.staged.push_v2(word, &payload);
+            }
+        }
+        slot.staged.push_datum(datum)
     }
 
     #[inline(always)]

@@ -45,6 +45,9 @@ fn decodes() -> usize {
 enum Cell {
     V2(Vec<u8>),
     Datum(Vec<u8>),
+    /// A row v1 value as the table scan stages it, which can rewrite a
+    /// legacy BIGINT. Every other datum stays as `Datum` stages it.
+    V1(Vec<u8>),
     Default(Vec<u8>),
     Null,
     Int(i64),
@@ -99,7 +102,9 @@ fn native_datum(native: &FieldType, cell: &Cell) -> Vec<u8> {
     let mut datum = Vec::new();
     match cell {
         Cell::V2(payload) => datum.write_v2_as_datum(payload, native).unwrap(),
-        Cell::Datum(stored) | Cell::Default(stored) => datum.extend_from_slice(stored),
+        Cell::Datum(stored) | Cell::V1(stored) | Cell::Default(stored) => {
+            datum.extend_from_slice(stored)
+        }
         Cell::Null => datum.extend_from_slice(datum::DATUM_DATA_NULL),
         Cell::Int(word) => datum.write_datum_i64(*word).unwrap(),
     }
@@ -205,6 +210,7 @@ fn push(sink: &mut ScanSink, cell: &Cell) -> Result<()> {
     match cell {
         Cell::V2(payload) => sink.push_v2(0, payload),
         Cell::Datum(datum) => sink.push_datum(0, datum),
+        Cell::V1(datum) => sink.push_v1(0, datum),
         Cell::Default(datum) => sink.push_default(0, datum),
         Cell::Null => sink.push_null(0),
         Cell::Int(word) => sink.push_int(0, *word),
@@ -609,8 +615,11 @@ fn a_corrupt_datum_fails_the_column() {
     same("corrupt datum", &native, cells, &config);
 }
 
+/// The claimed scan takes the JSON value native's `read_json` takes and
+/// leaves the same rest. It also rejects the broken frames native's reader
+/// panics on.
 #[test]
-fn borrowed_json_consumes_the_native_frame_and_reports_the_same_error() {
+fn json_frames_match_the_native_reader() {
     use tidb_query_datatype::codec::mysql::{JsonDecoder, JsonEncoder, JsonType};
 
     let mut cases = vec![
@@ -638,22 +647,30 @@ fn borrowed_json_consumes_the_native_frame_and_reports_the_same_error() {
     for bytes in cases {
         let mut native = bytes.as_slice();
         let mut borrowed = native;
-        let expected = native
-            .read_json()
-            .map(|j| {
-                let j = j.as_ref();
-                (j.get_type(), j.value().to_vec())
-            })
-            .map_err(|e| format!("{e:?}"));
-        let actual = borrowed
-            .read_json_ref()
-            .map(|j| {
-                assert_eq!(j.value().as_ptr(), bytes[1..].as_ptr());
-                (j.get_type(), j.value().to_vec())
-            })
-            .map_err(|e| format!("{e:?}"));
+        let expected = native.read_json().ok().map(|j| {
+            let j = j.as_ref();
+            (j.get_type(), j.value().to_vec())
+        });
+        let actual = read_json(&mut borrowed).map(|j| {
+            assert_eq!(j.value().as_ptr(), bytes[1..].as_ptr());
+            (j.get_type(), j.value().to_vec())
+        });
         assert_eq!(actual, expected, "{bytes:?}");
-        assert_eq!(borrowed, native, "{bytes:?}");
+        if actual.is_some() {
+            assert_eq!(borrowed, native, "{bytes:?}");
+        }
+    }
+    // A string length of u64::MAX overflows once its prefix is added.
+    let mut oversized = vec![JsonType::String as u8];
+    oversized.extend_from_slice(&[0xff; 9]);
+    oversized.push(0x01);
+    for frame in [
+        vec![JsonType::Object as u8, 0, 0],
+        vec![JsonType::Array as u8],
+        vec![JsonType::Opaque as u8],
+        oversized,
+    ] {
+        assert!(read_json(&mut frame.as_slice()).is_none(), "{frame:?}");
     }
 }
 
@@ -698,22 +715,91 @@ fn invalid_payload_width_fails_in_phase_a() {
     }
 }
 
-/// A BIGINT payload longer than eight bytes keeps its first eight, as native
-/// `write_v2_as_datum` and Go rowcodec `decodeInt`/`decodeUint` read it.
+/// The scan decodes `cells` to what native decodes `stored` to.
+fn reads_as(native: &FieldType, cells: &[Cell], stored: &[Cell]) {
+    let config = config();
+    let (expected, field) = imported(native, stored, &config);
+    let target = ScanTarget::decode(native, field.clone()).unwrap();
+    let page = scanned(target, cells, &config, PART_LIMIT, memory())
+        .unwrap()
+        .unwrap();
+    let decoded = page
+        .read(0, &all(cells.len()), field.data_type(), &memory())
+        .unwrap();
+    assert_eq!(decoded.as_ref(), expected.unwrap().as_ref(), "{cells:?}");
+}
+
+/// A BIGINT payload longer than eight bytes keeps its first eight, as Go
+/// rowcodec `decodeInt`/`decodeUint` read it. Native rejects it.
 #[test]
 fn bigint_keeps_the_first_eight_bytes_of_a_longer_payload() {
-    let config = config();
+    let mut ctx = EvalContext::new(config());
     let mut long = (-2_i64).to_le_bytes().to_vec();
     long.extend_from_slice(b"control suffix");
-    for flags in [FieldTypeFlag::empty(), FieldTypeFlag::UNSIGNED] {
+    for (flags, word) in [
+        (FieldTypeFlag::empty(), Datum::I64(-2)),
+        (FieldTypeFlag::UNSIGNED, Datum::U64(u64::MAX - 1)),
+    ] {
         let native = field(FieldTypeTp::LongLong, 20, 0, flags);
-        same(
-            &format!("BIGINT {flags:?}"),
-            &native,
-            vec![Cell::V2(long.clone()), Cell::V2(long[..9].to_vec())],
-            &config,
-        );
+        for payload in [&long[..], &long[..9]] {
+            let mut native_datum = Vec::<u8>::new();
+            assert!(native_datum.write_v2_as_datum(payload, &native).is_err());
+            let word = value(&mut ctx, word.clone());
+            reads_as(&native, &[Cell::V2(payload.to_vec())], &[word]);
+        }
     }
+}
+
+/// An old v1 row can hold a bytes or float datum in a column that is now
+/// BIGINT. Go reads it through the row v2 BIGINT word its old-row encoder
+/// makes: the first eight bytes of the string, little endian, or the bytes of
+/// `EncodeFloat`. The expected values are Go's: the TiDB 455ad14a wire
+/// capture of these cells in TiForth tests/host-parity/host-tests/go_sql/
+/// wire-row-reference.json.gz (bare scans of controls/ordered_filtered_bytes
+/// and controls/ordered_competing_cells, asserted in
+/// go_sql/test_wire_reference.py). Native rejects every such datum.
+#[test]
+fn bigint_reads_a_legacy_datum_as_go() {
+    let config = config();
+    let mut ctx = EvalContext::new(config.clone());
+    let native = field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::empty());
+    for (stored, word) in [
+        (
+            Datum::Bytes(b"not an integer".to_vec()),
+            7575175936672558958,
+        ),
+        (Datum::F64(1.5), 63679),
+        (
+            Datum::Bytes(b"earlier row, later column".to_vec()),
+            2338042660024115557,
+        ),
+    ] {
+        let word = value(&mut ctx, Datum::I64(word));
+        for datum in [
+            datum::encode_value(&mut ctx, std::slice::from_ref(&stored)).unwrap(),
+            datum::encode_key(&mut ctx, std::slice::from_ref(&stored)).unwrap(),
+        ] {
+            let cell = Cell::V1(datum);
+            let (error, _) = imported(&native, std::slice::from_ref(&cell), &config);
+            assert!(error.unwrap_err().contains("Unsupported datum flag"));
+            reads_as(&native, &[cell], std::slice::from_ref(&word));
+        }
+    }
+    // A string of a width no BIGINT payload has fails as in native.
+    for width in [0, 3, 5, 6, 7] {
+        let stored = Datum::Bytes(vec![0x61; width]);
+        let datum = datum::encode_value(&mut ctx, &[stored]).unwrap();
+        same("BIGINT", &native, vec![Cell::V1(datum)], &config);
+    }
+    // Every other datum stays as stored.
+    let cells = [Datum::Null, Datum::I64(i64::MIN), Datum::I64(i64::MAX)]
+        .into_iter()
+        .map(|stored| Cell::V1(datum::encode_value(&mut ctx, &[stored]).unwrap()))
+        .collect();
+    same("BIGINT", &native, cells, &config);
+    let native = field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::UNSIGNED);
+    let max = datum::encode_value(&mut ctx, &[Datum::U64(u64::MAX)]).unwrap();
+    same("BIGINT UNSIGNED", &native, vec![Cell::V1(max)], &config);
 }
 
 /// A stored integer outside its declared width fails the decode; today's

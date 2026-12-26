@@ -24,7 +24,7 @@ use tidb_query_datatype::{
         datum_codec::decode_int_datum,
         mysql::{
             Decimal, DecimalDecoder, Duration, MAX_FSP, Time, TimeType, VectorFloat32Decoder,
-            check_fsp, json::JsonDecoder,
+            check_fsp,
         },
     },
     expr::{Error as CodecError, EvalConfig, EvalContext, EvalWarnings},
@@ -789,7 +789,8 @@ fn leaf(
         }
         ExprType::MysqlJson => {
             let encoded = v;
-            v.read_json_ref().map_err(diagnostic)?;
+            crate::tiforth_scan::read_json(&mut v)
+                .ok_or_else(|| diagnostic("malformed JSON literal"))?;
             // The native compiler consumes a single value from the wire payload.
             let value = &encoded[..encoded.len() - v.len()];
             BoundExpression::owned_json_literal(ty, value.to_vec())

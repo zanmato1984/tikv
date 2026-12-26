@@ -19,18 +19,23 @@ use arrow_array::{
 };
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer, i256};
 use arrow_schema::DataType;
+use codec::number::NumberCodec;
 use tidb_query_common::{Result, error::Error};
 use tidb_query_datatype::{
     FieldTypeAccessor, FieldTypeTp,
     codec::{
         self as datatype_codec,
         data_type::Real,
+        datum::JSON_FLAG,
         datum_codec::{
             DatumPayloadDecoder, decode_bytes_datum, decode_date_time_datum, decode_decimal_datum,
             decode_duration_datum, decode_int_datum, decode_json_datum, decode_real_datum,
             decode_vector_float32_datum,
         },
-        mysql::{Decimal, Duration, JsonDecoder, VectorFloat32Decoder, VectorFloat32Encoder},
+        mysql::{
+            Decimal, Duration, VectorFloat32Decoder, VectorFloat32Encoder,
+            json::{JsonRef, JsonType},
+        },
     },
     expr::EvalContext,
 };
@@ -402,6 +407,43 @@ fn check_dimension(lanes: usize) -> Result<()> {
     Ok(())
 }
 
+/// Take the BinaryJSON value `reader` starts with. `None` when its frame is
+/// broken or cut short; native's `read_json` panics on some of those.
+pub(crate) fn read_json<'a>(reader: &mut &'a [u8]) -> Option<JsonRef<'a>> {
+    let bytes = *reader;
+    let (&code, value) = bytes.split_first()?;
+    let code = JsonType::try_from(code).ok()?;
+    // The bytes that follow a length prefix at `at`.
+    let prefixed = |at: usize| {
+        let (len, prefix) = NumberCodec::try_decode_var_u64(value.get(at..)?).ok()?;
+        usize::try_from(len).ok()?.checked_add(at + prefix)
+    };
+    let len = match code {
+        // An element count, then the size of the whole value.
+        JsonType::Object | JsonType::Array => {
+            NumberCodec::decode_u32_le(value.get(4..8)?) as usize
+        }
+        JsonType::String => prefixed(0)?,
+        // The MySQL type comes before the length.
+        JsonType::Opaque => prefixed(1)?,
+        JsonType::Literal => 1,
+        JsonType::I64
+        | JsonType::U64
+        | JsonType::Double
+        | JsonType::Date
+        | JsonType::Datetime
+        | JsonType::Timestamp => 8,
+        JsonType::Time => 12,
+    };
+    let body = value.get(..len)?;
+    *reader = &value[len..];
+    Some(JsonRef::new(code, body))
+}
+
+fn broken_json() -> datatype_codec::Error {
+    datatype_codec::Error::InvalidDataType("Failed to decode datum payload as json".to_owned())
+}
+
 /// Where the bytes of one variable-width cell are. `start` is the cell's
 /// offset in the staged bytes.
 fn cell(
@@ -428,29 +470,26 @@ fn cell(
         // bytes after the frame are not part of it.
         (VarKind::Json, Source::V2(payload)) => {
             let mut reader = payload;
-            let (code, len) = reader
-                .read_json_ref()
-                .map(|json| (json.get_type() as u8, json.value().len()))
-                .map_err(|_| {
-                    datatype_codec::Error::InvalidDataType(
-                        "Failed to decode datum payload as json".to_owned(),
-                    )
-                })?;
+            let json = read_json(&mut reader).ok_or_else(broken_json)?;
             VarCell::Staged {
-                code: Some(code),
+                code: Some(json.get_type() as u8),
                 start: start + 1,
-                end: start + 1 + len,
+                end: start + 1 + json.value().len(),
             }
         }
-        (VarKind::Json, Source::Datum(datum)) => match decode_json_datum(datum)? {
-            Some(json) => {
-                let json = json.as_ref();
+        (VarKind::Json, Source::Datum(datum)) => match datum.split_first() {
+            Some((&JSON_FLAG, mut payload)) => {
+                let json = read_json(&mut payload).ok_or_else(broken_json)?;
                 let mut cell = Vec::with_capacity(1 + json.value().len());
                 cell.push(json.get_type() as u8);
                 cell.extend_from_slice(json.value());
                 VarCell::Owned(cell)
             }
-            None => VarCell::Null,
+            // NULL, or the error of a datum of another type.
+            _ => {
+                decode_json_datum(datum)?;
+                VarCell::Null
+            }
         },
         // A u32 lane count, then the lanes.
         (VarKind::Vector, Source::V2(payload)) => {

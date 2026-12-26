@@ -809,6 +809,61 @@ fn grouping_computed_keys_preserves_native_runs() {
     }
 }
 
+/// Native executors ignore a descriptor's `child`, which Go sets for TiFlash
+/// only, and a Selection without conditions forwards its rows. TiForth does
+/// the same and keeps every stage.
+#[test]
+fn child_descriptors_and_empty_selections_change_nothing() {
+    let fields = [field(FieldTypeTp::LongLong, 20, 0)];
+    let mut filter = selection(vec![]);
+    filter.mut_selection().set_child(scan(&fields));
+    let mut plus = call(PlusInt, column(0, &fields), literal(1));
+    plus.set_field_type(fields[0].clone());
+    let mut next = project(vec![plus]);
+    next.mut_projection().set_child(filter.clone());
+    let mut total =
+        grouped(&fields, &[0], vec![count(column(0, &fields))]).get_executors()[1].clone();
+    total.mut_aggregation().set_child(next.clone());
+    let input: Vec<_> = [1, 1, 2].into_iter().map(|v| vec![Datum::I64(v)]).collect();
+    for (stages, expected, summaries) in [
+        (vec![filter.clone()], json!([[1], [1], [2]]), vec![3, 3]),
+        (
+            vec![next.clone(), filter.clone()],
+            json!([[2], [2], [3]]),
+            vec![3, 3, 3],
+        ),
+        (
+            vec![filter.clone(), next, total, filter],
+            json!([[1, 3], [2, 2]]),
+            vec![3, 3, 3, 2, 2],
+        ),
+    ] {
+        let width = expected[0].as_array().unwrap().len();
+        let executors = std::iter::once(scan(&fields)).chain(stages).collect();
+        let mut req = dag(executors, (0..width as u32).collect());
+        req.set_flags(482);
+        let (store, range) = fixture_storage(&req, &input);
+        for enabled in [false, true] {
+            let (result, routes) = submit_page(&req, &store, &range, None, None, enabled);
+            let (reply, next) = result.unwrap();
+            assert!(next.is_none() && !reply.has_error());
+            let mut rows = decode(&reply, width);
+            rows.sort_by_cached_key(Value::to_string);
+            assert_eq!(json!(rows), expected, "{routes:?}");
+            let produced: Vec<_> = reply
+                .get_execution_summaries()
+                .iter()
+                .map(|s| s.get_num_produced_rows())
+                .collect();
+            assert_eq!(produced, summaries, "{routes:?}");
+            let engine = if enabled { "tiforth" } else { "native" };
+            for route in &routes[1..] {
+                assert_eq!(route["engine"], engine, "{routes:?}");
+            }
+        }
+    }
+}
+
 /// A run can cross a physical range boundary, including on a reverse scan.
 /// The second projected value is the key. Repeating it must preserve both
 /// output positions. A computed nullable argument reuses the value column.

@@ -257,7 +257,10 @@ fn descriptor(
         let mut result = crate::tiforth_field::wire(def.get_field_type());
         // As in rewrite_exp_for_sum_avg, widen integer values to DECIMAL.
         // Only infer a missing width. Preserve the native output descriptor
-        // as received, including any explicit precision and scale.
+        // as received, including any explicit precision and scale. Go always
+        // sends the width; upstream's test_aggr_avg, test_aggr_sum,
+        // test_index_aggr_avg and test_index_aggr_sum (tests/integrations/
+        // coprocessor/test_select.rs) do not.
         if matches!(def.get_tp(), ExprType::Sum | ExprType::Avg)
             && result.ty.code == FieldTypeTp::NewDecimal as i32
             && !def.get_field_type().has_flen()
@@ -321,9 +324,6 @@ fn descriptor(
         });
         fields.push(match def.get_tp() {
             ExprType::Count => count_field(),
-            ExprType::First | ExprType::Min | ExprType::Max if !def.has_field_type() => {
-                field(&def.get_children()[0], native)?
-            }
             _ => def.get_field_type().clone(),
         });
     }
@@ -518,29 +518,27 @@ impl Builder {
         quota: &OperatorMemory,
         budget: Budget,
     ) -> Result<Binding<()>> {
-        if (request.get_group_by().is_empty() && request.get_agg_func().is_empty())
-            || request.get_streamed()
-            || request.has_child()
-            || !request.get_rpn_group_by().is_empty()
-            || !request.get_rpn_agg_func().is_empty()
-            || request.get_agg_func().iter().any(|def| {
-                !matches!(
-                    def.get_tp(),
-                    ExprType::Count
-                        | ExprType::First
-                        | ExprType::Avg
-                        | ExprType::Sum
-                        | ExprType::SumInt
-                        | ExprType::Min
-                        | ExprType::Max
-                        | ExprType::AggBitAnd
-                        | ExprType::AggBitOr
-                        | ExprType::AggBitXor
-                        | ExprType::VarPop
-                        | ExprType::VarSamp
-                )
-            })
-        {
+        let known = |def: &Expr| {
+            matches!(
+                def.get_tp(),
+                ExprType::Count
+                    | ExprType::First
+                    | ExprType::Avg
+                    | ExprType::Sum
+                    | ExprType::SumInt
+                    | ExprType::Min
+                    | ExprType::Max
+                    | ExprType::AggBitAnd
+                    | ExprType::AggBitOr
+                    | ExprType::AggBitXor
+                    | ExprType::VarPop
+                    | ExprType::VarSamp
+            )
+        };
+        // Native answers an aggregation without keys and calls with no row.
+        // No Go plan sends one, and TiForth has no operator for it.
+        let empty = request.get_group_by().is_empty() && request.get_agg_func().is_empty();
+        if empty || !request.get_agg_func().iter().all(known) {
             return Ok(Binding::Native(kind.reason().into()));
         }
         let settings = statement.settings();
