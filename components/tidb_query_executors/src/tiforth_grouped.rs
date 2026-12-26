@@ -600,11 +600,7 @@ impl Builder {
                 let work = charge(ExecutorName::batch_simple_aggr, calls, false);
                 // TiKV returns no scalar row for empty input, including the
                 // protobuf default Complete mode.
-                let empty = if plan.calls.iter().all(|call| call.emits_subtotal()) {
-                    ScalarAggEmptyInput::SkipEmptyPartial
-                } else {
-                    ScalarAggEmptyInput::SkipEmpty
-                };
+                let empty = ScalarAggEmptyInput::SkipEmpty;
                 let plan = ScalarAggPlan {
                     calls: plan.calls,
                     outputs: plan.outputs,
