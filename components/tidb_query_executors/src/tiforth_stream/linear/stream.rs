@@ -65,14 +65,13 @@ impl<Src: BatchExecutor> Stream<Src> {
             rows.extend(source.positions(batch.rows()));
             return Ok(());
         };
-        let page = batch.page().dense_part();
+        let page = batch.page().whole().map_err(diagnostic)?;
         let delivered = (0..batch.len()).map(|at| index(batch.rows(), at));
         tiforth_types::check_declared_at(declared, page, delivered)
             .map_err(|e| diagnostic(format!("{e:?}")))?;
         rows.extend(rows.len()..rows.len() + batch.len());
         if let Some(arrow) = &mut self.arrow {
-            arrow.push_selected(batch);
-            return Ok(());
+            return arrow.push_selected(batch);
         }
         #[cfg(any(test, feature = "testexport"))]
         let _export = self.boundary.export(1);

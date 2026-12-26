@@ -163,11 +163,11 @@ impl ArrowOutput {
 
     /// Hand through the Arrow traversal. A slice and a gather both share
     /// storage with the producing operator.
-    pub(crate) fn push_selected(&mut self, batch: tiforth_types::Batch) {
+    pub(crate) fn push_selected(&mut self, batch: tiforth_types::Batch) -> Result<()> {
         use tiforth_types::RecordBatchRows;
         let (page, rows) = batch.into_parts();
-        // The scan offers no constant column, so the dense part is the page.
-        let page = page.dense_part().clone();
+        let page = page.whole().map_err(diagnostic)?;
+        let page = page.clone();
         match rows {
             RecordBatchRows::All => self.push(page),
             RecordBatchRows::Slice { offset, len } => self.push(Arc::new(page.slice(offset, len))),
@@ -177,6 +177,7 @@ impl ArrowOutput {
                 stored: None,
             }),
         }
+        Ok(())
     }
 
     /// Append every row of a page.
