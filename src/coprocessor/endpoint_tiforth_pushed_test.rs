@@ -277,7 +277,7 @@ fn stage_observations(
                 .filter_map(|(_, level, _, _, message, _)| (level == "Warning").then_some(message))
                 .collect::<Vec<_>>(),
             "selection_fragments":trace.selection_fragments, "pipe_inputs":trace.pipe_inputs,
-            "continuations":trace.continuations, "resumes":trace.resumes,
+            "continuations":trace.continuations,
         }));
     }
     stages
