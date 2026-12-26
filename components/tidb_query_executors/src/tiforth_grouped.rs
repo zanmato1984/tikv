@@ -7,7 +7,7 @@
 use arrow_schema::SchemaRef;
 use codec::prelude::NumberEncoder;
 use tidb_query_datatype::{FieldTypeTp, builder::FieldTypeBuilder, expr::EvalConfig};
-use tiforth_expression::{BoundExpression, OutputEffectOrder};
+use tiforth_expression::BoundExpression;
 use tiforth_functions::statement::StatementSettings;
 use tiforth_host_binding::{
     AggregateArgument, AggregateBinding, ExprTypeId, WireAggregate, bind_aggregate,
@@ -484,7 +484,7 @@ impl Builder {
         };
         let page = top_n.output_schema().clone();
         let part = (bound, charge(ExecutorName::batch_top_n, work, true));
-        self.consume(vec![part], OutputEffectOrder::RowMajor, input.schema, None);
+        self.consume(vec![part], input.schema, None);
         let sink = top_n.sink(quota.host());
         self.sink((slot, ExecType::TypeTopN, id), sink, page, native, head);
         if limit == 0 {
@@ -589,8 +589,7 @@ impl Builder {
                 };
                 let page = bound.output_schema().clone();
                 let pipe = bound.pipe(0, memory, || Ok(())).map_err(diagnostic)?;
-                let order = OutputEffectOrder::OutputMajor;
-                self.consume(vec![(keys, None)], order, schema, None);
+                self.consume(vec![(keys, None)], schema, None);
                 self.ordered(node, pipe, page, fields, head);
             }
             AggregateKind::Scalar => {
@@ -616,8 +615,7 @@ impl Builder {
                 };
                 let page = bound.output_schema().clone();
                 let sink = bound.sink(memory).map_err(diagnostic)?;
-                let order = OutputEffectOrder::OutputMajor;
-                self.consume(vec![(keys, work)], order, schema, None);
+                self.consume(vec![(keys, work)], schema, None);
                 self.sink(node, sink, page, fields, head);
             }
             AggregateKind::Hash => {
@@ -651,7 +649,7 @@ impl Builder {
                 if !arguments.is_empty() {
                     parts.push((arguments, None));
                 }
-                self.consume(parts, OutputEffectOrder::RowMajor, schema, Some(id));
+                self.consume(parts, schema, Some(id));
                 self.sink(node, sink, page, fields, head);
             }
         }

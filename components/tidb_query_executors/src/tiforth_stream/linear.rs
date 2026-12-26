@@ -50,7 +50,7 @@ use tidb_query_datatype::{
     },
     expr::{EvalConfig, EvalWarnings},
 };
-use tiforth_expression::{BoundExpression, OutputEffectOrder};
+use tiforth_expression::BoundExpression;
 use tiforth_functions::statement::StatementContext;
 use tiforth_memory::{HostMemory, ScalarLayout, SiteId};
 use tiforth_operator::{
@@ -141,7 +141,6 @@ enum Output {
     /// The input of a breaker.
     Consume {
         parts: Vec<Vec<BoundExpression>>,
-        order: OutputEffectOrder,
         schema: SchemaRef,
     },
 }
@@ -588,7 +587,6 @@ impl Builder {
     pub(crate) fn consume(
         &mut self,
         parts: Vec<(Vec<BoundExpression>, Option<Charge>)>,
-        order: OutputEffectOrder,
         schema: SchemaRef,
         _grouped: Option<&str>,
     ) {
@@ -613,7 +611,6 @@ impl Builder {
         }
         self.program().output = Output::Consume {
             parts: outputs,
-            order,
             schema,
         };
     }
@@ -1058,18 +1055,15 @@ impl Program {
             Output::Rows => RowOutput::Rows,
             Output::Project { outputs, schema } => RowOutput::Project {
                 outputs,
-                order: Some(OutputEffectOrder::RowMajor),
                 schema: schema.clone(),
             },
             Output::Consume {
                 parts: consumed,
-                order,
                 schema,
             } => {
                 parts = consumed.iter().map(Vec::as_slice).collect();
                 RowOutput::Consume {
                     parts: &parts,
-                    order: Some(*order),
                     schema: schema.clone(),
                 }
             }
