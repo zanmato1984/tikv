@@ -16,7 +16,7 @@ use tiforth_functions::{
 };
 use tiforth_host_binding::{
     AggregateMode, ConstantKind, Decline, HostBinding, NodeKind, ScalarSig, WireCall,
-    WireDagSettings, semantics::HostSemantics, settings_from_dag_in_zone,
+    WireDagSettings, settings_from_dag_in_zone,
 };
 use tiforth_operator::{UnsupportedOperator, expression_program::ProgramError};
 use tipb::{AggFunctionMode, Expr, ExprType};
@@ -43,16 +43,11 @@ fn unrenderable(sig: ScalarSig) -> Option<&'static str> {
     }
 }
 
-/// TiKV's process-wide binding: the standard catalog, the Go row semantics
-/// and the declarations TiKV's data path carries.
+/// TiKV's process-wide binding: the standard catalog and the declarations
+/// TiKV's data path carries.
 pub(crate) fn host_binding() -> &'static HostBinding {
     static BINDING: OnceLock<HostBinding> = OnceLock::new();
-    BINDING.get_or_init(|| {
-        HostBinding::new(
-            HostSemantics::default(),
-            crate::tiforth_field::TIKV_CARRIERS,
-        )
-    })
+    BINDING.get_or_init(|| HostBinding::new(crate::tiforth_field::TIKV_CARRIERS))
 }
 
 /// Bind a resolved call exactly as the plan states it, under the request's
