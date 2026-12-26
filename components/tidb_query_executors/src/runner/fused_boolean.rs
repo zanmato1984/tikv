@@ -82,7 +82,6 @@ fn run(name: &str, executors: Vec<Executor>, width: u32, tiforth: bool) -> Outco
         TiforthOptions {
             quota: tiforth.then(|| quota.clone().into()),
             capture: None,
-            task_count: NonZeroUsize::MIN,
         },
     )
     .unwrap();

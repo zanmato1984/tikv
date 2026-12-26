@@ -82,24 +82,11 @@ fn submit_page(
     keys: Option<u64>,
     enabled: bool,
 ) -> (PageResult, Vec<Value>) {
-    submit_tasks(request, store, range, page, keys, enabled, 4)
-}
-
-fn submit_tasks(
-    request: &DagRequest,
-    store: &FixtureStorage,
-    range: &KeyRange,
-    page: Option<u64>,
-    keys: Option<u64>,
-    enabled: bool,
-    tasks: usize,
-) -> (PageResult, Vec<Value>) {
     let capture = RouteCapture::new("group:1".into(), "dag".into());
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let opts = TiforthOptions {
         quota: enabled.then(|| quota.clone().into()),
         capture: Some(capture.clone()),
-        task_count: NonZeroUsize::new(tasks).unwrap(),
     };
     let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
         request.clone(),
@@ -872,7 +859,6 @@ fn ordered_projection_preserves_runs_across_reverse_ranges() {
                 TiforthOptions {
                     quota: enabled.then(|| quota.clone().into()),
                     capture: Some(capture.clone()),
-                    task_count: NonZeroUsize::new(4).unwrap(),
                 },
             )
             .unwrap();
@@ -1187,27 +1173,25 @@ fn adjacent_sinks_share_one_result_channel_chain() {
         );
         req.set_flags(482);
         let (store, range) = fixture_storage(&req, &rows);
-        for tasks in [1, 4] {
-            let (result, routes) = submit_tasks(&req, &store, &range, None, None, true, tasks);
-            let (reply, next) = result.unwrap();
-            assert!(next.is_none());
-            assert!(!reply.has_error(), "{:?}", reply.get_error());
-            assert_eq!(reply.get_warning_count(), 0);
-            assert_eq!(decode(&reply, width as usize), expected, "{routes:?}");
-            assert_eq!(routes.len(), summaries.len() + 1);
-            let root = format!("dag/{}", summaries.len());
-            for (slot, route) in routes.iter().enumerate().skip(1) {
-                assert_eq!(route["engine"], "tiforth", "{routes:?}");
-                assert_eq!(route["plan_id"], format!("dag/{slot}"));
-                assert_eq!(route.get("folded_into").unwrap_or(&route["plan_id"]), &root);
-            }
-            let counts: Vec<_> = reply
-                .get_execution_summaries()
-                .iter()
-                .skip(1)
-                .map(|s| s.get_num_produced_rows())
-                .collect();
-            assert_eq!(counts, summaries, "{routes:?}");
+        let (result, routes) = submit_page(&req, &store, &range, None, None, true);
+        let (reply, next) = result.unwrap();
+        assert!(next.is_none());
+        assert!(!reply.has_error(), "{:?}", reply.get_error());
+        assert_eq!(reply.get_warning_count(), 0);
+        assert_eq!(decode(&reply, width as usize), expected, "{routes:?}");
+        assert_eq!(routes.len(), summaries.len() + 1);
+        let root = format!("dag/{}", summaries.len());
+        for (slot, route) in routes.iter().enumerate().skip(1) {
+            assert_eq!(route["engine"], "tiforth", "{routes:?}");
+            assert_eq!(route["plan_id"], format!("dag/{slot}"));
+            assert_eq!(route.get("folded_into").unwrap_or(&route["plan_id"]), &root);
         }
+        let counts: Vec<_> = reply
+            .get_execution_summaries()
+            .iter()
+            .skip(1)
+            .map(|s| s.get_num_produced_rows())
+            .collect();
+        assert_eq!(counts, summaries, "{routes:?}");
     }
 }

@@ -222,7 +222,6 @@ fn routes_use_summary_slots_and_count_only_successful_opens() {
                 TiforthOptions {
                     quota: enabled.then(|| Arc::new(MemoryQuota::new(64 << 20)).into()),
                     capture: Some(capture.clone()),
-                    ..TiforthOptions::default()
                 },
             )
         };
@@ -302,7 +301,6 @@ fn proto2_defaults_bind_null_and_reject_unspecified_like_native() {
             TiforthOptions {
                 quota: enabled.then(|| Arc::new(MemoryQuota::new(64 << 20)).into()),
                 capture: Some(capture.clone()),
-                ..TiforthOptions::default()
             },
         )
         .and_then(|mut runner| block_on(runner.handle_request()).map(|(response, _)| response))

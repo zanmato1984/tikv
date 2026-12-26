@@ -332,7 +332,6 @@ impl Case {
         let sites = crate::tiforth_count_test::observe_first_page(quota);
         let options = TiforthOptions {
             quota: enabled.then(|| quota.clone().into()),
-            task_count: crate::runner::harness_task_count(),
             ..TiforthOptions::default()
         };
         let submitted = json_datum(&Datum::Bytes(request.write_to_bytes().unwrap()));

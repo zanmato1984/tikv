@@ -23,10 +23,6 @@ use tiforth_pipeline::{
 
 use crate::tiforth_run::{RunError, Types};
 
-/// The most tasks a fragment compiles with
-/// (`server.end-point-tiforth-task-count`).
-pub(crate) const MAX_TASKS: usize = 16;
-
 #[cfg(all(test, feature = "testexport"))]
 type Output = Result<OpOutput<Batch>, RunError>;
 

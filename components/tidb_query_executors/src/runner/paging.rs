@@ -34,7 +34,6 @@ fn build(
         Arc::new(QuotaLimiter::default()),
         TiforthOptions {
             quota: quota.map(Into::into),
-            task_count: NonZeroUsize::new(4).unwrap(),
             ..TiforthOptions::default()
         },
     )
@@ -765,7 +764,6 @@ fn sparse_selection_and_projection_forward_byte_key_and_stream_boundaries() {
                         Arc::new(QuotaLimiter::default()),
                         TiforthOptions {
                             quota: enabled.then(|| quota.clone().into()),
-                            task_count: NonZeroUsize::new(4).unwrap(),
                             capture: Some(capture.clone()),
                         },
                     )
@@ -1108,63 +1106,60 @@ fn stream_callbacks_share_the_limit_and_byte_budget_does_not_split_it() {
     let input: Vec<_> = (0..100).map(|i| vec![Datum::I64(i)]).collect();
     let (store, range) = fixture_storage(&request, &input);
     let expected: Vec<_> = (0..75).map(|i| json!([i])).collect();
-    for tasks in [1, 4] {
-        for streaming in [false, true] {
-            let run = |enabled: bool| {
-                let watch = observe(id);
-                let quota = Arc::new(MemoryQuota::new(64 << 20));
-                let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
-                    request.clone(),
-                    vec![range.clone()],
-                    store.clone(),
-                    StubAccessor::none(),
-                    Deadline::from_now(Duration::from_secs(300)),
-                    32,
-                    streaming,
-                    None,
-                    None,
-                    (!streaming).then_some(1),
-                    Arc::new(QuotaLimiter::default()),
-                    TiforthOptions {
-                        quota: enabled.then(|| quota.clone().into()),
-                        task_count: NonZeroUsize::new(tasks).unwrap(),
-                        ..TiforthOptions::default()
-                    },
-                )
-                .unwrap();
-                let mut delivered = Vec::new();
-                if streaming {
-                    let mut rows = vec![];
-                    for stop in [32, 64, 75] {
-                        let (packet, done) = block_on(runner.handle_streaming_request()).unwrap();
-                        let (response, scanned) = packet.unwrap();
-                        assert_eq!(done, stop == 75);
-                        assert_eq!(response.get_warning_count(), 0);
-                        let mut page = SelectResponse::default();
-                        page.mut_chunks()
-                            .push(protobuf::parse_from_bytes(response.get_data()).unwrap());
-                        rows.extend(decode(&page, 1));
-                        assert_eq!(rows.len(), stop);
-                        delivered.push((scanned, response.get_output_counts().to_vec()));
-                    }
-                    assert_eq!(rows, expected);
-                } else {
-                    let (packet, next) = block_on(runner.handle_request()).unwrap();
-                    assert!(next.is_none());
-                    assert_eq!(decode(&packet, 1), expected);
+    for streaming in [false, true] {
+        let run = |enabled: bool| {
+            let watch = observe(id);
+            let quota = Arc::new(MemoryQuota::new(64 << 20));
+            let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
+                request.clone(),
+                vec![range.clone()],
+                store.clone(),
+                StubAccessor::none(),
+                Deadline::from_now(Duration::from_secs(300)),
+                32,
+                streaming,
+                None,
+                None,
+                (!streaming).then_some(1),
+                Arc::new(QuotaLimiter::default()),
+                TiforthOptions {
+                    quota: enabled.then(|| quota.clone().into()),
+                    ..TiforthOptions::default()
+                },
+            )
+            .unwrap();
+            let mut delivered = Vec::new();
+            if streaming {
+                let mut rows = vec![];
+                for stop in [32, 64, 75] {
+                    let (packet, done) = block_on(runner.handle_streaming_request()).unwrap();
+                    let (response, scanned) = packet.unwrap();
+                    assert_eq!(done, stop == 75);
+                    assert_eq!(response.get_warning_count(), 0);
+                    let mut page = SelectResponse::default();
+                    page.mut_chunks()
+                        .push(protobuf::parse_from_bytes(response.get_data()).unwrap());
+                    rows.extend(decode(&page, 1));
+                    assert_eq!(rows.len(), stop);
+                    delivered.push((scanned, response.get_output_counts().to_vec()));
                 }
-                drop(runner);
-                assert_eq!(quota.in_use(), 0);
-                let trace = watch.trace.lock().unwrap();
-                assert_eq!(trace.native, usize::from(!enabled));
-                assert_eq!(trace.opens.len(), usize::from(enabled));
-                if enabled {
-                    assert_eq!(trace.finishes, 1);
-                }
-                delivered
-            };
-            assert_eq!(run(true), run(false));
-        }
+                assert_eq!(rows, expected);
+            } else {
+                let (packet, next) = block_on(runner.handle_request()).unwrap();
+                assert!(next.is_none());
+                assert_eq!(decode(&packet, 1), expected);
+            }
+            drop(runner);
+            assert_eq!(quota.in_use(), 0);
+            let trace = watch.trace.lock().unwrap();
+            assert_eq!(trace.native, usize::from(!enabled));
+            assert_eq!(trace.opens.len(), usize::from(enabled));
+            if enabled {
+                assert_eq!(trace.finishes, 1);
+            }
+            delivered
+        };
+        assert_eq!(run(true), run(false));
     }
 }
 

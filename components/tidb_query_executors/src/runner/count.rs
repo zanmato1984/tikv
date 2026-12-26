@@ -418,7 +418,6 @@ fn native_grouped_count_preserves_each_equivalent_call_ordinal() {
             TiforthOptions {
                 quota: enabled.then(|| quota.clone().into()),
                 capture: Some(capture.clone()),
-                ..TiforthOptions::default()
             },
         );
         let (response, range) = block_on(runner.handle_request()).unwrap();

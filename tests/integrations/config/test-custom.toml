@@ -75,7 +75,6 @@ end-point-enable-batch-if-possible = true
 end-point-request-max-handle-duration = "12s"
 end-point-max-concurrency = 10
 end-point-enable-tiforth = false
-end-point-tiforth-task-count = 4
 end-point-tiforth-memory-quota = "320MB"
 end-point-max-bg-concurrency = 3
 end-point-perf-level = 5

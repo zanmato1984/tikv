@@ -351,7 +351,6 @@ fn run(shape: &Shape, tiforth: bool) -> Outcome {
         TiforthOptions {
             quota: tiforth.then(|| quota.clone().into()),
             capture: Some(capture.clone()),
-            task_count: NonZeroUsize::MIN,
         },
     );
     let constructed = ledger::take();

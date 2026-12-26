@@ -331,9 +331,6 @@
 
 ## One routing switch per endpoint. False selects native execution.
 # end-point-enable-tiforth = true
-## Number of TiForth tasks per coprocessor request (1 to 16). The tasks are
-## polled inline in the request's own future; a paged request uses one task.
-# end-point-tiforth-task-count = 1
 
 ## Maximum number of concurrently running background-limited Analyze tasks.
 ## Leave unset (or set to 0) to share the ordinary coprocessor semaphore.

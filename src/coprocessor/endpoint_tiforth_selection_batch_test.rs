@@ -340,7 +340,6 @@ fn tiforth_selection_batch_semantics_through_endpoint() {
                 let endpoint = Endpoint::<RocksEngine>::new(
                     &Config {
                         end_point_enable_tiforth: enabled,
-                        end_point_tiforth_task_count: tiforth_test_task_count(),
                         end_point_memory_quota: ReadableSize(64 << 20),
                         ..Config::default()
                     },

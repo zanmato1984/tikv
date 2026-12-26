@@ -97,7 +97,6 @@ fn run_ranges(
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
         quota: enabled.then(|| quota.clone().into()),
-        task_count: crate::runner::harness_task_count(),
         capture: capture.clone(),
     };
     // Each watch records real construction or adapter calls at this executor ID.

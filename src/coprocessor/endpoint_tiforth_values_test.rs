@@ -241,7 +241,6 @@ fn tiforth_decimal_json_through_endpoint() {
         Endpoint::<RocksEngine>::new(
             &Config {
                 end_point_enable_tiforth: enabled,
-                end_point_tiforth_task_count: tiforth_test_task_count(),
                 end_point_tiforth_memory_quota: ReadableSize(quota),
                 ..Config::default()
             },
@@ -770,7 +769,6 @@ fn tiforth_working_decimal_across_endpoint_projections() {
         Endpoint::<RocksEngine>::new(
             &Config {
                 end_point_enable_tiforth: enabled,
-                end_point_tiforth_task_count: tiforth_test_task_count(),
                 ..Config::default()
             },
             pool.handle(),
@@ -1484,7 +1482,6 @@ fn tiforth_type_representatives_through_endpoint() {
             let endpoint = Endpoint::<RocksEngine>::new(
                 &Config {
                     end_point_enable_tiforth: enabled,
-                    end_point_tiforth_task_count: tiforth_test_task_count(),
                     end_point_memory_quota: ReadableSize(64 << 20),
                     ..Config::default()
                 },

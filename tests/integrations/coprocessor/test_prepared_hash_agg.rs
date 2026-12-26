@@ -173,7 +173,6 @@ fn count_paging() -> Vec<Value> {
     let endpoints = [false, true].map(|enabled| {
         let config = Config {
             end_point_enable_tiforth: enabled,
-            end_point_tiforth_task_count: task_count(),
             ..Default::default()
         };
         let engine = tikv::storage::TestEngineBuilder::new().build().unwrap();
@@ -260,7 +259,6 @@ fn replay_pair(
             store,
             Config {
                 end_point_enable_tiforth: enabled,
-                end_point_tiforth_task_count: task_count(),
                 ..Default::default()
             },
         );
@@ -576,14 +574,4 @@ fn prepared_hash_agg_matches_native_endpoint() {
     );
     check_working_sums();
     eprintln!("TIKV_PREPARED_HASHAGG {}", json!(receipts));
-}
-
-/// The TiForth task count the host-parity harness replays with
-/// (`TIFORTH_TIKV_TASK_COUNT`, default 1).
-fn task_count() -> usize {
-    std::env::var("TIFORTH_TIKV_TASK_COUNT").map_or(1, |count| {
-        count
-            .parse()
-            .unwrap_or_else(|_| panic!("invalid TIFORTH_TIKV_TASK_COUNT {count:?}"))
-    })
 }

@@ -58,10 +58,6 @@ struct IntermediateOutputChannel {
     schema: Vec<FieldType>,
 }
 
-/// The most TiForth tasks one request compiles its pipelines with. All of
-/// them are polled inline in the request's own future.
-pub const MAX_TIFORTH_TASKS: usize = crate::tiforth_stream::MAX_TASKS;
-
 pub(crate) mod routes;
 #[cfg(any(test, feature = "testexport"))]
 pub use routes::{BoundaryReceipt, RouteCapture};
@@ -78,43 +74,13 @@ use crate::{
 };
 
 /// One endpoint decision for the entire request, including nested operators.
+#[derive(Default)]
 pub struct TiforthOptions {
     /// The shared operator quota when enabled. None selects native execution.
     pub quota: Option<OperatorQuota>,
     #[cfg(any(test, feature = "testexport"))]
     /// Request-local replay sink. Does not affect the routing decision.
     pub capture: Option<RouteCapture>,
-    /// `server.end-point-tiforth-task-count`. A paged request, an ordered
-    /// (stream) aggregation and a program that needs TiForth's ordered lane
-    /// use one task.
-    pub task_count: NonZeroUsize,
-}
-
-/// The task count the host-parity harness replays with: the environment
-/// variable `TIFORTH_TIKV_TASK_COUNT`, otherwise one task.
-#[cfg(all(test, feature = "testexport"))]
-pub(crate) fn harness_task_count() -> NonZeroUsize {
-    std::env::var("TIFORTH_TIKV_TASK_COUNT")
-        .ok()
-        .map(|count| {
-            count
-                .parse::<NonZeroUsize>()
-                .ok()
-                .filter(|count| count.get() <= MAX_TIFORTH_TASKS)
-                .unwrap_or_else(|| panic!("invalid TIFORTH_TIKV_TASK_COUNT {count:?}"))
-        })
-        .unwrap_or(NonZeroUsize::MIN)
-}
-
-impl Default for TiforthOptions {
-    fn default() -> Self {
-        Self {
-            quota: None,
-            #[cfg(any(test, feature = "testexport"))]
-            capture: None,
-            task_count: NonZeroUsize::MIN,
-        }
-    }
 }
 
 impl From<Option<Arc<MemoryQuota>>> for TiforthOptions {
@@ -407,7 +373,6 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
         memory.as_ref(),
         #[cfg(any(test, feature = "testexport"))]
         tiforth.capture,
-        tiforth.task_count,
         None,
         None,
         None,
@@ -426,7 +391,6 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
     is_scanned_range_aware: bool,
     operator_memory: Option<&OperatorMemory>,
     #[cfg(any(test, feature = "testexport"))] capture: Option<RouteCapture>,
-    task_count: NonZeroUsize,
     deadline: Option<Deadline>,
     dag_zone: Option<(&str, i64)>,
     // The response's output offsets, when the runner encodes the root's
@@ -485,10 +449,9 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
     let statement = statement.map(crate::tiforth_resolved::RequestStatement::new);
     let aggregate_quota = operator_memory;
     let expression_quota = operator_memory;
-    // A paged request resumes from the scanned range of the page it returns;
-    // it runs every TiForth pipeline on one task.
-    let paged = is_scanned_range_aware || config.paging_size.is_some_and(|size| size > 0);
-    let tasks = if paged { NonZeroUsize::MIN } else { task_count };
+    // The request's own future runs the pipelines, one page at a time, so
+    // more tasks would add nothing.
+    let tasks = NonZeroUsize::MIN;
     #[cfg(feature = "testexport")]
     let observed_stages =
         crate::tiforth_projection_test::native_selections::lookup(&executor_descriptors);
@@ -1308,7 +1271,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             operator_memory.as_ref(),
             #[cfg(any(test, feature = "testexport"))]
             tiforth.capture,
-            tiforth.task_count,
             Some(deadline),
             Some((req.get_time_zone_name(), req.get_time_zone_offset())),
             Some(req.get_output_offsets()),

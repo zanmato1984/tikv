@@ -83,7 +83,6 @@ fn mixed_fsp_after_time_projection() {
                 TiforthOptions {
                     quota: enabled.then(|| Arc::new(MemoryQuota::new(64 << 20)).into()),
                     capture: Some(capture.clone()),
-                    ..Default::default()
                 },
             );
             let (resp, _) = block_on(runner.handle_request()).unwrap();
@@ -169,7 +168,6 @@ fn datetime_string_warning_width() {
             TiforthOptions {
                 quota: Some(Arc::new(MemoryQuota::new(64 << 20)).into()),
                 capture: Some(capture.clone()),
-                ..Default::default()
             },
         );
         let (resp, _) = block_on(runner.handle_request()).unwrap();

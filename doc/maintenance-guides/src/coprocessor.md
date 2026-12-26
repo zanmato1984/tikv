@@ -30,7 +30,6 @@ nested operators. To compare with native execution, set
 This switch replaces the independent COUNT, Selection and Projection settings.
 Scans and index lookup remain host operations. TiForth stages share the
 endpoint's operator memory quota, independent of request admission.
-`server.end-point-tiforth-task-count` controls parallelism independently.
 
 When a non-partitioned TopN has a limit larger than this page's row
 budget, the DAG builder keeps only the summary wrapper in both arms.

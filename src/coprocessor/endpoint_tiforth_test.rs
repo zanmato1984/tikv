@@ -104,7 +104,6 @@ fn tiforth_resolved_calls_through_endpoint() {
             }
             let config = Config {
                 end_point_enable_tiforth: enabled,
-                end_point_tiforth_task_count: tiforth_test_task_count(),
                 ..Config::default()
             };
             let sql = spec["sql_case"].as_str().unwrap_or(id);
