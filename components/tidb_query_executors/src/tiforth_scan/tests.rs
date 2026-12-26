@@ -243,7 +243,7 @@ fn same_selected(name: &str, target: &ScanTarget, cells: &[Cell], config: &Arc<E
     let data_type = decoder.field.data_type();
     let n = cells.len();
     let page = || {
-        let mut ctx = EvalContext::new(config.clone());
+        let ctx = EvalContext::new(config.clone());
         let (handle, mut sink) = sink_of(target.clone(), memory());
         stage(&mut sink, n, cells).unwrap();
         sink.publish(n);

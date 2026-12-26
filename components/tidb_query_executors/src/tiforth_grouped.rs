@@ -80,11 +80,16 @@ impl Arguments {
     }
 }
 
+/// The type native TiKV gives a COUNT.
 fn count_field() -> FieldType {
     FieldTypeBuilder::new()
         .tp(FieldTypeTp::LongLong)
         .flag(FieldTypeFlag::UNSIGNED)
         .build()
+}
+
+fn signed_bigint(field: &FieldType) -> bool {
+    field.as_accessor().tp() == FieldTypeTp::LongLong && !field.as_accessor().is_unsigned()
 }
 
 fn field(expr: &Expr, native: &[FieldType]) -> Result<FieldType> {
@@ -323,7 +328,9 @@ fn descriptor(
             column,
         });
         fields.push(match def.get_tp() {
-            ExprType::Count => count_field(),
+            // Go declares COUNT as signed BIGINT. A stage above has to read it
+            // so: `COUNT(*) + 1` over an unsigned COUNT is unsigned.
+            ExprType::Count if !signed_bigint(def.get_field_type()) => count_field(),
             _ => def.get_field_type().clone(),
         });
     }
