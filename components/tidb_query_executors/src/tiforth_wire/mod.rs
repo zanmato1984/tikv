@@ -166,6 +166,8 @@ impl ArrowOutput {
     pub(crate) fn push_selected(&mut self, batch: tiforth_types::Batch) {
         use tiforth_types::RecordBatchRows;
         let (page, rows) = batch.into_parts();
+        // The scan offers no constant column, so the dense part is the page.
+        let page = page.dense_part().clone();
         match rows {
             RecordBatchRows::All => self.push(page),
             RecordBatchRows::Slice { offset, len } => self.push(Arc::new(page.slice(offset, len))),
