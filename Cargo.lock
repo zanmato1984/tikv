@@ -8707,7 +8707,6 @@ name = "tiforth-pipeline"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
- "arrow-data",
  "arrow-schema",
  "broken-pipeline",
  "tiforth-types",
