@@ -77,6 +77,9 @@ pub(crate) struct Source {
     ready: Vec<Option<ArrayRef>>,
     /// The host's own error, which a pipe cannot carry.
     failure: Option<Error>,
+    /// What the programs report. No program runs while a stage reads columns,
+    /// so one lock guards both.
+    pub(super) conditions: Conditions,
     #[cfg(any(test, feature = "testexport"))]
     input_page: Option<crate::runner::routes::boundary::InputPage>,
 }
@@ -87,6 +90,7 @@ impl Source {
         inputs: Vec<InputColumn>,
         fields: SchemaRef,
         memory: HostMemory,
+        conditions: Conditions,
     ) -> Self {
         Self {
             reader,
@@ -101,6 +105,7 @@ impl Source {
             direct: None,
             part: 0..0,
             failure: None,
+            conditions,
             #[cfg(any(test, feature = "testexport"))]
             input_page: None,
         }
@@ -331,7 +336,6 @@ impl Counter {
 /// when it was bound, and so does each part of a breaker's input.
 pub(crate) struct Shared {
     source: Mutex<Source>,
-    conditions: Mutex<Conditions>,
     counters: Vec<Counter>,
     #[cfg(feature = "testexport")]
     pub(super) watch: super::watch::Watch,
@@ -340,13 +344,11 @@ pub(crate) struct Shared {
 impl Shared {
     pub(super) fn new(
         source: Source,
-        conditions: Conditions,
         counters: Vec<Counter>,
         #[cfg(feature = "testexport")] watch: super::watch::Watch,
     ) -> Self {
         Self {
             source: Mutex::new(source),
-            conditions: Mutex::new(conditions),
             counters,
             #[cfg(feature = "testexport")]
             watch,
@@ -355,10 +357,6 @@ impl Shared {
 
     pub(crate) fn source(&self) -> std::sync::MutexGuard<'_, Source> {
         self.source.lock().unwrap()
-    }
-
-    pub(super) fn conditions(&self) -> &Mutex<Conditions> {
-        &self.conditions
     }
 
     /// `rows` rows reach `stage`.
@@ -402,8 +400,9 @@ impl Shared {
     /// Move the warnings reported so far to `warnings`: those of reading the
     /// scan page come first.
     pub(super) fn take_warnings(&self, warnings: &mut EvalWarnings) {
-        self.source().reader.take_warnings(warnings);
-        self.conditions.lock().unwrap().take_warnings(warnings);
+        let mut source = self.source();
+        source.reader.take_warnings(warnings);
+        source.conditions.take_warnings(warnings);
     }
 
     /// The error of reading the scan page, which a pipe cannot carry.
@@ -413,7 +412,7 @@ impl Shared {
 
     /// The SQL error behind the one a pipe returned.
     pub(super) fn take_condition(&self) -> Option<Error> {
-        self.conditions.lock().unwrap().take_error()
+        self.source().conditions.take_error()
     }
 
     /// Like [`Self::take_warnings`], and take the error that ended the
