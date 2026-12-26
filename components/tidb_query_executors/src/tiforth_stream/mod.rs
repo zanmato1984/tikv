@@ -17,7 +17,7 @@ use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext};
 #[cfg(all(test, feature = "testexport"))]
 use tiforth_pipeline::types::Page;
 use tiforth_pipeline::{
-    push::{PushRun, Turn},
+    push::{PushError, PushRun, Turn},
     types::Batch,
 };
 
@@ -72,10 +72,14 @@ impl Fragment {
     ) -> Result<(), RunError> {
         self.0.push(page, last)?;
         // The caller checks the request's deadline before every scan page.
-        while let Turn::Output(page) = self.0.turn(|| Ok(true))? {
-            pages.push(page);
+        loop {
+            match self.0.turn(|| Ok(true))? {
+                Turn::Output(page) => pages.push(page),
+                // No operator TiKV runs starts work outside the run.
+                Turn::Waiting => return Err(PushError::Stuck.into()),
+                Turn::Yielded | Turn::NeedsInput | Turn::Finished => return Ok(()),
+            }
         }
-        Ok(())
     }
 
     #[cfg(all(test, feature = "testexport"))]
