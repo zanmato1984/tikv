@@ -27,7 +27,6 @@ It is a read-heavy hot path and directly impacts query latency.
 The endpoint uses TiForth by default for eligible DAG operators, including
 nested operators. To compare with native execution, set
 `server.end-point-enable-tiforth = false` before constructing the endpoint.
-This switch replaces the independent COUNT, Selection and Projection settings.
 Scans and index lookup remain host operations. TiForth stages share the
 endpoint's operator memory quota, independent of request admission.
 

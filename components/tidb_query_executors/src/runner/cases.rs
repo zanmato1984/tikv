@@ -27,8 +27,7 @@ pub(super) fn trace_detail(t: &Trace) -> Value {
     json!({"selection_fragments": t.selection_fragments, "ordered_inputs": t.ordered_inputs})
 }
 
-// An arithmetic parent over a delegated child: the resolved-expression binder
-// delegates it too (the relational revision kept it native before #52).
+// An arithmetic parent over a delegated child is delegated too.
 fn assert_delegated_computed_parent(pair: &Value, child_operator: &str) {
     let id = &pair["id"];
     let off = &pair["off"];
@@ -44,7 +43,7 @@ fn assert_delegated_computed_parent(pair: &Value, child_operator: &str) {
         assert_eq!(result["route"], parent, "{id}/{mode}: arithmetic parent");
         assert_eq!(
             result["witness"]["bind_attempts"],
-            // The catalog binder declines; the resolved binder binds.
+            // One for the call and one for the stage.
             if enabled { 2 } else { 0 },
             "{id}/{mode}: binds of the arithmetic parent"
         );

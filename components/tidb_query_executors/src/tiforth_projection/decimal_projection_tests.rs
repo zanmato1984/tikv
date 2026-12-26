@@ -1197,11 +1197,11 @@ fn product_decimal_ifnull_keeps_working_product_words() {
     assert_eq!(decimals(&expected, 0)[4], None);
 }
 
-/// K32 tracks the existing shared signature restriction. A DECIMAL(1,0)
-/// literal and a DECIMAL(65,30) product lack a common IFNULL signature.
-/// Keep the exact catalog diagnostic distinct from a product rejection.
+/// A DECIMAL(1,0) literal and a DECIMAL(65,30) product lack a common IFNULL
+/// signature. Keep the exact catalog diagnostic distinct from a product
+/// rejection.
 #[test]
-fn k32_reports_ifnull_decimal_signature_mismatch() {
+fn ifnull_reports_a_decimal_signature_mismatch() {
     let config = Arc::new(EvalConfig::new());
     let input_field = decimal(65, 30);
     let fields = vec![input_field.clone(); 2];

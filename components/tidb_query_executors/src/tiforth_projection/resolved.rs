@@ -1640,8 +1640,8 @@ fn invalid_temporal_precision(f: &FieldType) -> bool {
 /// `bound`, when the slot's FieldType declares `declared`. `Ok(None)`: as
 /// declared. `Ok(Some(BOOLEAN))`: a BOOLEAN result in a BIGINT slot, read as
 /// BOOLEAN. An Int64 word under a BIGINT UNSIGNED declaration is
-/// reinterpreted as read (`tiforth_stream::linear::result::column`). Every
-/// other difference is a bind error.
+/// reinterpreted as read (`column` in `tiforth_stream/linear/pipes.rs`).
+/// Every other difference is a bind error.
 fn upstream_import(
     slot: usize,
     declared: (SqlType, bool),

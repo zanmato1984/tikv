@@ -1,9 +1,8 @@
-// TiForth Selection with batch semantics (#refine:#76): the typed Selection
+// TiForth Selection with batch semantics (#refine:#76): the Selection
 // evaluates each predicate over the page's surviving rows before the next
-// predicate (`SelectionPipe::with_predicate_major_batch`), as native
-// BatchSelectionExecutor does. Each request runs through the real unary
-// endpoint with the TiForth Selection switch off and on, over 100 rows so the
-// scan delivers more than one page.
+// predicate, as native BatchSelectionExecutor does. Each request runs through
+// the real unary endpoint with the TiForth Selection switch off and on, over
+// 100 rows so the scan delivers more than one page.
 //
 // Subjects, over BIGINT `x` and VARCHAR(16) utf8mb4_bin `s`, `t` with the
 // field types Go 455ad14a plans:
@@ -18,9 +17,8 @@
 //                  late_overflow under LIMIT 10: the first scan page (32
 //                  rows, natively and with TiForth) satisfies the LIMIT with
 //                  scattered survivors, so neither side reads row 40. This
-//                  pins that compacting a page's survivors
-//                  (`with_compacted_survivors`) evaluates no row beyond the
-//                  native batch boundary.
+//                  pins that compacting a page's survivors evaluates no
+//                  row beyond the native batch boundary.
 //
 // Expected, per request and both flag sets (strict and TRUNCATE_AS_WARNING):
 // off routes native; on opens TiForth once with no native Selection, and

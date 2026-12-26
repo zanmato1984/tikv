@@ -1,34 +1,26 @@
 # TiForth adapter for TiKV
 
-This branch is upstream TiKV `33aa721d01822e97d31b4fe409abd4d70850bff1` plus one
-commit that holds the whole TiForth host adapter as ordinary source. TiForth
+This branch is upstream TiKV `33aa721d01822e97d31b4fe409abd4d70850bff1` plus
+the TiForth host adapter as ordinary source. TiForth
 (<https://github.com/zanmato1984/tiforth>) pins this branch's commit in
 `tests/host-parity/pins.json` (entry `tikv`) and runs its TiKV host tests
-against it with `experiments/host-parity/host-tests/tikv/fork.py` and
-`run.sh`.
+against it with `tests/host-parity/host-tests/tikv/fork.py` and `run.sh`.
 
-Until TiForth Raft #refine:#33 S5 the same code was produced at prepare time
-by TiForth's `experiments/host-parity/host-tests/tikv/prepare.sh` on a private
-TiKV revision: about 50 patch files, 7 Python rewriters and about 30 copied
-`.rs` files, applied to two separate disposable trees (the `relational` and
-`locate` suites). This commit is the union of the two prepared trees.
+## Modules
 
-## One adapter
+In `components/tidb_query_executors/src`:
 
-Both host suites (relational and LOCATE) run the same adapter modules in
-`components/tidb_query_executors/src`, in one build. Until TiForth Raft
-#refine:#52 the LOCATE suite kept its own revision of the conflicting modules
-behind a Cargo feature; #52 merged the two revisions:
-
-- `tiforth_selection` routes ordered integer comparisons through its
-  integer plan and every other resolved predicate through `typed`;
-- `tiforth_projection` holds the catalog binder and the resolved-expression
-  binder;
+- `runner.rs` offers the executors of a DAG to TiForth and `runner/routes.rs`
+  records where each one ran;
+- `tiforth_scan` and `tiforth_direct` decode the scan columns that TiForth
+  reads into Arrow;
+- `tiforth_projection` binds resolved expressions;
 - `tiforth_grouped` holds the aggregations and TopN;
-- `tiforth_stream` holds the driver;
-- `runner/host_parity.rs` holds both suites' cases (`runner/locate*.rs` for
-  the LOCATE suite). The Endpoint tests (`src/coprocessor/endpoint_tiforth_*_test.rs`)
-  build with `testexport`.
+- `tiforth_stream` builds and drives a fragment;
+- `tiforth_wire` encodes its result pages;
+- `runner/host_parity.rs` holds the host suites' cases (`runner/locate*.rs`
+  for the LOCATE suite). The Endpoint tests
+  (`src/coprocessor/endpoint_tiforth_*_test.rs`) build with `testexport`.
 
 ## Linking TiForth and tipb
 
@@ -54,9 +46,9 @@ The toolchain is `rust-toolchain.toml`.
 
 | Tests | Cargo arguments |
 | --- | --- |
-| Adapter and both suites | `-p tidb_query_executors --features testexport` |
-| Prepared HashAgg and simple aggregation | `-p tests --test integrations` |
+| Adapter and host suites | `-p tidb_query_executors --features testexport` |
+| HashAgg through the endpoint | `-p tests --test integrations` |
 | Endpoint | `-p tikv --lib --no-default-features --features failpoints,testexport` |
 
 The runners, fixtures and comparators stay in TiForth under
-`experiments/host-parity/host-tests/tikv`.
+`tests/host-parity/host-tests/tikv`.
