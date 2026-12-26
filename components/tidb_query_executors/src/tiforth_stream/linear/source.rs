@@ -17,7 +17,7 @@ use tiforth_operator::{
 use tiforth_types::ErrorCode;
 
 use super::*;
-use crate::tiforth_projection::resolved::Conditions;
+use crate::tiforth_projection::resolved::{Conditions, InputColumn};
 
 /// Positions of selected rows in a scan page.
 const ROWS: SiteId = SiteId::host(0x4b04);
@@ -58,7 +58,7 @@ fn native_rows(logical: Vec<usize>, memory: &HostMemory) -> Result<(Vec<usize>, 
 pub(crate) struct Source {
     reader: SourceColumns,
     /// The scan slot and the Arrow field of each column the stages read.
-    slots: Vec<usize>,
+    inputs: Vec<InputColumn>,
     fields: SchemaRef,
     memory: HostMemory,
     /// The pipes get pages without columns.
@@ -84,14 +84,14 @@ pub(crate) struct Source {
 impl Source {
     pub(super) fn new(
         reader: SourceColumns,
-        slots: Vec<usize>,
+        inputs: Vec<InputColumn>,
         fields: SchemaRef,
         memory: HostMemory,
     ) -> Self {
         Self {
             reader,
-            ready: vec![None; slots.len()],
-            slots,
+            ready: vec![None; inputs.len()],
+            inputs,
             fields,
             memory,
             empty: Arc::new(Schema::empty()),
@@ -167,7 +167,7 @@ impl Source {
     ) -> Result<()> {
         let Self {
             reader,
-            slots,
+            inputs,
             fields,
             memory,
             physical,
@@ -207,7 +207,7 @@ impl Source {
                 });
                 continue;
             }
-            let slot = slots[column];
+            let slot = inputs[column].slot;
             #[cfg(any(test, feature = "testexport"))]
             let _interval = input_page
                 .as_mut()
@@ -268,11 +268,12 @@ impl Source {
         rows: &RecordBatchRows,
         delivered: Option<&[usize]>,
     ) -> Result<()> {
-        for ((array, field), slot) in self.ready.iter().zip(self.fields.fields()).zip(&self.slots) {
+        let columns = self.fields.fields().iter().zip(&self.inputs);
+        for (array, (field, input)) in self.ready.iter().zip(columns) {
             let Some(array) = array else { continue };
             if field.is_nullable()
                 || array.null_count() == 0
-                || delivered.is_some_and(|delivered| !delivered.contains(slot))
+                || delivered.is_some_and(|delivered| !delivered.contains(&input.slot))
             {
                 continue;
             }
@@ -308,6 +309,21 @@ pub(crate) struct Charge {
     pub(crate) after: bool,
 }
 
+/// What a stage charges, and the rows it handed on in this `next_batch`.
+pub(super) struct Counter {
+    charge: Option<Charge>,
+    rows: AtomicUsize,
+}
+
+impl Counter {
+    pub(super) fn new(charge: Option<Charge>) -> Self {
+        Self {
+            charge,
+            rows: AtomicUsize::new(0),
+        }
+    }
+}
+
 /// What the pipes of a fragment share with the executor that runs them.
 ///
 /// The rows are counted by stage. Stage 0 is the scan page. Each condition,
@@ -316,9 +332,7 @@ pub(crate) struct Charge {
 pub(crate) struct Shared {
     source: Mutex<Source>,
     conditions: Mutex<Conditions>,
-    /// The rows each stage handed on in this `next_batch`.
-    rows: Box<[AtomicUsize]>,
-    charges: Box<[Option<Charge>]>,
+    counters: Vec<Counter>,
     #[cfg(feature = "testexport")]
     pub(super) watch: super::watch::Watch,
 }
@@ -327,14 +341,13 @@ impl Shared {
     pub(super) fn new(
         source: Source,
         conditions: Conditions,
-        charges: Vec<Option<Charge>>,
+        counters: Vec<Counter>,
         #[cfg(feature = "testexport")] watch: super::watch::Watch,
     ) -> Self {
         Self {
             source: Mutex::new(source),
             conditions: Mutex::new(conditions),
-            rows: charges.iter().map(|_| AtomicUsize::new(0)).collect(),
-            charges: charges.into(),
+            counters,
             #[cfg(feature = "testexport")]
             watch,
         }
@@ -358,49 +371,32 @@ impl Shared {
     /// `stage` hands on `rows` rows.
     pub(super) fn leave(&self, stage: usize, rows: usize) {
         self.charge(stage, rows, true);
-        self.rows[stage].fetch_add(rows, Ordering::Relaxed);
+        self.counters[stage].rows.fetch_add(rows, Ordering::Relaxed);
         #[cfg(feature = "testexport")]
         self.watch.leave(stage, rows);
     }
 
     fn charge(&self, stage: usize, rows: usize, after: bool) {
-        if let Some(charge) = self.charges[stage].filter(|charge| charge.after == after) {
+        let charge = self.counters[stage].charge;
+        if let Some(charge) = charge.filter(|charge| charge.after == after) {
             record_executor_work(charge.name, charge.per_row.saturating_mul(rows as u64));
         }
     }
 
     /// The rows `stage` handed on in this `next_batch`.
     pub(crate) fn rows(&self, stage: usize) -> usize {
-        self.rows[stage].load(Ordering::Relaxed)
+        self.counters[stage].rows.load(Ordering::Relaxed)
     }
 
     /// Count `rows` for a stage that is no pipe's.
     pub(super) fn set_rows(&self, stage: usize, rows: usize) {
-        self.rows[stage].store(rows, Ordering::Relaxed);
+        self.counters[stage].rows.store(rows, Ordering::Relaxed);
     }
 
     pub(super) fn reset_rows(&self) {
-        for rows in &self.rows {
-            rows.store(0, Ordering::Relaxed);
+        for counter in &self.counters {
+            counter.rows.store(0, Ordering::Relaxed);
         }
-    }
-
-    /// Append `columns` of the scan page to `into`; see [`Source::read`]. The
-    /// executor replaces the error by the host's own.
-    pub(super) fn read(
-        &self,
-        batch: &Batch,
-        columns: Range<usize>,
-        selected_only: bool,
-        into: &mut Vec<ArrayRef>,
-    ) -> std::result::Result<(), ArrowError> {
-        let mut source = self.source();
-        source
-            .read(batch.rows(), columns, selected_only, into)
-            .map_err(|error| {
-                source.failure = Some(error);
-                invalid("failed to import source column")
-            })
     }
 
     /// Move the warnings reported so far to `warnings`: those of reading the
@@ -429,13 +425,10 @@ impl Shared {
     }
 }
 
-/// The host of one program, whose stages are `first` and those after it.
-pub(super) struct Host {
-    pub(super) shared: Arc<Shared>,
-    pub(super) first: usize,
-}
-
-impl RowHost for Host {
+/// The host of every program, each of which has its own range of the stages.
+impl RowHost for Shared {
+    /// See [`Source::read`]. The executor replaces the error by the host's
+    /// own.
     fn read(&self, read: ColumnRead<'_>) -> std::result::Result<(), ArrowError> {
         let ColumnRead {
             batch,
@@ -443,27 +436,29 @@ impl RowHost for Host {
             selected_only,
             into,
         } = read;
+        let mut source = self.source();
         #[cfg(feature = "testexport")]
-        let (before, fields) = (
-            into.len(),
-            self.shared.source().fields.fields()[columns.clone()].to_vec(),
-        );
-        self.shared.read(batch, columns, selected_only, into)?;
+        let (before, fields) = (into.len(), source.fields.fields()[columns.clone()].to_vec());
+        if let Err(error) = source.read(batch.rows(), columns, selected_only, into) {
+            source.failure = Some(error);
+            return Err(invalid("failed to import source column"));
+        }
+        drop(source);
         #[cfg(feature = "testexport")]
-        self.shared.watch.read(batch, &fields, &into[before..]);
+        self.watch.read(batch, &fields, &into[before..]);
         Ok(())
     }
 
     fn before(&self, stage: usize, rows: usize) {
-        self.shared.enter(self.first + stage, rows);
+        self.enter(stage, rows);
     }
 
     fn after(&self, stage: usize, rows: usize) {
-        self.shared.leave(self.first + stage, rows);
+        self.leave(stage, rows);
     }
 
     #[cfg(feature = "testexport")]
     fn raises(&self, stage: usize) {
-        self.shared.watch.run(self.first + stage);
+        self.watch.run(stage);
     }
 }

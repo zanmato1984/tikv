@@ -120,6 +120,20 @@ pub(crate) fn duration(nanos: i64, fsp: u8) -> Result<NativeDuration> {
     Ok(NativeDuration::from_nanos(nanos, fsp as i8)?)
 }
 
+/// Check the rows a host receives of `page` against `fields`, which declare
+/// its columns: none may hold a NULL under NOT NULL.
+pub(crate) fn check_received(
+    fields: &[FieldType],
+    page: &RecordBatch,
+    rows: impl IntoIterator<Item = usize>,
+) -> Result<()> {
+    if page.num_columns() != fields.len() {
+        return Err(diagnostic("unexpected result column count"));
+    }
+    let not_null = |slot: usize| !crate::tiforth_field::wire(&fields[slot]).declared_nullable();
+    tiforth_types::check_not_null_at(not_null, page, rows).map_err(diagnostic)
+}
+
 pub(crate) fn output_columns(
     page: &RecordBatch,
     result: &[FieldType],

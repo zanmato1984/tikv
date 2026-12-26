@@ -3,16 +3,19 @@
 //! The executor of a fragment without a breaker: each scan page gives the
 //! host one batch.
 use super::*;
-use crate::{tiforth_grouped::append, tiforth_projection::output_columns, tiforth_run::failure};
+use crate::{
+    tiforth_grouped::append,
+    tiforth_projection::{check_received, output_columns},
+    tiforth_run::failure,
+};
 
 pub(crate) struct Stream<Src> {
     #[cfg(any(test, feature = "testexport"))]
     boundary: crate::runner::routes::boundary::Boundary,
     src: Src,
     fields: Arc<[FieldType]>,
-    /// What a Projection's pages are declared to hold. Without one the host
-    /// gets rows of the scan page.
-    declared: Option<SchemaRef>,
+    /// The host gets the pages of a Projection, not rows of the scan page.
+    projected: bool,
     /// The slots of the scan page it gets, if not all of them in order.
     aliases: Option<Vec<usize>>,
     direct: DirectColumns,
@@ -36,7 +39,7 @@ impl<Src: BatchExecutor> Stream<Src> {
         src: Src,
         compiled: Compiled,
         fields: Arc<[FieldType]>,
-        declared: Option<SchemaRef>,
+        projected: bool,
         aliases: Option<Vec<usize>>,
         direct: DirectColumns,
         _routes: &Routes,
@@ -46,8 +49,8 @@ impl<Src: BatchExecutor> Stream<Src> {
             boundary: _routes.boundary(compiled.root),
             src,
             fields,
-            aliases: aliases.filter(|_| declared.is_none()),
-            declared,
+            projected,
+            aliases,
             direct,
             memory: compiled.memory,
             fragment: Fragment::new(compiled.suffix, compiled.tasks),
@@ -59,16 +62,15 @@ impl<Src: BatchExecutor> Stream<Src> {
 
     fn emit(&mut self, batch: Batch, output: &mut Delivered) -> Result<()> {
         let rows = &mut output.rows;
-        let Some(declared) = &self.declared else {
+        if !self.projected {
             let source = self.stages.shared.source();
             source.check_receipt(batch.rows(), self.aliases.as_deref())?;
             rows.extend(source.positions(batch.rows()));
             return Ok(());
-        };
+        }
         let page = batch.page().whole().map_err(diagnostic)?;
         let delivered = (0..batch.len()).map(|at| index(batch.rows(), at));
-        tiforth_types::check_declared_at(declared, page, delivered)
-            .map_err(|e| diagnostic(format!("{e:?}")))?;
+        check_received(&self.fields, page, delivered)?;
         rows.extend(rows.len()..rows.len() + batch.len());
         if let Some(arrow) = &mut self.arrow {
             return arrow.push_selected(batch);
@@ -131,7 +133,7 @@ impl<Src: BatchExecutor> Stream<Src> {
         let discard = self.stages.satisfied();
         let last = !matches!(child.is_drained, Ok(BatchExecIsDrain::Remain));
         let direct = self.direct.take(child.physical_columns.rows_len())?;
-        if self.declared.is_some() && self.root {
+        if self.projected && self.root {
             self.arrow = Some(ArrowOutput::new(WriteBack::Projection));
         }
         self.stages.place(
@@ -143,7 +145,7 @@ impl<Src: BatchExecutor> Stream<Src> {
         let mut output = Delivered::default();
         let result = self.feed(last, &mut output);
         let (columns, mut direct) = self.stages.release();
-        if self.declared.is_none() {
+        if !self.projected {
             child.physical_columns = columns;
         }
         #[cfg(feature = "testexport")]
@@ -183,7 +185,7 @@ impl<Src: BatchExecutor> Stream<Src> {
             }
         }
         let mut rows = output.rows;
-        if self.declared.is_some() {
+        if self.projected {
             child.physical_columns = output.columns.unwrap_or_else(LazyBatchColumnVec::empty);
         } else if !self.root {
             self.direct.put(direct);
@@ -291,7 +293,7 @@ impl<Src: BatchExecutor> BatchExecutor for Stream<Src> {
     }
 
     fn route_arrow_output(&mut self) -> bool {
-        self.root = self.declared.is_some() || self.direct.route_root();
+        self.root = self.projected || self.direct.route_root();
         self.root
     }
 

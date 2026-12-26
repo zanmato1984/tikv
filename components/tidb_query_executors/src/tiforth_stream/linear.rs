@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use broken_pipeline::SharedSinkOp;
 use pipes::{Entry, LimitPipe, ProgramPipe, View};
 pub(crate) use source::Charge;
-use source::{Host, Shared, Source, index};
+use source::{Counter, Shared, Source, index};
 pub(crate) use stages::Stages;
 use stages::{Head, Node};
 pub(crate) use stream::Stream;
@@ -66,7 +66,7 @@ use crate::{
     interface::*,
     runner::routes::Routes,
     tiforth_direct::{DirectChain, DirectColumns, DirectPage},
-    tiforth_grouped::{BlockingExec, BlockingHead, count_field, host_output_schema},
+    tiforth_grouped::{BlockingExec, BlockingHead, count_field},
     tiforth_projection::{
         diagnostic,
         resolved::{
@@ -82,11 +82,22 @@ use crate::{
 #[derive(Default)]
 struct Segment {
     input: InputColumns,
+    /// The schema of `input`, once its first program is built.
+    schema: Option<SchemaRef>,
     /// The schema of the page, unless it is the scan's.
     page: Option<SchemaRef>,
     /// A Projection made the page: its fields say what each slot holds, which
     /// can be a BOOLEAN under a BIGINT declaration.
     projected: bool,
+}
+
+impl Segment {
+    /// The schema of the columns bound, which are all there will be.
+    fn schema(&mut self) -> SchemaRef {
+        let fields = &mut self.input.arrow;
+        let schema = || Arc::new(Schema::new(std::mem::take(fields)));
+        self.schema.get_or_insert_with(schema).clone()
+    }
 }
 
 /// What one pipe does. Later executors can extend the last one.
@@ -127,13 +138,6 @@ enum Output {
     },
 }
 
-/// The executor that runs the fragment.
-enum Producer {
-    /// Streaming pipes over the scan.
-    Scan,
-    Blocking(Box<BlockingHead>),
-}
-
 /// The adjacent DAG nodes bound so far.
 pub(crate) struct Builder {
     /// The columns of the scan, and those the last node hands on.
@@ -160,12 +164,13 @@ pub(crate) struct Builder {
     /// No row can leave the last node, whatever the scan returns.
     empty: bool,
     /// What each stage charges the request: see [`Shared`].
-    charges: Vec<Option<Charge>>,
+    counters: Vec<Counter>,
     #[cfg(feature = "testexport")]
     watched: Vec<Option<(Observer, Watched)>>,
     /// The breaker whose rows no pipe takes yet.
     uncounted: Option<usize>,
-    producer: Producer,
+    /// The first breaker. Without one the fragment streams over the scan.
+    producer: Option<BlockingHead>,
     head: Head,
 }
 
@@ -193,11 +198,11 @@ impl Builder {
             limits: Vec::new(),
             scan_limit: None,
             empty: false,
-            charges: vec![None],
+            counters: vec![Counter::new(None)],
             #[cfg(feature = "testexport")]
             watched: vec![None],
             uncounted: None,
-            producer: Producer::Scan,
+            producer: None,
             head: Head::default(),
         }
     }
@@ -295,10 +300,10 @@ impl Builder {
 
     /// A new stage. Stage 0 is the scan page.
     fn stage(&mut self, charge: Option<Charge>) -> usize {
-        self.charges.push(charge);
+        self.counters.push(Counter::new(charge));
         #[cfg(feature = "testexport")]
         self.watched.push(None);
-        self.charges.len() - 1
+        self.counters.len() - 1
     }
 
     fn node(&mut self, slot: usize, tp: ExecType, stage: usize, breaker: bool, _id: &str) {
@@ -325,7 +330,7 @@ impl Builder {
         if !open {
             self.steps.push(Step::Program(Program {
                 segment: self.segments.len() - 1,
-                first: self.charges.len(),
+                first: self.counters.len(),
                 entry: self.uncounted.take(),
                 predicates: Vec::new(),
                 output: Output::Rows,
@@ -351,7 +356,7 @@ impl Builder {
         let conditions = desc.get_conditions();
         if conditions.is_empty() {
             // As native does, it forwards its rows: it has no pipe.
-            let stage = self.charges.len() - 1;
+            let stage = self.counters.len() - 1;
             self.node(slot, ExecType::TypeSelection, stage, false, id);
             return Ok(Binding::Bound(()));
         }
@@ -382,7 +387,7 @@ impl Builder {
                 after: false,
             }));
         }
-        let last = self.charges.len() - 1;
+        let last = self.counters.len() - 1;
         #[cfg(feature = "testexport")]
         for at in 0..conditions.len() {
             let role = Watched::Condition {
@@ -458,9 +463,9 @@ impl Builder {
         self.fields = fields.into();
         self.aliases = None;
         self.segments.push(Segment {
-            input: InputColumns::default(),
             page: Some(page),
             projected,
+            ..Segment::default()
         });
     }
 
@@ -491,7 +496,7 @@ impl Builder {
             offsets.iter_mut().for_each(|slot| *slot = prior[*slot]);
         }
         self.aliases = Some(offsets);
-        let stage = self.charges.len() - 1;
+        let stage = self.counters.len() - 1;
         self.node(slot, ExecType::TypeProjection, stage, false, id);
     }
 
@@ -530,7 +535,7 @@ impl Builder {
     ) {
         let mut outputs = Vec::with_capacity(parts.len());
         if self.depth == 0 {
-            self.head.fed = self.charges.len() - 1;
+            self.head.fed = self.counters.len() - 1;
         }
         // The program comes first: its stages start at the next id.
         self.program();
@@ -586,7 +591,7 @@ impl Builder {
     ) {
         if self.depth == 0 {
             self.tasks = head.tasks;
-            self.producer = Producer::Blocking(Box::new(head));
+            self.producer = Some(head);
         }
         self.fields = fields;
         self.counts = counts;
@@ -599,30 +604,14 @@ impl Builder {
         self.depth += 1;
         self.uncounted = Some(stage);
         self.segments.push(Segment {
-            input: InputColumns::default(),
             page: Some(page),
-            projected: false,
+            ..Segment::default()
         });
     }
 
     /// A TopN that keeps no row.
     pub(crate) fn keeps_nothing(&mut self) {
         self.empty = true;
-    }
-
-    /// What the host receives of the last page: its declaration.
-    fn delivered(&self) -> Result<Option<SchemaRef>> {
-        let Some(page) = &self.segment().page else {
-            return Ok(None);
-        };
-        let fields = self.handed();
-        match &self.aliases {
-            None => host_output_schema(page, &fields),
-            Some(slots) => {
-                host_output_schema(&Arc::new(page.project(slots).map_err(diagnostic)?), &fields)
-            }
-        }
-        .map(Some)
     }
 
     /// Build the pipes.
@@ -640,7 +629,7 @@ impl Builder {
             limits,
             scan_limit,
             empty,
-            charges,
+            counters,
             #[cfg(feature = "testexport")]
             watched,
             uncounted,
@@ -651,20 +640,16 @@ impl Builder {
         for node in &nodes {
             routes.stream(node.slot(), node.tp, root);
         }
-        let schemas: Vec<SchemaRef> = segments
-            .iter_mut()
-            .map(|segment| Arc::new(Schema::new(std::mem::take(&mut segment.input.arrow))))
-            .collect();
-        let slots = segments[0].input.columns.iter().map(|c| c.slot).collect();
+        let scan = &mut segments[0];
         let shared = Arc::new(Shared::new(
             Source::new(
                 SourceColumns::new(native, config.clone()),
-                slots,
-                schemas[0].clone(),
+                std::mem::take(&mut scan.input.columns),
+                scan.schema(),
                 memory.clone(),
             ),
             Conditions::new(&config),
-            charges,
+            counters,
             #[cfg(feature = "testexport")]
             Watch::new(watched),
         ));
@@ -691,14 +676,13 @@ impl Builder {
         for step in steps {
             let pipe: SharedPipeOp<Types> = match step {
                 Step::Program(program) => {
-                    let segment = &segments[program.segment];
-                    let schema = &schemas[program.segment];
+                    let segment = &mut segments[program.segment];
+                    let schema = segment.schema();
                     let entry = entry(program.entry);
                     let tasks = if breakers.is_empty() { tasks.get() } else { 1 };
                     Arc::new(program.build(
                         segment,
                         schema,
-                        &shared,
                         entry,
                         programs.clone().expect("a program was bound"),
                         &memory,
@@ -767,16 +751,16 @@ impl Builder {
 
     /// Run a fragment without a breaker over `src`.
     pub(crate) fn finish<Src: BatchExecutor>(
-        self,
+        mut self,
         src: Src,
         chain: Option<&mut DirectChain>,
         routes: &Routes,
     ) -> Result<Stream<Src>> {
-        let declared = self.delivered()?;
+        let projected = self.segment().projected;
         let direct = chain
             .and_then(|chain| {
                 let needs = self.direct_needs();
-                if declared.is_some() {
+                if projected {
                     return chain.replace(needs);
                 }
                 let handle = chain.pass(needs);
@@ -787,10 +771,10 @@ impl Builder {
             })
             .unwrap_or_default();
         let fields = self.handed();
-        let aliases = self.aliases.clone();
+        let aliases = self.aliases.take();
         let compiled = self.compile(routes)?;
         Ok(Stream::new(
-            src, compiled, fields, declared, aliases, direct, routes,
+            src, compiled, fields, projected, aliases, direct, routes,
         ))
     }
 
@@ -801,18 +785,17 @@ impl Builder {
         chain: Option<&mut DirectChain>,
         routes: &Routes,
     ) -> Result<BlockingExec<Src>> {
-        let Producer::Blocking(head) = std::mem::replace(&mut self.producer, Producer::Scan) else {
+        let Some(head) = self.producer.take() else {
             return Err(diagnostic("a fragment without a breaker"));
         };
-        let declared = self.delivered()?.expect("a breaker made the page");
         let direct = chain
             .and_then(|chain| chain.replace(self.direct_needs()))
             .unwrap_or_default();
         let fields = self.handed();
-        let aliases = self.aliases.clone();
+        let aliases = self.aliases.take();
         let compiled = self.compile(routes)?;
         Ok(BlockingExec::new(
-            src, *head, compiled, fields, declared, aliases, direct, routes,
+            src, head, compiled, fields, aliases, direct, routes,
         ))
     }
 
@@ -823,8 +806,8 @@ impl Builder {
         routes: &Routes,
     ) -> Result<Box<dyn BatchExecutor<StorageStats = Src::StorageStats>>> {
         Ok(match self.producer {
-            Producer::Scan => Box::new(self.finish(src, chain, routes)?),
-            Producer::Blocking(_) => Box::new(self.finish_blocking(src, chain, routes)?),
+            None => Box::new(self.finish(src, chain, routes)?),
+            Some(_) => Box::new(self.finish_blocking(src, chain, routes)?),
         })
     }
 }
@@ -857,8 +840,7 @@ impl Program {
     fn build(
         self,
         segment: &Segment,
-        schema: &SchemaRef,
-        shared: &Arc<Shared>,
+        schema: SchemaRef,
         entry: Entry,
         config: ExpressionConfig,
         memory: &HostMemory,
@@ -867,7 +849,7 @@ impl Program {
         let logical = segment.input.logical()?;
         let mut view = None;
         let input = match &segment.page {
-            None => RowInput::OnDemand(logical, schema),
+            None => RowInput::OnDemand(logical, &schema),
             Some(page) => {
                 let slots = segment.input.columns.iter().map(|column| column.slot);
                 let whole = page.fields().len() == slots.len()
@@ -897,10 +879,6 @@ impl Program {
         #[cfg(feature = "testexport")]
         let projection = matches!(self.output, Output::Project { .. })
             .then_some(self.first + self.predicates.len());
-        let host = Arc::new(Host {
-            shared: shared.clone(),
-            first: self.first,
-        });
         let parts: Vec<&[BoundExpression]>;
         let output = match &self.output {
             Output::Rows => RowOutput::Rows,
@@ -923,12 +901,13 @@ impl Program {
             input,
             &self.predicates,
             output,
-            Some(host),
+            Some(entry.shared.clone()),
             memory.clone(),
             config,
             tasks,
         )
-        .map_err(diagnostic)?;
+        .map_err(diagnostic)?
+        .with_first_stage(self.first);
         Ok(ProgramPipe {
             program,
             name,
