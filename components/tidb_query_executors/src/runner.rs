@@ -1005,21 +1005,18 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
 
                 let new = stream.is_none();
                 let plan = match aggregate_quota.zip(statement.as_ref()) {
-                    Some((quota, statement)) if ed.get_top_n().get_partition_by().is_empty() => {
-                        stream
-                            .get_or_insert_with(|| {
-                                Builder::new(executor.schema(), config.clone(), quota.host(), tasks)
-                            })
-                            .top_n(
-                                summary_slot_index,
-                                ed.get_executor_id(),
-                                ed.get_top_n(),
-                                statement,
-                                quota,
-                                request_budget(),
-                            )?
-                    }
-                    Some(_) => Binding::Native("K26".into()),
+                    Some((quota, statement)) => stream
+                        .get_or_insert_with(|| {
+                            Builder::new(executor.schema(), config.clone(), quota.host(), tasks)
+                        })
+                        .top_n(
+                            summary_slot_index,
+                            ed.get_executor_id(),
+                            ed.get_top_n(),
+                            statement,
+                            quota,
+                            request_budget(),
+                        )?,
                     None => Binding::Native("switch_off".into()),
                 };
                 match plan {

@@ -111,7 +111,7 @@ enum Step {
         stage: usize,
         entry: Option<usize>,
     },
-    /// An ordered aggregate: a pipe of its input stage.
+    /// An ordered aggregate or a partitioned TopN: a pipe of its input stage.
     Pipe(SharedPipeOp<Types>),
     /// Another breaker. It ends the input stage.
     Sink(SharedSinkOp<Types>),
@@ -637,8 +637,8 @@ impl Builder {
         self.breaker((slot, tp, id), page, (fields, counts), head);
     }
 
-    /// Like [`Self::sink`], for an ordered aggregate, which hands on a group
-    /// once the next one starts.
+    /// Like [`Self::sink`], for an ordered aggregate or a partitioned TopN,
+    /// which hands on a group or a partition once the next one starts.
     pub(crate) fn ordered(
         &mut self,
         (slot, tp, id): (usize, ExecType, &str),

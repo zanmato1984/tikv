@@ -1,7 +1,8 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 //! TiForth aggregation and TopN over a TiKV batch source. The scanner owns
-//! ranges and continuation. Ordered groups can be delivered during the scan.
+//! ranges and continuation. Ordered groups and the partitions of a TopN can be
+//! delivered during the scan.
 //! Blocking operators finish their input before returning a page.
 
 use std::{borrow::Cow, num::NonZeroUsize, sync::Arc};
@@ -30,7 +31,7 @@ use tiforth_operator::{
     ordered_agg::{OrderedAgg, OrderedAggPlan},
     ordering::{
         NullPlacement, OrderPlan, OrderScope, SortDirection, SortKey, SortKeyType,
-        topn::{TopN, TopNCount},
+        topn::{PartitionTopN, TopN, TopNCount},
     },
     scalar_agg::{ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
 };
@@ -347,6 +348,8 @@ enum Kind {
     /// An ordered aggregate hands on a group once the next one starts, a
     /// scalar one its only group at the end.
     Runs,
+    /// A partitioned TopN hands on a partition once the next one starts.
+    Partitions,
     Groups(Option<HashAggProgress>),
     /// The native TopN hands all winners back on the final input batch.
     /// Bound the reservation by actual rows even for an enormous LIMIT.
@@ -396,15 +399,22 @@ impl Builder {
                 Ok((slot, item.get_desc()))
             })
             .collect::<Result<Vec<_>>>()?;
+        let partition = request
+            .get_partition_by()
+            .iter()
+            .map(|item| arguments.add(Cow::Borrowed(item.get_expr())))
+            .collect::<Result<Vec<_>>>()?;
         let bound = match self.bind(arguments.operands(), statement, id, Role::Input)? {
             Binding::Bound(bound) => bound,
             Binding::Native(reason) => return Ok(Binding::Native(reason)),
         };
         let input = self.outputs(bound.iter())?;
         let columns = input.layout.logical().fields();
-        // Same RU estimate as BatchTopNExecutor::process_batch_input.
+        // Same RU estimate as BatchTopNExecutor::process_batch_input. Native
+        // counts no work for a partitioned TopN.
         let work = (keys.len() as u64).saturating_mul(u64::from(limit.max(2).ilog2()));
-        let order = keys
+        let work = charge(ExecutorName::batch_top_n, work, true).filter(|_| partition.is_empty());
+        let order: Vec<_> = keys
             .into_iter()
             .map(|(slot, desc)| SortKey {
                 slot,
@@ -421,31 +431,49 @@ impl Builder {
                 },
             })
             .collect();
-        let top_n = TopN::bind_plan(
-            input.schema.clone(),
-            OrderPlan {
-                order,
-                output: (0..native.len()).collect(),
-                scope: OrderScope::Global(0),
-            },
-            TopNCount::Limited(limit),
-            NonZeroUsize::new(BATCH_MAX_SIZE).unwrap(),
-            self.input_tasks(),
-        )
-        .map_err(diagnostic)?;
-        let head = BlockingHead {
-            tasks: top_n.input_tasks(),
+        let output: Vec<_> = (0..native.len()).collect();
+        let page_rows = NonZeroUsize::new(BATCH_MAX_SIZE).unwrap();
+        let mut head = BlockingHead {
+            tasks: self.input_tasks(),
             kind: Kind::TopN { limit, rows: 0 },
             config: self.config().clone(),
             quota: quota.clone(),
             budget,
         };
-        let page = top_n.output_schema().clone();
-        let part = (bound, charge(ExecutorName::batch_top_n, work, true));
-        self.consume(vec![part], input.schema, None);
-        let sink = top_n.sink(quota.host());
+        let node = (slot, ExecType::TypeTopN, id);
+        let parts = vec![(bound, work)];
         let fields = (native, self.take_counts());
-        self.sink((slot, ExecType::TypeTopN, id), sink, page, fields, head);
+        if partition.is_empty() {
+            let plan = OrderPlan {
+                order,
+                output,
+                scope: OrderScope::Global(0),
+            };
+            let count = TopNCount::Limited(limit);
+            let schema = input.schema.clone();
+            let top_n =
+                TopN::bind_plan(schema, plan, count, page_rows, head.tasks).map_err(diagnostic)?;
+            let page = top_n.output_schema().clone();
+            self.consume(parts, input.schema, None);
+            self.sink(node, top_n.sink(quota.host()), page, fields, head);
+        } else {
+            // A partition is a run of the rows as the scan returned them.
+            head.tasks = NonZeroUsize::MIN;
+            head.kind = Kind::Partitions;
+            let top_n = PartitionTopN::bind(
+                input.schema.clone(),
+                &input.partition_keys(partition),
+                &order,
+                &output,
+                limit,
+                page_rows,
+            )
+            .map_err(diagnostic)?;
+            let page = top_n.output_schema().clone();
+            let pipe = top_n.pipe(0, quota.host(), || Ok(()));
+            self.consume(parts, input.schema, None);
+            self.ordered(node, pipe, page, fields, head);
+        }
         if limit == 0 {
             self.keeps_nothing();
         }
@@ -577,7 +605,7 @@ impl Builder {
 }
 
 /// Runs a fragment whose first breaker has to see its input first. Ordered
-/// groups can be delivered during the scan.
+/// groups and the partitions of a TopN can be delivered during the scan.
 pub(crate) struct BlockingExec<Src: BatchExecutor> {
     src: Src,
     head: BlockingHead,
@@ -788,14 +816,16 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
 
     // Native aggregation consumes exactly one complete source batch per
     // iteration. OrderedAgg emits closed groups, retaining one open tail.
-    // ScalarAgg retains just that tail. A resume range cannot name it, so
-    // complete it before returning a page at a row or key budget.
+    // ScalarAgg retains just that tail, and a partitioned TopN the rows of
+    // the open partition. A resume range cannot name any of them, so complete
+    // them before returning a page at a row or key budget.
     async fn advance_runs(
         &mut self,
         drained: BatchExecIsDrain,
         warnings: &mut EvalWarnings,
     ) -> Result<(LazyBatchColumnVec, BatchExecIsDrain)> {
         let mut result = LazyBatchColumnVec::empty();
+        let mut charge = OwnedAllocated::new(self.head.quota.pool().clone());
         let mut closing = drained;
         let mut closed = false;
         let previous = self.emitted;
@@ -810,6 +840,9 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                     if self.stages.emitted().is_none() {
                         self.emitted += page.num_rows() as u64;
                     }
+                    if self.arrow.is_none() {
+                        self.admit(&page, Some(page.num_rows()), &mut charge)?;
+                    }
                     let mut next = self.write(page)?;
                     if result.columns_len() == 0 {
                         result = next;
@@ -822,22 +855,20 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                         return Ok((result, BatchExecIsDrain::Drain));
                     }
                     if !closed {
-                        return Err(diagnostic("aggregate finished before its source"));
+                        return Err(diagnostic("result finished before its source"));
                     }
-                    // A row budget takes precedence even at natural EOF
-                    // (util/aggr_executor.rs, handle_next_batch).
-                    if self
-                        .head
-                        .config
-                        .paging_size
-                        .is_some_and(|limit| self.emitted >= limit)
+                    // In an aggregate a row budget takes precedence even at
+                    // natural EOF (util/aggr_executor.rs, handle_next_batch).
+                    let paging = &self.head.config.paging_size;
+                    if matches!(self.head.kind, Kind::Runs)
+                        && paging.is_some_and(|limit| self.emitted >= limit)
                     {
                         closing = BatchExecIsDrain::PagingDrain;
                     }
                     return Ok((result, closing));
                 }
                 Step::Input if closed => {
-                    return Err(diagnostic("aggregate requested input after EOF"));
+                    return Err(diagnostic("input requested after EOF"));
                 }
                 Step::Input if more && !self.stages.fed() => more = self.supply_part()?,
                 Step::Input => {
@@ -890,7 +921,7 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
             #[cfg(any(test, feature = "testexport"))]
             &self.boundary,
         )?;
-        if let Kind::Runs = self.head.kind {
+        if let Kind::Runs | Kind::Partitions = self.head.kind {
             return self.advance_runs(drained, warnings).await;
         }
         loop {

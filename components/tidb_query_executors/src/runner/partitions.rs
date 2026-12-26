@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! LIMIT that counts rows by key. The rows a page scanned decide what
+//! LIMIT and TopN that count rows by key. The rows a page scanned decide what
 //! it returns, wherever a budget ends it: a partition that goes on in the next
 //! page has its first rows in each of them.
 use super::*;
@@ -11,9 +11,16 @@ enum Shape {
     Ties,
     /// `Limit.partition_by`
     Runs,
+    /// `TopN.partition_by`
+    TopN { desc: bool },
 }
 
-const SHAPES: [Shape; 2] = [Shape::Ties, Shape::Runs];
+const SHAPES: [Shape; 4] = [
+    Shape::Ties,
+    Shape::Runs,
+    Shape::TopN { desc: false },
+    Shape::TopN { desc: true },
+];
 
 /// A row of the scan. Its ID is its position.
 #[derive(Clone, Copy)]
@@ -84,6 +91,14 @@ fn node(shape: Shape, limit: u64) -> Executor {
             .mut_truncate_key_expr()
             .push(column(0, &fields())),
         Shape::Runs => exec.mut_limit().mut_partition_by().push(by(0, false)),
+        Shape::TopN { desc } => {
+            exec = Executor::default();
+            exec.set_tp(ExecType::TypeTopN);
+            let top_n = exec.mut_top_n();
+            top_n.set_limit(limit);
+            top_n.mut_partition_by().push(by(0, false));
+            top_n.mut_order_by().push(by(1, desc));
+        }
     }
     exec
 }
@@ -106,9 +121,19 @@ fn expected(shape: Shape, limit: usize, rows: &[Row]) -> Vec<Value> {
             let rest = rows.iter().skip(limit).take_while(ties);
             first.chain(rest).copied().collect()
         }
-        Shape::Runs => rows
+        _ => rows
             .chunk_by(|a, b| a.run == b.run)
-            .flat_map(|run| run.iter().take(limit).copied())
+            .flat_map(|run| {
+                let mut run = run.to_vec();
+                if let Shape::TopN { desc } = shape {
+                    run.sort_by_key(|row| row.score);
+                    if desc {
+                        run.reverse();
+                    }
+                }
+                run.truncate(limit);
+                run
+            })
             .collect(),
     };
     kept.iter().map(|row| json!([row.score, row.id])).collect()
