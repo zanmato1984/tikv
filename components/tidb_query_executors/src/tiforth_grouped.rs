@@ -745,16 +745,20 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
     // that budget can fire, return the complete result in a single batch.
     async fn finish_page(&mut self, expected: usize) -> Result<LazyBatchColumnVec> {
         let result = self.collect_page(expected).await;
-        match (result, &mut self.arrow) {
-            // The write-back would have failed on an earlier page before the
-            // next one was pulled.
-            (Err(error), Some(arrow)) => {
+        self.earlier_page_first(result)
+    }
+
+    /// The write-back would have failed on an earlier page before the next
+    /// one was pulled.
+    fn earlier_page_first<T>(&mut self, result: Result<T>) -> Result<T> {
+        result.map_err(|error| match &mut self.arrow {
+            Some(arrow) => {
                 let error = arrow.precede(error, &self.fields);
                 arrow.clear();
-                Err(error)
+                error
             }
-            (result, _) => result,
-        }
+            None => error,
+        })
     }
 
     async fn collect_page(&mut self, expected: usize) -> Result<LazyBatchColumnVec> {
@@ -981,7 +985,34 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         if let Kind::TopN { rows, .. } = self.head.kind {
             return Ok((self.finish_page(rows).await?, BatchExecIsDrain::Drain));
         }
-        Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Remain))
+        let first = self.next().await?;
+        self.result(first).await
+    }
+
+    /// The next batch of a grouped result. Native returns all groups in the
+    /// call that reads the last scan batch. So does this one, up to a page of
+    /// groups. A longer result leaves page by page, one per call: all of it at
+    /// once, beside the state of its groups, would raise the peak memory.
+    async fn result(&mut self, mut step: Step) -> Result<(LazyBatchColumnVec, BatchExecIsDrain)> {
+        let mut result = LazyBatchColumnVec::empty();
+        loop {
+            let page = match step {
+                Step::Output(Some(page)) => page,
+                Step::Output(None) => return Ok((result, BatchExecIsDrain::Drain)),
+                Step::Input => return Err(diagnostic("input requested after EOF")),
+            };
+            let mut values = self.write(page)?;
+            if result.columns_len() == 0 {
+                result = values;
+            } else {
+                append(&mut result, &mut values);
+            }
+            if !self.run()?.result_ended() {
+                return Ok((result, BatchExecIsDrain::Remain));
+            }
+            let next = self.next().await;
+            step = self.earlier_page_first(next)?;
+        }
     }
 
     async fn step(
@@ -993,8 +1024,7 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
         }
         match self.next().await? {
             Step::Input => self.read(warnings).await,
-            Step::Output(Some(page)) => Ok((self.write(page)?, BatchExecIsDrain::Remain)),
-            Step::Output(None) => Ok((LazyBatchColumnVec::empty(), BatchExecIsDrain::Drain)),
+            page => self.result(page).await,
         }
     }
 
@@ -1625,20 +1655,19 @@ mod tests {
         let budget = Budget::default();
         let pages = vec![batch(&keys, &rows, BatchExecIsDrain::Drain)];
         let mut exec = count(pages, &quota, 1, budget.clone());
-        // The first call reads the scan.
-        assert!(block_on(exec.next_batch(1)).logical_rows.is_empty());
         let first = block_on(exec.next_batch(1));
         assert_eq!(first.logical_rows.len(), BATCH_MAX_SIZE);
+        assert!(first.is_drained.unwrap().is_remain());
         budget.expire_slice();
         {
             let mut next = std::pin::pin!(exec.next_batch(1));
             let mut cx = Context::from_waker(noop_waker_ref());
             assert!(next.as_mut().poll(&mut cx).is_pending());
             assert!(budget.yielding());
-            assert_eq!(block_on(next).logical_rows.len(), BATCH_MAX_SIZE);
+            let last = block_on(next);
+            assert_eq!(last.logical_rows.len(), BATCH_MAX_SIZE);
+            assert_eq!(last.is_drained.unwrap(), BatchExecIsDrain::Drain);
         }
-        let end = block_on(exec.next_batch(1));
-        assert_eq!(end.is_drained.unwrap(), BatchExecIsDrain::Drain);
         drop(exec);
         assert_eq!(quota.in_use(), 0);
     }
@@ -1655,7 +1684,6 @@ mod tests {
         page.physical_columns = vec![VectorValue::Int(values.into())].into();
         let quota = Arc::new(MemoryQuota::new(1024 * 1024));
         let mut exec = count(vec![page], &quota, 1, Budget::default());
-        assert!(block_on(exec.next_batch(32)).logical_rows.is_empty());
         let result = block_on(exec.next_batch(32));
         let error = result.is_drained.unwrap_err().to_string();
         assert!(error.contains("NullabilityViolation"), "{error}");
@@ -1710,6 +1738,33 @@ mod tests {
             drop(exec);
             assert_eq!(quota.in_use(), 0);
         }
+    }
+
+    /// Arrow pages are written back after the call that collects them. If one
+    /// of them would fail there, that failure comes before a later page's.
+    #[test]
+    fn a_write_back_failure_precedes_the_failure_of_a_later_page() {
+        let quota = Arc::new(MemoryQuota::new(1024 * 1024));
+        let mut exec = count(vec![], &quota, 1, Budget::default());
+        assert!(exec.route_arrow_output());
+        let later = exec.earlier_page_first(Err::<(), _>(diagnostic("a later page")));
+        assert!(later.unwrap_err().to_string().contains("a later page"));
+        // The result has two columns.
+        let schema = arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "count",
+            DataType::Int64,
+            true,
+        )]);
+        let column = Arc::new(arrow_array::Int64Array::from(vec![1]));
+        let page = arrow_array::RecordBatch::try_new(Arc::new(schema), vec![column]).unwrap();
+        exec.write(Arc::new(page)).unwrap();
+        let later = exec.earlier_page_first(Err::<(), _>(diagnostic("a later page")));
+        let error = later.unwrap_err().to_string();
+        assert!(
+            error.contains("unexpected projection result count"),
+            "{error}"
+        );
+        assert_eq!(exec.arrow.as_ref().unwrap().rows(), 0);
     }
 
     #[test]
@@ -1806,7 +1861,6 @@ mod tests {
         let pages = vec![batch(&keys, &rows, BatchExecIsDrain::Drain)];
         let quota = Arc::new(MemoryQuota::new(1024 * 1024));
         let mut exec = count(pages, &quota, 1, Budget::default());
-        assert!(block_on(exec.next_batch(32)).logical_rows.is_empty());
         let first = block_on(exec.next_batch(32));
         assert_eq!(first.logical_rows.len(), BATCH_MAX_SIZE);
         assert!(first.is_drained.as_ref().unwrap().is_remain());
@@ -1846,7 +1900,6 @@ mod tests {
         let rows: Vec<_> = (0..keys.len()).collect();
         let pages = vec![batch(&keys, &rows, BatchExecIsDrain::Drain)];
         let mut exec = count(pages, &quota, 1, Budget::default());
-        assert!(block_on(exec.next_batch(1)).logical_rows.is_empty());
         let first = block_on(exec.next_batch(1));
         assert_eq!(first.logical_rows.len(), BATCH_MAX_SIZE);
         assert!(first.is_drained.unwrap().is_remain());
