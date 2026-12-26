@@ -8,8 +8,8 @@ use std::{
 };
 
 use arrow_array::{
-    ArrayRef, DurationNanosecondArray, Float64Array, PrimitiveArray, StructArray, UInt8Array,
-    UInt64Array,
+    ArrayRef, DurationNanosecondArray, Float64Array, NullArray, PrimitiveArray, StructArray,
+    UInt8Array, UInt64Array,
 };
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, FieldRef};
@@ -20,12 +20,9 @@ use tidb_query_datatype::{
     FieldTypeAccessor, FieldTypeTp,
     codec::{
         batch::LazyBatchColumn,
-        data_type::{ChunkRef, LogicalRows, VectorValue},
+        data_type::{ChunkRef, ChunkedVecSized, Int, LogicalRows, VectorValue},
         datum_codec::decode_int_datum,
-        mysql::{
-            Decimal, DecimalDecoder, Duration, MAX_FSP, Time, TimeType, VectorFloat32Decoder,
-            check_fsp,
-        },
+        mysql::{DecimalDecoder, MAX_FSP, Time, TimeType},
     },
     expr::{Error as CodecError, EvalConfig, EvalContext, EvalWarnings},
 };
@@ -35,26 +32,30 @@ use tiforth_expression::BoundExpression;
 use tiforth_functions::statement::StatementSettings;
 use tiforth_functions::{
     cast::IntegerCondition,
-    scalar::{ConditionLevel, KernelError, RegistryError, Scalar, SessionCapabilities},
+    scalar::{ConditionLevel, KernelError, RegistryError, SessionCapabilities},
 };
 #[cfg(all(test, feature = "testexport"))]
 use tiforth_host_binding::NodeBinding;
 use tiforth_host_binding::{
-    CallMetadata, ConstantValue, Decline, HostTree, NodeKind, TreeError, WireField,
+    CallMetadata, Constant, ConstantValue, Decline, HostTree, NodeKind, TreeError, WireField,
 };
 use tiforth_memory::{BitmapLayout, HostMemory, ScalarLayout, SiteId};
 use tiforth_types::{
     DateTimeValue, DecimalIntermediateLayout, IntegerStorage, IntegerWord, LogicalField,
-    LogicalSchema, PhysicalLayout, SqlKind, SqlType,
-    binary_json::JsonEncoding,
-    mysql::{FieldMetadata, FieldPurpose},
+    LogicalSchema, PhysicalLayout, SqlKind, SqlType, binary_json::JsonEncoding,
     statement::RenderedCondition,
 };
+use tikv_util::buffer_vec::BufferVec;
 use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
 
-use super::{binary::BinaryInput, column_values, diagnostic};
+use super::{
+    binary::BinaryInput,
+    column_values::{self, VARIABLE_INPUT},
+    diagnostic,
+    numbered::{self, Numbered},
+};
 use crate::{
-    tiforth_field::{TIKV_CARRIERS, column_offset, wire},
+    tiforth_field::{TIKV_CARRIERS, column_offset, reads_number, wire},
     tiforth_resolved::{
         RequestStatement, attempt, host_binding, node_kind, record_decline, record_reason,
         unrenderable_call,
@@ -62,26 +63,25 @@ use crate::{
     tiforth_scan::set_prefix,
 };
 
-/// Apply the shared wire field rules to a declaration this reader decodes.
-fn field_metadata(f: &FieldType, purpose: FieldPurpose) -> Result<FieldMetadata> {
+/// The SQL type of a column, a constant or a result. A declaration that no Go
+/// plan holds fails the request.
+pub(crate) fn field_type(f: &FieldType) -> Result<SqlType> {
     let declared = wire(f);
-    // Reader capabilities: the codes these typed inputs and literals decode.
-    // `BoundInputs::new` declines an uncarried declaration before lowering.
-    TIKV_CARRIERS.check(&declared).map_err(diagnostic)?;
-    // The shared rules ignore a DATE precision, as Go does. TiKV's native
-    // Time decoder still validates it with check_fsp, so keep that limit.
-    if f.as_accessor().tp() == FieldTypeTp::Date {
-        let fsp = i8::try_from(f.get_decimal()).map_err(diagnostic)?;
-        check_fsp(fsp).map_err(|error| diagnostic(format!("{error:?}")))?;
-    }
-    declared.metadata(purpose).map_err(diagnostic)
+    TIKV_CARRIERS
+        .check(&declared)
+        .and_then(|()| declared.sql_type())
+        .map_err(|decline| {
+            let (length, decimal) = (f.get_flen(), f.get_decimal());
+            diagnostic(format!("{decline} (length {length}, decimal {decimal})"))
+        })
 }
 
 /// ColumnRef is an offset. Both TiKV RPN ret_field_type and Go PBToExpr
 /// read its type from the child schema, even if a producer attached a
 /// placeholder type (e.g. Long on the name column of an index lookup).
 /// Preserve an existing expression's collation mode when its ID matches
-/// the scan column: a TableReader can carry the other framework sign.
+/// the scan column: a TableReader can carry the other framework sign. The
+/// flag that reads an ENUM or a SET as its number belongs to the reference.
 fn input_field<'a>(expr: &'a Expr, native: &'a [FieldType]) -> &'a FieldType {
     let hint = expr.get_field_type();
     if expr.get_tp() != ExprType::ColumnRef {
@@ -91,6 +91,9 @@ fn input_field<'a>(expr: &'a Expr, native: &'a [FieldType]) -> &'a FieldType {
         // referenced() reports malformed offsets and out-of-range slots.
         return hint;
     };
+    if hint.get_tp() == field.get_tp() && reads_number(hint) {
+        return hint;
+    }
     if hint.get_collate() != field.get_collate()
         && hint.get_collate().unsigned_abs() == field.get_collate().unsigned_abs()
         && matches!((field_type(field), field_type(hint)), (Ok(a), Ok(b))
@@ -102,42 +105,13 @@ fn input_field<'a>(expr: &'a Expr, native: &'a [FieldType]) -> &'a FieldType {
     field
 }
 
-/// The first declaration, in the expressions or the scan columns they read,
-/// that TiKV's data path does not carry.
-fn uncarried(exprs: &[Expr], native: &[FieldType]) -> Option<Decline> {
-    let mut pending: Vec<&Expr> = exprs.iter().collect();
-    while let Some(expr) = pending.pop() {
-        if let Err(decline) = TIKV_CARRIERS.check(&wire(input_field(expr, native))) {
-            return Some(decline);
-        }
-        pending.extend(expr.get_children());
-    }
-    None
-}
-
-/// The SQL type of a stored column or an already materialized literal.
-pub(crate) fn field_type(f: &FieldType) -> Result<SqlType> {
-    field_metadata(f, FieldPurpose::InputColumn)?
-        .sql_type()
-        .map_err(diagnostic)
-}
-
-/// The SQL type of a conversion target or an expression result, whose values
-/// TiForth would produce.
-fn result_type(f: &FieldType) -> Result<SqlType> {
-    field_metadata(f, FieldPurpose::Result)?
-        .sql_type()
-        .map_err(diagnostic)
-}
-
 #[cfg(test)]
 mod tests {
     use codec::prelude::NumberEncoder;
     use protobuf::Message;
 
     use super::{
-        Arc, EvalConfig, Expr, ExprType, FieldType, FieldTypeTp, ScalarFuncSig, SqlKind,
-        field_type, requires_native_typed_value, result_type,
+        Arc, EvalConfig, Expr, ExprType, FieldType, FieldTypeTp, ScalarFuncSig, SqlKind, field_type,
     };
 
     fn column(slot: i64, field: FieldType) -> Expr {
@@ -159,8 +133,19 @@ mod tests {
         call
     }
 
+    /// One output over `native`, as a Projection binds it.
+    fn bind(
+        expr: Expr,
+        native: &[FieldType],
+    ) -> tidb_query_common::Result<Option<super::BoundInputs>> {
+        let config = Arc::new(EvalConfig::default());
+        let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+        super::BoundInputs::new(&[expr], native, config, &settings, "one-output", false)
+    }
+
     // FLOAT(7,2), DOUBLE UNSIGNED and DECIMAL(10,2) UNSIGNED, as TiDB sends them.
-    fn rewritten_declarations() -> [FieldType; 3] {
+    #[test]
+    fn a_result_binds_at_every_real_and_decimal_declaration() {
         use tidb_query_datatype::FieldTypeFlag;
         let mut float = FieldType::from(FieldTypeTp::Float);
         float.set_flen(7);
@@ -171,56 +156,77 @@ mod tests {
         decimal.set_flen(10);
         decimal.set_decimal(2);
         decimal.set_flag(FieldTypeFlag::UNSIGNED.bits());
-        [float, double, decimal]
-    }
-
-    #[test]
-    fn rewritten_real_and_decimal_declarations_read_but_never_produce() {
-        let config = Arc::new(EvalConfig::default());
-        for field in rewritten_declarations() {
-            assert!(field_type(&field).is_ok(), "{field:?}");
-            assert!(result_type(&field).is_err(), "{field:?}");
-            // A stored column with these declarations stays delegated.
-            assert!(!requires_native_typed_value(
-                &[column(0, field.clone())],
-                std::slice::from_ref(&field),
-                &config,
-            ));
-            // TiForth would produce a value of this declaration: stay native.
-            let mut bigint = FieldType::from(FieldTypeTp::LongLong);
-            bigint.set_flen(20);
-            let produced = call(
-                ScalarFuncSig::CastIntAsReal,
-                field.clone(),
-                vec![column(0, bigint.clone())],
-            );
-            assert!(requires_native_typed_value(&[produced], &[bigint], &config));
+        let mut bigint = FieldType::from(FieldTypeTp::LongLong);
+        bigint.set_flen(20);
+        for (sig, field) in [
+            (ScalarFuncSig::CastIntAsReal, float),
+            (ScalarFuncSig::CastIntAsReal, double),
+            (ScalarFuncSig::CastIntAsDecimal, decimal),
+        ] {
+            let stored = [field.clone()];
+            assert!(bind(column(0, field.clone()), &stored).unwrap().is_some());
+            let produced = call(sig, field.clone(), vec![column(0, bigint.clone())]);
+            let bound = bind(produced, std::slice::from_ref(&bigint)).unwrap();
+            assert!(bound.is_some(), "{field:?}");
         }
     }
 
     #[test]
-    fn float_argument_to_cast_real_as_string_is_native_before_binding() {
-        // Go formats castRealAsString by the source type; TiForth binds only
-        // CastDoubleAsBytes. See
-        // docs/mysql-field-mapping.md#input-real-and-decimal-attributes.
-        let config = Arc::new(EvalConfig::default());
+    fn a_real_of_either_width_casts_to_a_string() {
         let mut text = FieldType::from(FieldTypeTp::VarString);
         text.set_flen(-1);
         text.set_collate(-63);
         text.set_charset("binary".into());
-        for (source, native) in [(FieldTypeTp::Float, true), (FieldTypeTp::Double, false)] {
+        for source in [FieldTypeTp::Float, FieldTypeTp::Double] {
             let field = FieldType::from(source);
             let cast = call(
                 ScalarFuncSig::CastRealAsString,
                 text.clone(),
                 vec![column(0, field.clone())],
             );
-            assert_eq!(
-                requires_native_typed_value(&[cast], &[field], &config),
-                native,
-                "{source:?}"
-            );
+            assert!(bind(cast, &[field]).unwrap().is_some(), "{source:?}");
         }
+    }
+
+    /// A reference that Go marks to read an ENUM as its number, next to one
+    /// that reads the value: two columns of the same slot.
+    #[test]
+    fn an_enum_reads_as_its_value_and_as_its_number() {
+        use tidb_query_datatype::FieldTypeFlag;
+        let mut value = FieldType::from(FieldTypeTp::Enum);
+        value.set_elems(vec!["b".to_owned(), "a".to_owned()].into());
+        let mut number = value.clone();
+        number.set_flag(FieldTypeFlag::ENUM_SET_AS_INT.bits());
+        let mut bigint = FieldType::from(FieldTypeTp::LongLong);
+        bigint.set_flen(20);
+        let cast = call(
+            ScalarFuncSig::CastIntAsInt,
+            bigint,
+            vec![column(0, number.clone())],
+        );
+        let config = Arc::new(EvalConfig::default());
+        let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+        let bound = super::BoundInputs::new(
+            &[column(0, value.clone()), cast],
+            std::slice::from_ref(&value),
+            config,
+            &settings,
+            "enum-as-number",
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(bound.slots(), [0, 0]);
+        let declared: Vec<_> = bound
+            .inputs
+            .columns
+            .iter()
+            .map(|column| column.declared.kind)
+            .collect();
+        assert!(
+            matches!(declared[..], [SqlKind::Enum(_), SqlKind::EnumOrdinal(_)]),
+            "{declared:?}"
+        );
     }
 
     #[test]
@@ -354,7 +360,8 @@ mod tests {
         let scope = Scope {
             native: &native,
             aliases: Some(&[3, 2, 1, 0]),
-            upstream: None,
+            page: None,
+            projected: false,
             config: &config,
             statement: &statement,
             id: "first-use",
@@ -407,13 +414,14 @@ mod tests {
         assert!(field_type(&name).is_err());
     }
 
+    /// Go declares a precision of 0 to 6, or -1 for the default. A DATE has
+    /// none, and Go ignores what the field says.
     #[test]
-    fn temporal_field_precision_matches_tikv() {
+    fn a_temporal_precision_past_six_fails_the_request() {
         use FieldTypeTp::{Date, DateTime, Duration, Timestamp};
 
-        let config = Arc::new(EvalConfig::default());
         for native in [Date, DateTime, Timestamp, Duration] {
-            for (decimal, expected_fsp) in [
+            for (decimal, fsp) in [
                 (-1, Some(0)),
                 (0, Some(0)),
                 (6, Some(6)),
@@ -425,42 +433,17 @@ mod tests {
                 let encoded = field.write_to_bytes().unwrap();
                 let decoded: FieldType = protobuf::parse_from_bytes(&encoded).unwrap();
                 assert_eq!(decoded.get_decimal(), decimal);
-                let logical = field_type(&decoded);
-                let mut valid = decoded.clone();
-                valid.set_decimal(0);
-                let mut offset = Vec::new();
-                offset.write_i64(0).unwrap();
-                let mut column = Expr::default();
-                column.set_tp(ExprType::ColumnRef);
-                column.set_val(offset);
-                column.set_field_type(decoded.clone());
-                assert_eq!(
-                    requires_native_typed_value(
-                        std::slice::from_ref(&column),
-                        std::slice::from_ref(&valid),
-                        &config,
-                    ),
-                    expected_fsp.is_none(),
-                    "{native:?} expression decimal={decimal}"
-                );
-                column.set_field_type(valid);
-                assert_eq!(
-                    requires_native_typed_value(&[column], &[decoded], &config),
-                    expected_fsp.is_none(),
-                    "{native:?} source decimal={decimal}"
-                );
-                let Some(fsp) = expected_fsp else {
-                    assert!(logical.is_err(), "{native:?} decimal={decimal}");
-                    continue;
+                let expected = match (native, fsp) {
+                    (Date, _) => Some(SqlKind::Date),
+                    (_, None) => None,
+                    (DateTime, Some(fsp)) => Some(SqlKind::DateTime { fsp }),
+                    (Timestamp, Some(fsp)) => Some(SqlKind::Timestamp { fsp }),
+                    (_, Some(fsp)) => Some(SqlKind::Duration { fsp }),
                 };
-                let expected = match native {
-                    Date => SqlKind::Date,
-                    DateTime => SqlKind::DateTime { fsp },
-                    Timestamp => SqlKind::Timestamp { fsp },
-                    Duration => SqlKind::Duration { fsp },
-                    _ => unreachable!(),
-                };
-                assert_eq!(logical.unwrap().kind, expected, "decimal={decimal}");
+                let logical = field_type(&decoded).ok().map(|ty| ty.kind);
+                assert_eq!(logical, expected, "{native:?} decimal={decimal}");
+                let bound = bind(column(0, decoded.clone()), &[decoded]);
+                assert_eq!(bound.is_ok(), expected.is_some(), "{native:?} {decimal}");
             }
         }
     }
@@ -482,71 +465,6 @@ pub(crate) fn civil_time(mut time: Time, context: &mut EvalContext) -> Result<Da
         }
     };
     DateTimeValue::from_cell(time.to_packed_u64(context)?, kind).map_err(diagnostic)
-}
-
-fn typed_literal(expr: &Expr, context: &mut EvalContext) -> Result<BoundExpression> {
-    let field = expr.get_field_type();
-    let ty = field_type(field)?;
-    let mut v = expr.get_val();
-    let scalar = match expr.get_tp() {
-        ExprType::Float32 | ExprType::Float64 => {
-            // TiKV decodes either protobuf tag as Real. Go FLOAT literals
-            // were widened on the wire. Keep native execution if a caller
-            // labels a value FLOAT that would change when narrowed.
-            let value = v.read_f64().map_err(diagnostic)?;
-            match ty.kind {
-                SqlKind::Float32 if value.is_nan() => Scalar::TypedNull(ty),
-                SqlKind::Float32 if f64::from(value as f32) == value => Scalar::F32(value as f32),
-                SqlKind::Float64 => Scalar::F64((!value.is_nan()).then_some(value)),
-                _ => return Err(diagnostic("real literal does not fit its declaration")),
-            }
-        }
-        ExprType::MysqlTime => {
-            let packed = v.read_u64().map_err(diagnostic)?;
-            let time = Time::from_packed_u64(
-                context,
-                packed,
-                field.as_accessor().tp().try_into()?,
-                field.get_decimal() as i8,
-            )?;
-            let time = civil_time(time, context)?;
-            match ty.kind {
-                SqlKind::Date => Scalar::Date(time),
-                SqlKind::DateTime { .. } => Scalar::DateTime(Some(time)),
-                SqlKind::Timestamp { .. } => Scalar::Timestamp(time),
-                _ => {
-                    return Err(diagnostic(
-                        "temporal literal lacks a date or timestamp declaration",
-                    ));
-                }
-            }
-        }
-        ExprType::MysqlDuration => {
-            let SqlKind::Duration { fsp } = ty.kind else {
-                return Err(diagnostic("duration literal lacks a TIME declaration"));
-            };
-            let duration = Duration::from_nanos(v.read_i64().map_err(diagnostic)?, MAX_FSP)?;
-            Scalar::Duration {
-                nanoseconds: duration.to_nanos(),
-                fsp: fsp as u8,
-            }
-        }
-        ExprType::TiDbVectorFloat32 => {
-            let encoded = v;
-            v.read_vector_float32_ref().map_err(diagnostic)?;
-            let consumed = &encoded[..encoded.len() - v.len()];
-            let lanes = consumed
-                .get(std::mem::size_of::<u32>()..)
-                .unwrap_or_default();
-            let values = lanes
-                .chunks_exact(std::mem::size_of::<f32>())
-                .map(|lane| f32::from_le_bytes(lane.try_into().expect("f32 width")))
-                .collect::<Vec<_>>();
-            Scalar::OwnedVectorFloat32(values.into())
-        }
-        _ => return Err(diagnostic("unexpected typed literal")),
-    };
-    BoundExpression::literal(ty, scalar).map_err(|error| diagnostic(format!("{error:?}")))
 }
 
 /// Carry the first decisive binding refusal through to executor construction.
@@ -579,11 +497,6 @@ impl From<Error> for LowerError {
 
 type LowerResult<T> = std::result::Result<T, LowerError>;
 
-struct Lowering<'a> {
-    scope: &'a Scope<'a>,
-    context: EvalContext,
-}
-
 /// Bind one resolved expression with the shared tree walk; a Selection
 /// condition (`predicate`) also takes the SQL truth rule.
 fn lower(
@@ -591,11 +504,11 @@ fn lower(
     input: LogicalSchema<'_>,
     columns: &[InputColumn],
     predicate: bool,
-    lowering: &mut Lowering<'_>,
+    scope: &Scope<'_>,
 ) -> LowerResult<BoundExpression> {
     call_declarations(expr)?;
-    let id = lowering.scope.id;
-    let statement = lowering.scope.statement.settings();
+    let id = scope.id;
+    let statement = scope.statement.settings();
     if let Some(sig) = unrenderable_call(expr) {
         attempt(id);
         record_reason(id, || format!("TiKV cannot render the failures of {sig}"));
@@ -604,7 +517,7 @@ fn lower(
     let mut tree = Resolved {
         input,
         columns,
-        lowering,
+        scope,
     };
     // TiKV offers no session services in a coprocessor batch.
     let services = SessionCapabilities::default();
@@ -618,6 +531,13 @@ fn lower(
         TreeError::Declined(Decline::Catalog(RegistryError::Unregistered(name))) => {
             LowerError::CatalogDeclined(format!("unregistered:{name}").into())
         }
+        // A declaration that no Go plan holds.
+        TreeError::Declined(
+            decline @ (Decline::FieldType(_)
+            | Decline::Carrier(_)
+            | Decline::Collation(_)
+            | Decline::Charset),
+        ) => diagnostic(decline).into(),
         TreeError::Declined(_) => LowerError::CatalogDeclined("K15".into()),
         TreeError::Host(error) => LowerError::Invalid(error),
         // The bound call did not take its operands, or the predicate has no
@@ -631,20 +551,20 @@ fn lower(
 /// its declaration as it converts.
 fn call_declarations(expr: &Expr) -> Result<()> {
     if expr.get_tp() == ExprType::ScalarFunc {
-        result_type(expr.get_field_type())?;
+        field_type(expr.get_field_type())?;
     }
     expr.get_children().iter().try_for_each(call_declarations)
 }
 
 /// One resolved expression as the shared walk reads it: columns and literals
 /// are TiKV's leaves, and each call binds as the plan states it.
-struct Resolved<'a, 'schema> {
+struct Resolved<'a> {
     input: LogicalSchema<'a>,
     columns: &'a [InputColumn],
-    lowering: &'a mut Lowering<'schema>,
+    scope: &'a Scope<'a>,
 }
 
-impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
+impl<'a> HostTree for Resolved<'a> {
     type Node = &'a Expr;
     type Error = Error;
 
@@ -661,7 +581,7 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
     }
 
     fn declared(&self, expr: &'a Expr) -> WireField<'_> {
-        wire(input_field(expr, self.lowering.scope.native))
+        wire(input_field(expr, self.scope.native))
     }
 
     fn metadata(&self, expr: &'a Expr) -> CallMetadata<'_> {
@@ -669,48 +589,28 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
     }
 
     fn leaf(&mut self, expr: &'a Expr) -> Result<BoundExpression> {
-        leaf(
-            expr,
-            self.input,
-            self.columns,
-            self.lowering.scope,
-            &mut self.lowering.context,
-        )
+        leaf(expr, self.input, self.columns, self.scope)
     }
 
     fn constant_value(&self, expr: &'a Expr) -> Option<ConstantValue> {
-        let mut value = expr.get_val();
-        match expr.get_tp() {
-            ExprType::Int64 => value.read_i64().ok().map(ConstantValue::Int64),
-            ExprType::Uint64 => value.read_u64().ok().map(ConstantValue::Uint64),
-            // The wire carries a FLOAT as its 8-byte double.
-            ExprType::Float32 => value
-                .read_f64()
-                .ok()
-                .map(|v| ConstantValue::Float32(v as f32)),
-            ExprType::Float64 => value.read_f64().ok().map(ConstantValue::Float64),
-            ExprType::MysqlDecimal => value
-                .read_decimal()
-                .ok()
-                .map(|decimal| ConstantValue::Decimal(Arc::new(decimal))),
-            ExprType::Null => Some(ConstantValue::Null),
-            _ => None,
-        }
+        constant(expr, self.scope.config)
+            .ok()
+            .and_then(Constant::diagnostic_value)
     }
 
     fn on_attempt(&mut self, _: &'a Expr) {
         #[cfg(test)]
         crate::tiforth_construction_test::catalog_call();
-        attempt(self.lowering.scope.id);
+        attempt(self.scope.id);
     }
 
     fn on_decline(&mut self, _: &'a Expr, decline: &Decline) {
-        record_decline(self.lowering.scope.id, decline);
+        record_decline(self.scope.id, decline);
     }
 
     #[cfg(all(test, feature = "testexport"))]
     fn on_bound(&mut self, node: &'a Expr, bound: &NodeBinding) -> Result<()> {
-        if let Some(observer) = crate::tiforth_projection_test::lookup(self.lowering.scope.id) {
+        if let Some(observer) = crate::tiforth_projection_test::lookup(self.scope.id) {
             let arguments = bound.call.argument_types().iter();
             observer.lock().unwrap().resolved_arguments.push((
                 node.get_sig(),
@@ -732,88 +632,80 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
     }
 }
 
-/// A column or literal of a resolved expression.
+/// A column or a constant of a resolved expression.
 fn leaf(
     expr: &Expr,
     input: LogicalSchema<'_>,
     columns: &[InputColumn],
     scope: &Scope<'_>,
-    context: &mut EvalContext,
 ) -> Result<BoundExpression> {
-    let ty = field_type(input_field(expr, scope.native))?;
+    let field = input_field(expr, scope.native);
+    if expr.get_tp() != ExprType::ColumnRef {
+        return constant(expr, scope.config)?
+            .bind(&wire(field))
+            .map_err(diagnostic);
+    }
+    let ty = field_type(field)?;
+    let slot = column_offset(expr)
+        .and_then(|slot| scope.physical(slot))
+        .and_then(|slot| position(columns, slot, ty))
+        .ok_or_else(|| diagnostic("unknown resolved column slot"))?;
+    BoundExpression::column(slot, input).map_err(|e| diagnostic(format!("{e:?}")))
+}
+
+/// The datum that Go `encodeDatum` wrote into a constant of the plan. The
+/// value under its declaration is the shared binding's (`Constant::bind`).
+fn constant<'a>(expr: &'a Expr, config: &Arc<EvalConfig>) -> Result<Constant<'a>> {
     let mut v = expr.get_val();
-    match expr.get_tp() {
-        ExprType::ColumnRef => {
-            let slot = column_offset(expr)
-                .and_then(|slot| scope.physical(slot))
-                .and_then(|slot| position(columns, slot, ty))
-                .ok_or_else(|| diagnostic("unknown resolved column slot"))?;
-            BoundExpression::column(slot, input).map_err(|e| diagnostic(format!("{e:?}")))
+    Ok(match expr.get_tp() {
+        ExprType::Null => Constant::Null,
+        ExprType::Int64 => Constant::Int64(v.read_i64().map_err(diagnostic)?),
+        ExprType::Uint64 => Constant::Uint64(v.read_u64().map_err(diagnostic)?),
+        ExprType::Float32 => Constant::Float32(v.read_f64().map_err(diagnostic)?),
+        ExprType::Float64 => Constant::Float64(v.read_f64().map_err(diagnostic)?),
+        ExprType::String | ExprType::Bytes => Constant::Bytes(v),
+        ExprType::MysqlBit => Constant::Bit(v),
+        ExprType::MysqlTime => {
+            let packed = v.read_u64().map_err(diagnostic)?;
+            let stamp = expr.get_field_type().as_accessor().tp() == FieldTypeTp::Timestamp;
+            Constant::Time(if stamp && packed != 0 {
+                // Go sends a TIMESTAMP in UTC. TiKV turns one outside of its
+                // range into zero with a warning; no Go plan has it.
+                let mut context = input_context(config.clone());
+                let time =
+                    Time::from_packed_u64(&mut context, packed, TimeType::Timestamp, MAX_FSP)?;
+                let time = civil_time(time, &mut context)?;
+                if context.warnings.warning_cnt != 0 {
+                    return Err(diagnostic("a TIMESTAMP constant out of range"));
+                }
+                time.packed()
+            } else {
+                packed
+            })
         }
-        ExprType::String | ExprType::Bytes => {
-            BoundExpression::owned_bytes_literal(ty, Some(v.to_vec()))
-                .map_err(|e| diagnostic(format!("{e:?}")))
-        }
-        ExprType::Int64 => BoundExpression::literal(
-            ty,
-            Scalar::I64(Some(
-                v.read_i64().map_err(|e| diagnostic(format!("{e:?}")))?,
-            )),
-        )
-        .map_err(|e| diagnostic(format!("{e:?}"))),
-        ExprType::Uint64 => BoundExpression::literal(
-            ty,
-            Scalar::U64(Some(
-                v.read_u64().map_err(|e| diagnostic(format!("{e:?}")))?,
-            )),
-        )
-        .map_err(|e| diagnostic(format!("{e:?}"))),
-        ExprType::Float32
-        | ExprType::Float64
-        | ExprType::MysqlTime
-        | ExprType::MysqlDuration
-        | ExprType::TiDbVectorFloat32 => typed_literal(expr, context),
+        ExprType::MysqlDuration => Constant::Duration(v.read_i64().map_err(diagnostic)?),
         ExprType::MysqlDecimal => {
-            let decimal = go_decimal_constant(v.read_decimal().map_err(diagnostic)?, expr)
-                .ok_or_else(|| diagnostic("DECIMAL literal cannot reach its declared scale"))?;
-            let SqlKind::Decimal { precision, scale } = ty.kind else {
-                return Err(diagnostic("DECIMAL literal lacks a DECIMAL declaration"));
-            };
-            let value = match column_values::fitted_coefficient(&decimal, precision, scale) {
-                Some(coefficient) => Scalar::Decimal { coefficient, scale },
-                None => Scalar::DecimalIntermediate(column_values::working_decimal(&decimal)?),
-            };
-            BoundExpression::literal(ty, value).map_err(|e| diagnostic(format!("{e:?}")))
+            let decimal = v.read_decimal().map_err(diagnostic)?;
+            Constant::Decimal(column_values::working_decimal(&decimal)?)
         }
+        ExprType::MysqlEnum => {
+            let number = v.read_u64().map_err(diagnostic)?;
+            let member = usize::try_from(number).ok().and_then(|n| n.checked_sub(1));
+            let name = member
+                .and_then(|member| expr.get_field_type().get_elems().get(member))
+                .map_or(&[][..], |name| name.as_bytes());
+            Constant::Enum { number, name }
+        }
+        ExprType::TiDbVectorFloat32 => Constant::Vector(v),
         ExprType::MysqlJson => {
             let encoded = v;
             crate::tiforth_scan::read_json(&mut v)
-                .ok_or_else(|| diagnostic("malformed JSON literal"))?;
+                .ok_or_else(|| diagnostic("malformed JSON constant"))?;
             // The native compiler consumes a single value from the wire payload.
-            let value = &encoded[..encoded.len() - v.len()];
-            BoundExpression::owned_json_literal(ty, value.to_vec())
-                .map_err(|e| diagnostic(format!("{e:?}")))
+            Constant::Json(&encoded[..encoded.len() - v.len()])
         }
-        ExprType::Null => {
-            let value = match ty.kind {
-                SqlKind::Signed { .. } => Scalar::I64(None),
-                SqlKind::Unsigned { .. } => Scalar::U64(None),
-                SqlKind::Binary(_) => Scalar::Bytes(None),
-                SqlKind::DateTime { .. } => Scalar::DateTime(None),
-                SqlKind::Float64 => Scalar::F64(None),
-                SqlKind::Decimal { .. }
-                | SqlKind::Json(_)
-                | SqlKind::Float32
-                | SqlKind::Date
-                | SqlKind::Timestamp { .. }
-                | SqlKind::Duration { .. }
-                | SqlKind::VectorFloat32 { .. } => Scalar::TypedNull(ty),
-                _ => return Err(diagnostic("unrepresentable null")),
-            };
-            BoundExpression::literal(ty, value).map_err(|e| diagnostic(format!("{e:?}")))
-        }
-        other => Err(diagnostic(format!("unrepresentable literal {other:?}"))),
-    }
+        other => return Err(diagnostic(format!("unexpected expression type {other:?}"))),
+    })
 }
 
 /// Each bound input can outlive many pages. A clean input needs no
@@ -1059,6 +951,25 @@ impl SourceColumns {
         }
     }
 
+    /// Decode the `rows` of a native column in place, with holes between them.
+    /// An ENUM or a SET stays raw: TiKV has no decoded SET, and its decoder
+    /// panics on an ENUM number that Go reads as 0. [`words`] reads both.
+    pub(crate) fn decode(
+        &mut self,
+        slot: usize,
+        column: &mut LazyBatchColumn,
+        rows: &[usize],
+    ) -> Result<()> {
+        let field = &self.native[slot];
+        if !matches!(
+            field.as_accessor().tp(),
+            FieldTypeTp::Enum | FieldTypeTp::Set
+        ) {
+            column.ensure_decoded(&mut self.context, field, LogicalRows::from_slice(rows))?;
+        }
+        Ok(())
+    }
+
     /// The `rows` of scan slot `slot`, laid out as `arrow` declares.
     pub(crate) fn array(
         &mut self,
@@ -1074,13 +985,22 @@ impl SourceColumns {
         if let Some(page) = direct.filter(|page| page.has(slot)) {
             return page.read(slot, rows, arrow.data_type(), memory);
         }
+        if arrow.data_type() == &DataType::Null {
+            return Ok(Arc::new(NullArray::new(rows.len())));
+        }
         let json = JsonEncoding::from_arrow_field(arrow).map_err(diagnostic)?;
         if arrow.data_type() == &DataType::Binary && json.is_none() {
+            if let Some(numbers) = numbered::result(field, arrow)? {
+                let word = words(column, field)?;
+                return column_values::read_binary(rows.len(), VARIABLE_INPUT, memory, |index| {
+                    Ok(word(rows[index])?.map(|word| numbers.cell(word as u64)))
+                });
+            }
             return BinaryInput::new(field, self.context.cfg.clone()).read(column, rows, memory);
         }
         if let Some(storage) = IntegerStorage::from_data_type(arrow.data_type()) {
             return Ok(tiforth_types::with_integer_storage!(storage, T => {
-                integer_input::<T>(column, rows, memory)
+                integer_input::<T>(column, field, rows, memory)
             })?);
         }
         column.ensure_decoded(&mut self.context, field, LogicalRows::from_slice(rows))?;
@@ -1091,12 +1011,9 @@ impl SourceColumns {
             let VectorValue::Json(values) = native else {
                 return Err(diagnostic("unexpected BinaryJSON input"));
             };
-            return Ok(column_values::read_binary(
-                rows,
-                arrow.is_nullable(),
-                memory,
-                |row| values.get(row).map(Into::into),
-            )?);
+            return column_values::read_binary(rows.len(), VARIABLE_INPUT, memory, |index| {
+                Ok(values.get(rows[index]))
+            });
         }
         if DecimalIntermediateLayout::from_arrow_field(arrow)
             .map_err(diagnostic)?
@@ -1227,10 +1144,40 @@ const VALID: SiteId = SiteId::host(0x4b03);
 /// unsigned) for a typed Projection or Selection input.
 const NARROWED_INPUT: SiteId = SiteId::host(0x4b0a);
 
+/// The 64-bit word of each row of a column that TiKV stores as an integer: an
+/// integer type, YEAR, BIT, ENUM or SET. A raw column stays raw for the native
+/// consumers.
+fn words<'a>(
+    column: &'a LazyBatchColumn,
+    native: &'a FieldType,
+) -> Result<impl Fn(usize) -> Result<Option<i64>> + 'a> {
+    enum Stored<'a> {
+        Datums(&'a BufferVec),
+        Words(&'a ChunkedVecSized<Int>),
+    }
+    let stored = match column {
+        LazyBatchColumn::Raw(datums) => Stored::Datums(datums),
+        LazyBatchColumn::Decoded(VectorValue::Int(words)) => Stored::Words(words),
+        LazyBatchColumn::Decoded(VectorValue::Enum(values)) => Stored::Words(values.as_vec_int()),
+        _ => return Err(diagnostic("unexpected decoded native input type")),
+    };
+    let numbers = Numbered::of(native);
+    Ok(move |row| {
+        Ok(match (&stored, numbers) {
+            (Stored::Words(words), _) => words.get_option_ref(row).copied(),
+            (Stored::Datums(datums), None) => decode_int_datum(&datums[row])?,
+            (Stored::Datums(datums), Some(numbers)) => {
+                numbers.datum(&datums[row])?.map(|number| number as i64)
+            }
+        })
+    })
+}
+
 /// An integer input at its declared storage. A raw column is decoded straight
-/// into that width; the column stays raw for the native consumers.
+/// into that width.
 fn integer_input<T: IntegerWord>(
     column: &LazyBatchColumn,
+    native: &FieldType,
     rows: &[usize],
     memory: &HostMemory,
 ) -> Result<ArrayRef> {
@@ -1243,16 +1190,12 @@ fn integer_input<T: IntegerWord>(
     let mut values = ScalarLayout::<T::Native>::try_new(rows.len(), 0)
         .and_then(|l| l.try_allocate(memory, site))
         .map_err(|e| diagnostic(format!("{e:?}")))?;
+    let word = words(column, native)?;
     // Both nullable and NOT NULL inputs may contain physical NULLs.
     // Allocate their bitmap only when the first one appears.
     let mut validity: Option<tiforth_memory::AdmittedBitmap> = None;
     for (index, (&row, dest)) in rows.iter().zip(values.as_mut_slice()).enumerate() {
-        let value = match column {
-            LazyBatchColumn::Raw(raw) => decode_int_datum(&raw[row])?,
-            LazyBatchColumn::Decoded(VectorValue::Int(v)) => v.get_option_ref(row).copied(),
-            _ => return Err(diagnostic("unexpected decoded native input type")),
-        };
-        if let Some(v) = value {
+        if let Some(v) = word(row)? {
             // A declared-width value keeps the low bits of TiKV's word.
             *dest = T::store(v);
             if let Some(map) = &mut validity {
@@ -1299,9 +1242,10 @@ pub(crate) struct Scope<'a> {
     /// The slot of the segment's page each child column is, when a
     /// Projection of plain columns moved them.
     pub(crate) aliases: Option<&'a [usize]>,
-    /// The fields a preceding Projection of the fragment bound for its
-    /// outputs, when the segment reads them.
-    pub(crate) upstream: Option<&'a [FieldRef]>,
+    /// The fields of the segment's page, unless it is the scan's.
+    pub(crate) page: Option<&'a [FieldRef]>,
+    /// A Projection of the fragment made the page, not a breaker.
+    pub(crate) projected: bool,
     pub(crate) config: &'a Arc<EvalConfig>,
     pub(crate) statement: &'a RequestStatement,
     pub(crate) id: &'a str,
@@ -1399,17 +1343,20 @@ impl InputColumns {
             sql_type: declared,
             nullable: wire(native).declared_nullable(),
         };
-        let mut boolean = false;
-        if let Some(upstream) = scope.upstream {
-            let bound = upstream
-                .get(offset)
+        if let Some(page) = scope.page {
+            let bound = page
+                .get(slot)
                 .ok_or_else(|| diagnostic("unknown upstream slot"))?;
-            if let Some(imported) = upstream_import(offset, (declared, field.nullable), bound)? {
-                field.sql_type = imported;
-                boolean = true;
+            if scope.projected {
+                if let Some(imported) = upstream_import(slot, (declared, field.nullable), bound)? {
+                    field.sql_type = imported;
+                }
             }
-            field.nullable = bound.is_nullable();
+            if scope.projected {
+                field.nullable = bound.is_nullable();
+            }
         }
+        let boolean = field.sql_type.kind == SqlKind::Boolean;
         let layout = column_layout(field.sql_type);
         self.arrow
             .push(Arc::new(layout.arrow_field(field).map_err(diagnostic)?));
@@ -1445,10 +1392,6 @@ impl InputColumns {
         scope: &Scope<'_>,
         role: Role,
     ) -> Result<Binding<Vec<BoundExpression>>> {
-        if let Some(decline) = uncarried(exprs, scope.native) {
-            record_decline(scope.id, &decline);
-            return Ok(Binding::Native("K11".into()));
-        }
         scope.statement.context()?;
         for expr in exprs {
             self.reference(expr, scope)?;
@@ -1461,26 +1404,18 @@ impl InputColumns {
             .collect();
         let exprs = cast_boolean_arguments(exprs, &boolean, role == Role::Input);
         let schema = self.logical()?;
-        let mut lowering = Lowering {
-            scope,
-            context: input_context(scope.config.clone()),
-        };
         let bound = exprs
             .iter()
             .map(|expr| {
                 let predicate = role == Role::Predicate;
-                lower(expr, schema, &self.columns, predicate, &mut lowering)
+                lower(expr, schema, &self.columns, predicate, scope)
             })
             .collect::<LowerResult<Vec<_>>>();
-        let bound = match bound {
-            Ok(bound) => bound,
-            Err(LowerError::CatalogDeclined(reason)) => return Ok(Binding::Native(reason)),
-            Err(LowerError::Invalid(error)) => return Err(error),
-        };
-        if lowering.context.warnings.warning_cnt != 0 {
-            return Err(diagnostic("literal decoding requires native diagnostics"));
+        match bound {
+            Ok(bound) => Ok(Binding::Bound(bound)),
+            Err(LowerError::CatalogDeclined(reason)) => Ok(Binding::Native(reason)),
+            Err(LowerError::Invalid(error)) => Err(error),
         }
-        Ok(Binding::Bound(bound))
     }
 }
 
@@ -1503,7 +1438,7 @@ pub(crate) fn projection_fields(
     native: &[FieldType],
     bound: &[BoundExpression],
     id: &str,
-) -> Result<Binding<Vec<FieldType>>> {
+) -> Result<Vec<FieldType>> {
     let result = desc
         .get_exprs()
         .iter()
@@ -1518,128 +1453,21 @@ pub(crate) fn projection_fields(
         })
         .collect::<Result<Vec<_>>>()?;
     for (field, expression) in result.iter().zip(bound) {
-        if let Err(decline) =
-            host_binding().check_output(&wire(field), expression.physical_layout())
-        {
-            record_reason(id, || decline.to_string());
-            return Ok(Binding::Native("K11".into()));
-        }
+        host_binding()
+            .check_output(&wire(field), expression.physical_layout())
+            .map_err(diagnostic)?;
     }
     attempt(id);
-    Ok(Binding::Bound(result))
-}
-
-fn unsigned_json_cast(expr: &Expr) -> bool {
-    expr.get_sig() == ScalarFuncSig::CastJsonAsInt
-        && expr.get_field_type().as_accessor().is_unsigned()
-}
-
-/// Use the native compiler when a typed operand needs the host's value
-/// semantics.
-pub(crate) fn requires_native_typed_value(
-    expressions: &[Expr],
-    native: &[FieldType],
-    config: &Arc<EvalConfig>,
-) -> bool {
-    let mut context = input_context(Arc::clone(config));
-    needs_native_values(expressions, native, &mut context) || context.warnings.warning_cnt != 0
-}
-
-fn needs_native_values(
-    expressions: &[Expr],
-    native: &[FieldType],
-    context: &mut EvalContext,
-) -> bool {
-    expressions.iter().any(|expr| {
-        if invalid_temporal_precision(expr.get_field_type()) {
-            return true;
-        }
-        // Go castRealAsString formats a FLOAT argument as float32 and a DOUBLE
-        // argument as float64. TiForth binds castrealasstring only to
-        // CastDoubleAsBytes, so a FLOAT argument would fail to bind. Choose
-        // the native path before delegating; DOUBLE stays delegated. See
-        // docs/mysql-field-mapping.md#input-real-and-decimal-attributes.
-        if expr.get_tp() == ExprType::ScalarFunc
-            && expr.get_sig() == ScalarFuncSig::CastRealAsString
-            && expr
-                .get_children()
-                .first()
-                .is_some_and(|arg| arg.get_field_type().as_accessor().tp() == FieldTypeTp::Float)
-        {
-            return true;
-        }
-        // Go rewrites the values it produces for a FLOAT or DOUBLE (M,D), an
-        // UNSIGNED FLOAT or DOUBLE and a DECIMAL UNSIGNED result. TiForth's
-        // carrier does not record those rules, so such a result stays native.
-        if expr.get_tp() == ExprType::ScalarFunc
-            && field_type(expr.get_field_type()).is_ok()
-            && result_type(expr.get_field_type()).is_err()
-        {
-            return true;
-        }
-        // The runner propagates resolved-binding errors. Leave malformed
-        // literals, values that would change on conversion, and native
-        // decoder diagnostics on the native route before binding.
-        if matches!(
-            expr.get_tp(),
-            ExprType::Float32
-                | ExprType::Float64
-                | ExprType::MysqlTime
-                | ExprType::MysqlDuration
-                | ExprType::TiDbVectorFloat32
-        ) {
-            return typed_literal(expr, context).is_err();
-        }
-        // A DECIMAL literal that cannot be carried to its declared scale
-        // (`go_decimal_constant`) stays native.
-        if expr.get_tp() == ExprType::MysqlDecimal {
-            return expr
-                .get_val()
-                .read_decimal()
-                .is_ok_and(|decimal| go_decimal_constant(decimal, expr).is_none());
-        }
-        if expr.get_tp() == ExprType::ColumnRef {
-            return column_offset(expr)
-                .and_then(|slot| native.get(slot))
-                .is_some_and(invalid_temporal_precision);
-        }
-        // A DECIMAL call binds only where its kernel reads the operands'
-        // layouts (`WireOperand::layout`); the shared binding declines it
-        // otherwise.
-        (expr.get_tp() == ExprType::ScalarFunc && unsigned_json_cast(expr))
-            || needs_native_values(expr.get_children(), native, context)
-    })
-}
-
-/// The value Go evaluates for a DECIMAL literal. Go's `Constant.adjustDecimal`
-/// (pkg/expression/constant.go, 455ad14a) rounds a value with fewer fractional
-/// digits than the constant's declared scale up to that scale each time the
-/// constant is evaluated; a larger scale is kept. Go sends the literal at its
-/// own scale (`convertDecimal` keeps the wire value), and its coprocessor
-/// evaluator pads it the same way, so `1` declared DECIMAL(4,1) is `1.0`.
-/// TiKV's native evaluator reads the wire scale; that difference is recorded,
-/// not followed (#refine:#231). `None` is a padded value past 65 digits, which
-/// stays native.
-fn go_decimal_constant(decimal: Decimal, expr: &Expr) -> Option<Decimal> {
-    let declared = expr.get_field_type().as_accessor().decimal();
-    if declared <= isize::from(decimal.frac_cnt()) {
-        return Some(decimal);
-    }
-    column_values::padded(&decimal, u8::try_from(declared).ok()?)
-}
-
-/// A temporal precision that the shared rules or TiKV's DATE reader reject.
-fn invalid_temporal_precision(f: &FieldType) -> bool {
-    use FieldTypeTp::{Date, DateTime, Duration, Timestamp};
-    matches!(f.as_accessor().tp(), Date | DateTime | Timestamp | Duration) && field_type(f).is_err()
+    Ok(result)
 }
 
 /// How a fragment stage imports a slot the preceding Projection bound as
 /// `bound`, when the slot's FieldType declares `declared`. `Ok(None)`: as
 /// declared. `Ok(Some(BOOLEAN))`: a BOOLEAN result in a BIGINT slot, read as
 /// BOOLEAN. An Int64 word under a BIGINT UNSIGNED declaration is
-/// reinterpreted as read (`column` in `tiforth_stream/linear/pipes.rs`).
-/// Every other difference is a bind error.
+/// reinterpreted as read (`column` in `tiforth_stream/linear/pipes.rs`). There
+/// a FLOAT column narrows the double computed for it, and an ENUM or a SET
+/// cell read as its number gives it. Every other difference is a bind error.
 fn upstream_import(
     slot: usize,
     declared: (SqlType, bool),
@@ -1663,7 +1491,15 @@ fn upstream_import(
         (DataType::Boolean, DataType::Int64 | DataType::UInt64) => {
             Some(SqlType::new(SqlKind::Boolean).map_err(diagnostic)?)
         }
-        (DataType::Int64, DataType::UInt64) => None,
+        (DataType::Int64, DataType::UInt64) | (DataType::Float64, DataType::Float32) => None,
+        (DataType::Binary, _)
+            if matches!(
+                declared.0.kind,
+                SqlKind::EnumOrdinal(_) | SqlKind::SetMask(_)
+            ) =>
+        {
+            None
+        }
         (actual, expected_type) => {
             return Err(diagnostic(format!(
                 "slot {slot} is bound {actual:?} upstream but declared {expected_type:?}"
@@ -1774,7 +1610,8 @@ impl BoundInputs {
         let scope = Scope {
             native,
             aliases: None,
-            upstream: None,
+            page: None,
+            projected: false,
             config: &config,
             statement,
             id,

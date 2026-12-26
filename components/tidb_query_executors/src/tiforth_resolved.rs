@@ -61,7 +61,6 @@ pub(crate) fn node_kind(expr: &Expr) -> NodeKind {
     match expr.get_tp() {
         ExprType::ColumnRef => NodeKind::Column,
         ExprType::ScalarFunc => NodeKind::Call(scalar_sig(expr)),
-        // Go serializes a KindBinaryLiteral constant as MysqlBit.
         ExprType::MysqlBit => NodeKind::Constant(ConstantKind::BinaryLiteral),
         _ => NodeKind::Constant(ConstantKind::Other),
     }

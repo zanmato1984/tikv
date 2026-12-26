@@ -47,6 +47,7 @@ use super::{
     CIVIL_STATUS, Decoder, FIXED_VALUES, INT_VALIDITY, INT_VALUES, IntRange, Kind, OFFSETS,
     PAYLOAD, Source, Staged, VALIDITY, memory_error,
 };
+use crate::tiforth_projection::{numbered::Numbered, read_binary};
 
 /// A decoded column, before the page is split into Arrow pages.
 pub(super) enum Pending {
@@ -213,6 +214,14 @@ pub(super) fn column(
             Pending::Fixed(Arc::new(DurationNanosecondArray::new(values, nulls)))
         }
         Kind::Bytes => variable(VarKind::Bytes, DataType::Binary, native, staged, limit, at)?,
+        Kind::Numbered => {
+            let numbers = Numbered::of(native).ok_or_else(|| not_stored(native))?;
+            // A cell is short and a page has a thousand rows: its offsets fit.
+            Pending::Fixed(read_binary(limit, PAYLOAD, memory, |row| {
+                let number = number(numbers, native, staged.source(at(row)))?;
+                Ok(number.map(|number| numbers.cell(number)))
+            })?)
+        }
         Kind::Json => variable(VarKind::Json, DataType::Binary, native, staged, limit, at)?,
         Kind::Vector { item } => variable(
             VarKind::Vector,
@@ -299,8 +308,13 @@ fn ints<T: IntegerWord>(
     range: Option<IntRange>,
     memory: &HostMemory,
 ) -> Result<Pending> {
+    let numbers = Numbered::of(native);
     let (values, nulls) = fixed::<T::Native>(limit, INT_VALUES, INT_VALIDITY, memory, |row| {
-        let word = match staged.source(at(row)) {
+        let source = staged.source(at(row));
+        if let Some(numbers) = numbers {
+            return Ok(number(numbers, native, source)?.map(|number| T::store(number as i64)));
+        }
+        let word = match source {
             // `write_v2_as_datum` and `decode_int_datum` in one step: the
             // word, sign-extended or reinterpreted as the declaration's
             // signedness reads its payload.
@@ -318,6 +332,17 @@ fn ints<T: IntegerWord>(
     })?;
     let array = PrimitiveArray::<T>::new(values, nulls);
     Ok(Pending::Fixed(Arc::new(array)))
+}
+
+/// The number of an ENUM, a SET or a BIT cell.
+fn number(numbers: Numbered<'_>, native: &FieldType, source: Source<'_>) -> Result<Option<u64>> {
+    match source {
+        Source::Word(word) => numbers.number(word as u64).map(Some),
+        Source::Datum(datum) => numbers.datum(datum),
+        Source::Null => Ok(None),
+        Source::Int(_) => Err(not_stored(native)),
+        Source::V2(_) => Err(unstaged(native)),
+    }
 }
 
 fn real(native: &FieldType, source: Source<'_>) -> Result<Option<Real>> {

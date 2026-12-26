@@ -5,13 +5,13 @@
 //! data path carries. The SQL type of a declaration comes from the shared
 //! wire field rules; each adapter decides which declarations it routes.
 use codec::prelude::NumberDecoder;
-use tidb_query_datatype::FieldTypeTp;
+use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tiforth_host_binding::{CarrierSupport, DecimalCarrier, WireField};
 use tiforth_types::mysql::WireFieldType;
 use tipb::{Expr, ExprType, FieldType};
 
-/// The codes TiKV's typed inputs, literal decoders and output writers carry.
-/// ENUM and SET integer views are not carried. DECIMAL crosses as TiKV's
+/// The codes TiKV's typed inputs, literal decoders and output writers carry:
+/// every type a TiDB column or expression can have. DECIMAL crosses as TiKV's
 /// working value (`DecimalIntermediate` words), see `BoundInputs::new`.
 pub(crate) const TIKV_CARRIERS: CarrierSupport = CarrierSupport::new(
     &[
@@ -20,10 +20,14 @@ pub(crate) const TIKV_CARRIERS: CarrierSupport = CarrierSupport::new(
         FieldTypeTp::Int24 as i32,
         FieldTypeTp::Long as i32,
         FieldTypeTp::LongLong as i32,
+        FieldTypeTp::Year as i32,
+        FieldTypeTp::Bit as i32,
         FieldTypeTp::Float as i32,
         FieldTypeTp::Double as i32,
         FieldTypeTp::NewDecimal as i32,
         FieldTypeTp::Json as i32,
+        FieldTypeTp::Enum as i32,
+        FieldTypeTp::Set as i32,
         FieldTypeTp::Date as i32,
         FieldTypeTp::DateTime as i32,
         FieldTypeTp::Timestamp as i32,
@@ -36,41 +40,19 @@ pub(crate) const TIKV_CARRIERS: CarrierSupport = CarrierSupport::new(
         FieldTypeTp::Blob as i32,
         FieldTypeTp::MediumBlob as i32,
         FieldTypeTp::LongBlob as i32,
+        FieldTypeTp::Null as i32,
     ],
-    false,
+    true,
     DecimalCarrier::Working,
 )
-// Projection and grouped aggregation share the result writer. Vector
-// operands are readable, but cannot yet leave the fragment.
-.with_output_codes(&[
-    FieldTypeTp::Tiny as i32,
-    FieldTypeTp::Short as i32,
-    FieldTypeTp::Int24 as i32,
-    FieldTypeTp::Long as i32,
-    FieldTypeTp::LongLong as i32,
-    FieldTypeTp::Float as i32,
-    FieldTypeTp::DateTime as i32,
-    FieldTypeTp::Timestamp as i32,
-    FieldTypeTp::Duration as i32,
-    FieldTypeTp::Double as i32,
-    FieldTypeTp::NewDecimal as i32,
-    FieldTypeTp::Json as i32,
-    FieldTypeTp::Date as i32,
-    FieldTypeTp::VarChar as i32,
-    FieldTypeTp::VarString as i32,
-    FieldTypeTp::String as i32,
-    FieldTypeTp::TinyBlob as i32,
-    FieldTypeTp::Blob as i32,
-    FieldTypeTp::MediumBlob as i32,
-    FieldTypeTp::LongBlob as i32,
-])
 .with_decimal_outputs(&[DecimalCarrier::Working, DecimalCarrier::Fitted]);
 
 /// TiDB's declaration as the plan states it: the collation keeps its
 /// framework sign and the charset name is passed as is. For an omitted
-/// string collation, Go ProtoToCollation uses mysql.DefaultCollationID
-/// (utf8mb4_bin). TiKV's Collation::from_i32(0) uses the legacy no-pad
-/// behavior. Explicit, including negative, IDs still go through resolution.
+/// string, ENUM or SET collation, Go ProtoToCollation uses
+/// mysql.DefaultCollationID (utf8mb4_bin). TiKV's Collation::from_i32(0) uses
+/// the legacy no-pad behavior. Explicit, including negative, IDs still go
+/// through resolution.
 pub(crate) fn wire(f: &FieldType) -> WireField<'_> {
     WireField {
         ty: WireFieldType {
@@ -83,11 +65,20 @@ pub(crate) fn wire(f: &FieldType) -> WireField<'_> {
             array: f.get_array(),
         },
         collate: match f.get_collate() {
-            0 if matches!(f.get_tp(), 15 | 249..=254) => 46,
+            0 if matches!(f.get_tp(), 15 | 247..=254) => 46,
             id => id,
         },
         charset: f.get_charset(),
     }
+}
+
+/// Whether the declaration reads an ENUM or a SET column as its number. Go
+/// marks the operand of a cast to an integer so (`WrapWithCastAsInt`).
+pub(crate) fn reads_number(f: &FieldType) -> bool {
+    matches!(f.as_accessor().tp(), FieldTypeTp::Enum | FieldTypeTp::Set)
+        && f.as_accessor()
+            .flag()
+            .contains(FieldTypeFlag::ENUM_SET_AS_INT)
 }
 
 /// The offset a plain column reference names.

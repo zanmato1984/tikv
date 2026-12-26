@@ -81,6 +81,8 @@ impl View<'_> {
             Value::Duration(value) => out.write_evaluable_datum_duration(value)?,
             Value::Bytes(value) => out.write_evaluable_datum_bytes(value)?,
             Value::Json(value) => out.write_evaluable_datum_json(value)?,
+            // Go decodes these three from an unsigned datum only.
+            Value::Number(number) => out.write_evaluable_datum_int(number as i64, true)?,
             Value::Vector(value) => out.write_evaluable_datum_vector_float32(value)?,
         }
         Ok(())

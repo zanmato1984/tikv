@@ -13,11 +13,11 @@ use async_trait::async_trait;
 use codec::prelude::NumberEncoder;
 use tidb_query_common::{Result, metrics::ExecutorName, storage::IntervalRange};
 #[cfg(test)]
-use tidb_query_datatype::codec::{batch::LazyBatchColumn, data_type::VectorValue};
+use tidb_query_datatype::codec::data_type::VectorValue;
 use tidb_query_datatype::{
     FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
     builder::FieldTypeBuilder,
-    codec::batch::LazyBatchColumnVec,
+    codec::batch::{LazyBatchColumn, LazyBatchColumnVec},
     expr::{EvalConfig, EvalWarnings},
 };
 use tiforth_expression::BoundExpression;
@@ -51,7 +51,7 @@ use crate::{
     tiforth_budget::Budget,
     tiforth_direct::DirectColumns,
     tiforth_memory::OperatorMemory,
-    tiforth_projection::resolved::{Binding, Role, requires_native_typed_value},
+    tiforth_projection::resolved::{Binding, Role},
     tiforth_resolved::RequestStatement,
     tiforth_run::{Run, Step, diagnostic},
     tiforth_stream::linear::{Builder, Charge, Compiled, Stages, field_of},
@@ -61,7 +61,9 @@ use crate::{
 #[derive(Default)]
 struct Arguments {
     exprs: Vec<Expr>,
-    columns: Vec<(usize, usize)>,
+    /// The slot of each plain column, by its offset and whether the reference
+    /// reads an ENUM or a SET as its number.
+    columns: Vec<((usize, bool), usize)>,
 }
 
 impl Arguments {
@@ -70,10 +72,14 @@ impl Arguments {
         if expr.get_tp() == ExprType::ColumnRef {
             let offset = crate::tiforth_field::column_offset(expr)
                 .ok_or_else(|| diagnostic("invalid input column offset"))?;
-            if let Some((_, slot)) = self.columns.iter().find(|(i, _)| *i == offset) {
+            let column = (
+                offset,
+                crate::tiforth_field::reads_number(expr.get_field_type()),
+            );
+            if let Some((_, slot)) = self.columns.iter().find(|(read, _)| *read == column) {
                 return Ok(*slot);
             }
-            self.columns.push((offset, next));
+            self.columns.push((column, next));
         }
         self.exprs.push(expr.clone());
         Ok(next)
@@ -100,28 +106,6 @@ fn field(expr: &Expr, native: &[FieldType]) -> Result<FieldType> {
             .ok_or_else(|| diagnostic("unknown group column"));
     }
     Ok(expr.get_field_type().clone())
-}
-
-// Go 455ad14a builtin_arithmetic.go:319 and builtin_arithmetic_vec.go:496,
-// like TiKV RealPlus::calc, add finite doubles without storage rounding.
-// A protobuf field with only tp set reads as (0,0). Even when (M,D) is
-// present, the group key or aggregate argument consumes the working sum.
-// Only change the private binding copy. The response uses the request's
-// original field, and conversions and UNSIGNED results keep their checks.
-fn working_real_addition(expr: &mut Expr) {
-    let field = expr.get_field_type();
-    if expr.get_tp() == ExprType::ScalarFunc
-        && expr.get_sig() == tipb::ScalarFuncSig::PlusReal
-        && field.get_tp() == FieldTypeTp::Double as i32
-        && !field.as_accessor().is_unsigned()
-        && field.get_flen() >= 0
-        && field.get_decimal() >= 0
-    {
-        expr.mut_field_type().set_decimal(-1);
-    }
-    for child in expr.mut_children().iter_mut() {
-        working_real_addition(child);
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -350,9 +334,6 @@ fn descriptor(
         fields.push(field(key, native)?);
         counts.push(input.is_count(key));
     }
-    for expr in &mut inputs.exprs {
-        working_real_addition(expr);
-    }
     let arguments = inputs.exprs.split_off(key_slots);
     Ok(Binding::Bound((
         GroupedInputs {
@@ -466,9 +447,6 @@ impl Builder {
             .iter()
             .map(|item| Ok((arguments.add(item.get_expr())?, item.get_desc())))
             .collect::<Result<Vec<_>>>()?;
-        if requires_native_typed_value(&arguments.exprs, &native, self.config()) {
-            return Ok(Binding::Native("K12".into()));
-        }
         let bound = match self.bind(&arguments.exprs, statement, id, Role::Input)? {
             Binding::Bound(bound) => bound,
             Binding::Native(reason) => return Ok(Binding::Native(reason)),
@@ -1117,9 +1095,14 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
     }
 }
 
-fn append(dest: &mut LazyBatchColumnVec, src: &mut LazyBatchColumnVec) {
+/// Append the columns of a later page of the same result. A SET column is raw:
+/// TiKV has no decoded form of it.
+pub(crate) fn append(dest: &mut LazyBatchColumnVec, src: &mut LazyBatchColumnVec) {
     for (out, part) in dest.as_mut_slice().iter_mut().zip(src.as_mut_slice()) {
-        out.mut_decoded().append(part.mut_decoded());
+        match (out, part) {
+            (LazyBatchColumn::Raw(out), LazyBatchColumn::Raw(part)) => out.copy_from(part),
+            (out, part) => out.mut_decoded().append(part.mut_decoded()),
+        }
     }
 }
 
@@ -1281,46 +1264,6 @@ impl BlockingPlan {
     }
 }
 
-#[test]
-fn only_signed_double_sums_bind_without_storage_rounding() {
-    use tipb::ScalarFuncSig;
-
-    let mut sum = Expr::default();
-    sum.set_tp(ExprType::ScalarFunc);
-    sum.set_sig(ScalarFuncSig::PlusReal);
-    sum.mut_field_type().set_tp(FieldTypeTp::Double as i32);
-    let mut binding = sum.clone();
-    working_real_addition(&mut binding);
-    assert_eq!(binding.get_field_type().get_decimal(), -1);
-    assert!(!binding.get_field_type().has_flen());
-
-    sum.mut_field_type().set_flen(22);
-    sum.mut_field_type().set_decimal(3);
-    let mut cast = sum.clone();
-    cast.set_sig(ScalarFuncSig::CastRealAsReal);
-    cast.mut_children().push(sum.clone());
-    working_real_addition(&mut cast);
-    assert_eq!(cast.get_field_type(), sum.get_field_type());
-    let child = cast.get_children()[0].get_field_type();
-    assert_eq!((child.get_flen(), child.get_decimal()), (22, -1));
-
-    let mut unsigned = sum.clone();
-    unsigned
-        .mut_field_type()
-        .set_flag(FieldTypeFlag::UNSIGNED.bits());
-    let mut float = sum.clone();
-    float.mut_field_type().set_tp(FieldTypeTp::Float as i32);
-    let mut invalid = sum.clone();
-    invalid.mut_field_type().set_flen(-2);
-    let mut literal = sum;
-    literal.set_tp(ExprType::Float64);
-    for original in [unsigned, float, invalid, literal] {
-        let mut copy = original.clone();
-        working_real_addition(&mut copy);
-        assert_eq!(copy, original);
-    }
-}
-
 /// TK-4: a host declaration that matches the operator's schema is that
 /// schema; a differing field is the only one rebuilt.
 #[test]
@@ -1348,15 +1291,19 @@ fn host_output_schema_shares_what_already_matches() {
 /// and reads only its own.
 #[test]
 fn a_refused_hash_aggregate_leaves_the_fragment_unchanged() {
+    use tipb::ScalarFuncSig;
     use tipb_helper::ExprDefBuilder;
 
-    let fields: [FieldType; 2] = [FieldTypeTp::Geometry.into(), FieldTypeTp::LongLong.into()];
+    let fields: [FieldType; 2] = [FieldTypeTp::LongLong.into(), FieldTypeTp::LongLong.into()];
+    // No kernel computes UUID.
+    let refused = ExprDefBuilder::scalar_func(ScalarFuncSig::Uuid, FieldTypeTp::LongLong)
+        .push_child(ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong));
     let mut count = ExprDefBuilder::aggr_func(ExprType::Count, FieldTypeTp::LongLong)
-        .push_child(ExprDefBuilder::column_ref(0, FieldTypeTp::Geometry))
+        .push_child(refused)
         .build();
     count.set_agg_func_mode(AggFunctionMode::Partial1Mode);
-    // COUNT(col0) under GROUP BY col1: the key binds before the argument is
-    // refused.
+    // COUNT(UUID(col0)) under GROUP BY col1: the key binds before the argument
+    // is refused.
     let mut request = Aggregation::default();
     request
         .mut_group_by()

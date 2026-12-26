@@ -231,8 +231,7 @@ impl Source {
                     native = &mut copy;
                 }
                 if !(all || selected_only) {
-                    let rows = LogicalRows::from_slice(active);
-                    native.ensure_decoded(&mut reader.context, &reader.native[slot], rows)?;
+                    reader.decode(slot, native, active)?;
                 }
             }
             let array = reader.array(

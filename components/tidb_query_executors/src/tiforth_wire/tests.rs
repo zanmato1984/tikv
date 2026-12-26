@@ -155,9 +155,7 @@ fn today(
         batch = Some(match batch.take() {
             None => written,
             Some(mut batch) => {
-                for (into, from) in batch.as_mut_slice().iter_mut().zip(written.as_mut_slice()) {
-                    into.mut_decoded().append(from.mut_decoded());
-                }
+                crate::tiforth_grouped::append(&mut batch, &mut written);
                 batch
             }
         });
@@ -192,6 +190,7 @@ fn wire(
 }
 
 /// Both encodings agree with today's path. Returns whether they succeeded.
+/// TiKV has no chunk form of a SET: the runner answers in datums.
 fn assert_same(
     output: &ArrowOutput,
     schema: &[FieldType],
@@ -199,7 +198,11 @@ fn assert_same(
     ctx: &mut EvalContext,
 ) -> bool {
     let mut ok = true;
+    let set = |field: &FieldType| field.get_tp() == FieldTypeTp::Set as i32;
     for encode in [EncodeType::TypeChunk, EncodeType::TypeDefault] {
+        if encode == EncodeType::TypeChunk && schema.iter().any(set) {
+            continue;
+        }
         let expected = today(output, schema, offsets, encode, ctx).map_err(|e| e.to_string());
         let actual = wire(output, schema, offsets, encode, ctx).map_err(|e| e.to_string());
         assert_eq!(
@@ -794,9 +797,56 @@ fn json_matches_the_write_back() {
     }
 }
 
+/// Columns that TiKV stores as numbers. A YEAR keeps the sign of its flag, as
+/// every integer does, and a BIT has TiDB's UNSIGNED flag.
+#[test]
+fn numbered_columns_match_the_write_back() {
+    let named = |number: u64, names: &str| [&number.to_le_bytes()[..], names.as_bytes()].concat();
+    let unsigned = FieldTypeFlag::UNSIGNED;
+    let mut e = plain(FieldTypeTp::Enum);
+    e.set_elems(vec!["b".to_owned(), String::new(), "a".to_owned()].into());
+    let mut s = plain(FieldTypeTp::Set);
+    s.set_elems(vec!["x".to_owned(), "yy".to_owned()].into());
+    let enums = [(0, ""), (1, "b"), (2, ""), (3, "a")].map(|(n, names)| named(n, names));
+    let sets = [(0, ""), (1, "x"), (2, "yy"), (3, "x,yy")].map(|(n, names)| named(n, names));
+    // An empty cell is the value 0.
+    let mut cases = vec![
+        (e, vec![enums.to_vec(), vec![vec![]]].concat()),
+        (s, vec![sets.to_vec(), vec![vec![]]].concat()),
+    ];
+    for width in [1, 8, 9, 64] {
+        let mut bit = declared(FieldTypeTp::Bit, 0, unsigned);
+        bit.set_flen(width);
+        let bytes = (width as usize).div_ceil(8);
+        // The last cell is a constant with fewer bytes than the column.
+        let cells = [vec![0; bytes], vec![1; bytes], vec![0xff; bytes], vec![1]];
+        cases.push((bit, cells.to_vec()));
+    }
+    for (native, cells) in cases {
+        let field = resolved::field_type(&native)
+            .unwrap()
+            .arrow_field("numbered", true)
+            .unwrap();
+        shapes_of(WriteBack::Projection, &native, &field, |valid| {
+            binary(valid, |row| cells[row % cells.len()].clone())
+        });
+    }
+    let field = Field::new("year", DataType::UInt16, true);
+    for flag in [FieldTypeFlag::empty(), unsigned] {
+        let native = declared(FieldTypeTp::Year, 0, flag);
+        shapes_of(WriteBack::Projection, &native, &field, |valid| {
+            primitive::<UInt16Type>(valid, 9, |row| [0, 1901, 2155][row % 3])
+        });
+    }
+    let field = Field::new("null", DataType::Null, true);
+    let native = plain(FieldTypeTp::Null);
+    shapes_of(WriteBack::Projection, &native, &field, |_| {
+        new_null_array(&DataType::Null, ROWS)
+    });
+}
+
 #[test]
 fn vectors_match_the_native_encoder() {
-    // No write-back reads List<Float32>; compare with native vector columns.
     let cells: [Option<Vec<f32>>; 5] = [
         Some(vec![1.0, 2.0]),
         Some(vec![]),
@@ -867,6 +917,7 @@ fn vectors_match_the_native_encoder() {
             .unwrap();
         let actual = wire(&output, schema, &[0], EncodeType::TypeDefault, &mut ctx).unwrap();
         assert_eq!(actual, expected);
+        assert!(assert_same(&output, schema, &[0], &mut ctx));
     }
 }
 
@@ -1031,27 +1082,13 @@ fn bound_kinds_match_the_projection_write_back() {
             vec![new_null_array(arrow.data_type(), 1)],
         );
         let schema = std::slice::from_ref(field);
-        let written = crate::tiforth_projection::output_columns(&batch, schema).is_ok();
-        let bound = WireColumn::bind(field, &arrow, 0).is_ok();
-        // A vector can only leave through the encoder.
-        let vector = matches!(sql_type.kind, SqlKind::VectorFloat32 { .. });
-        assert_eq!(
-            bound,
-            written || vector,
-            "{field:?} {sql_type:?} {layout:?}"
-        );
-        if written {
-            let output = arrow_output(WriteBack::Projection, vec![(batch, None)]);
-            assert!(assert_same(&output, schema, &[0], ctx), "{field:?}");
-        }
+        let output = arrow_output(WriteBack::Projection, vec![(batch, None)]);
+        assert!(assert_same(&output, schema, &[0], ctx), "{field:?}");
     }
 
     let mut ctx = EvalContext::default();
     for tp in (0..=255).filter_map(FieldTypeTp::from_i32) {
-        if matches!(
-            tp,
-            Unspecified | Null | Year | NewDate | Bit | Enum | Set | Geometry
-        ) {
+        if matches!(tp, Unspecified | NewDate | Geometry) {
             continue;
         }
         let mut field = FieldType::from(tp);
@@ -1059,6 +1096,7 @@ fn bound_kinds_match_the_projection_write_back() {
         field.set_charset("binary".into());
         field.set_flen(if tp == TiDbVectorFloat32 { -1 } else { 20 });
         field.set_decimal(if matches!(tp, Float | Double) { -1 } else { 0 });
+        field.set_elems(vec!["a".to_owned(), "b".to_owned()].into());
         let ty = resolved::field_type(&field).unwrap();
         check(&field, ty, PhysicalLayout::Default, &mut ctx);
         if tp == LongLong {

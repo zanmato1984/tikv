@@ -6,7 +6,6 @@ use std::sync::Arc;
 use arrow_array::ArrayRef;
 use tidb_query_common::Result;
 use tidb_query_datatype::{
-    FieldTypeAccessor, FieldTypeFlag,
     codec::{
         batch::LazyBatchColumn,
         data_type::{LogicalRows, VectorValue},
@@ -16,7 +15,10 @@ use tidb_query_datatype::{
 use tiforth_memory::HostMemory;
 use tipb::FieldType;
 
-use super::{column_values::read_binary, diagnostic};
+use super::{
+    column_values::{VARIABLE_INPUT, read_binary},
+    diagnostic,
+};
 
 pub(super) struct BinaryInput<'a> {
     field: &'a FieldType,
@@ -44,13 +46,8 @@ impl<'a> BinaryInput<'a> {
         let LazyBatchColumn::Decoded(VectorValue::Bytes(values)) = column else {
             return Err(diagnostic("unexpected VARBINARY input"));
         };
-        let nullable = !self
-            .field
-            .as_accessor()
-            .flag()
-            .contains(FieldTypeFlag::NOT_NULL);
-        read_binary(rows, nullable, memory, |row| {
-            values.get(row).map(Into::into)
+        read_binary(rows.len(), VARIABLE_INPUT, memory, |index| {
+            Ok(values.get(rows[index]))
         })
     }
 }
@@ -58,7 +55,7 @@ impl<'a> BinaryInput<'a> {
 #[cfg(test)]
 mod tests {
     use arrow_array::{Array, BinaryArray};
-    use tidb_query_datatype::FieldTypeTp;
+    use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp};
     use tiforth_memory::ScalarLayout;
     use tikv_util::memory::MemoryQuota;
 

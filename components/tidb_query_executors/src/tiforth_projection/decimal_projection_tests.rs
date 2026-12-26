@@ -751,7 +751,7 @@ fn wire_literals_match_native_working_words_and_binary_json() {
     assert_eq!(original.warnings.warning_cnt, 0);
     assert_eq!(delegated.warnings.warning_cnt, 0);
     // Go evaluates a literal with fewer fractional digits than its
-    // declaration at the declared scale (`go_decimal_constant`); TiKV's native
+    // declaration at the declared scale (`Constant.adjustDecimal`); TiKV's native
     // evaluator keeps the wire scale (#refine:#231). The padded literals fit
     // (5,4), so they come back through the fitted writer with one integer
     // word, as any fitted DECIMAL does. A wider wire scale is kept by both.

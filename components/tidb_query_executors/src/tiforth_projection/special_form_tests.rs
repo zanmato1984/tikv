@@ -23,7 +23,7 @@ use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
 use crate::{
     interface::{BatchExecIsDrain, BatchExecuteResult, BatchExecutor},
     projection_executor::BatchProjectionExecutor,
-    tiforth_projection::{Plan, resolved::requires_native_typed_value},
+    tiforth_projection::Plan,
     tiforth_projection_test::observe,
     util::mock_executor::MockExecutor,
 };
@@ -156,7 +156,6 @@ fn both(
     crate::tiforth_projection_test::Observation,
 ) {
     let config = Arc::new(EvalConfig::from_flag(Flag::TRUNCATE_AS_WARNING));
-    assert!(!requires_native_typed_value(&exprs, fields, &config));
     let mut native = BatchProjectionExecutor::new(
         config.clone(),
         source(fields, columns(), &config),

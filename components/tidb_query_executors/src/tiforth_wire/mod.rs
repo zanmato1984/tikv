@@ -48,7 +48,7 @@ use broken_pipeline::traits::arrow::Batch;
 use smallvec::SmallVec;
 use tidb_query_common::{Result, error::Error};
 use tidb_query_datatype::{
-    FieldTypeAccessor,
+    FieldTypeAccessor, FieldTypeTp,
     codec::{
         batch::LazyBatchColumnVec,
         chunk::Column,
@@ -64,7 +64,9 @@ use tipb::FieldType;
 
 use crate::tiforth_projection::{
     civil_cell, civil_column, civil_time, decimal_digits, diagnostic, duration, duration_fsp,
-    fitted_decimal, json_cell, resolved,
+    fitted_decimal, json_cell,
+    numbered::{self, Numbered, bit_number, enum_set},
+    resolved,
 };
 
 /// Rows of one page in output order. None is every row of the (possibly
@@ -215,21 +217,13 @@ impl ArrowOutput {
     /// Today's write-back converts every column of every page, in page and
     /// slot order, before any byte of the response is encoded, and stops at
     /// its first failure. Report that failure ahead of `error`, which came
-    /// later on the same pages. A page with a vector result has no
-    /// write-back to compare with. Only error paths call this.
+    /// later on the same pages. Only error paths call this.
     pub(crate) fn precede(&self, error: Error, schema: &[FieldType]) -> Error {
         if self.writer == WriteBack::Scan {
             return error;
         }
-        let vector = |page: &&ArrowPage| {
-            let fields = page.batch.schema_ref().fields();
-            fields
-                .iter()
-                .any(|field| matches!(field.data_type(), DataType::List(_)))
-        };
         self.pages
             .iter()
-            .filter(|page| !vector(page))
             .find_map(|page| self.writer.columns(&page.batch, schema).err())
             .unwrap_or(error)
     }
@@ -350,7 +344,7 @@ struct WireColumn {
     /// The TypeChunk slot width native `Column::new` takes from the field
     /// type; None for a variable-width column.
     width: Option<usize>,
-    tp: i32,
+    tp: FieldTypeTp,
 }
 
 /// The Arrow storage of a result slot and the conversion its write-back
@@ -380,8 +374,15 @@ enum CellKind {
     },
     Bytes,
     Json,
-    /// `List<Float32>`, which no write-back reads today.
+    /// An ENUM or a SET cell, which is the bytes of its chunk cell.
+    EnumSet,
+    /// The last bytes of a BIT value; a chunk cell has `bytes` of them.
+    Bit {
+        bytes: usize,
+    },
     Vector,
+    /// The type NULL: every row, whatever Arrow says about validity.
+    Null,
 }
 
 impl WireColumn {
@@ -395,7 +396,7 @@ impl WireColumn {
             data_type: field.data_type().clone(),
             unsigned: accessor.is_unsigned(),
             width: (width > 0).then_some(width),
-            tp: native.get_tp(),
+            tp: accessor.tp(),
         })
     }
 
@@ -412,12 +413,20 @@ impl WireColumn {
                 CellKind::Words | CellKind::Decimal128 { .. } | CellKind::Decimal256 { .. },
                 Some(width),
             ) => width == std::mem::size_of::<Decimal>(),
-            (CellKind::Bytes | CellKind::Json | CellKind::Vector, None) => true,
+            (
+                CellKind::Bytes
+                | CellKind::Json
+                | CellKind::EnumSet
+                | CellKind::Bit { .. }
+                | CellKind::Vector
+                | CellKind::Null,
+                None,
+            ) => true,
             _ => false,
         };
         if !fits {
             return Err(other_err!(
-                "TiForth response: a {:?} result cannot fill a chunk column of field type {}",
+                "TiForth response: a {:?} result cannot fill a chunk column of field type {:?}",
                 self.kind,
                 self.tp
             ));
@@ -453,6 +462,9 @@ impl WireColumn {
             CellKind::Duration { fsp } => Values::Duration(downcast(array)?, fsp),
             CellKind::Bytes => Values::Bytes(downcast(array)?),
             CellKind::Json => Values::Json(downcast(array)?),
+            CellKind::EnumSet => Values::EnumSet(downcast(array)?),
+            CellKind::Bit { bytes } => Values::Bit(downcast(array)?, bytes),
+            CellKind::Null => Values::Null,
             CellKind::Vector => {
                 let list: &ListArray = downcast(array)?;
                 Values::Vector(list, downcast(list.values().as_ref())?)
@@ -507,9 +519,14 @@ fn projection_kind(native: &FieldType, field: &Field) -> Result<CellKind> {
             {
                 CellKind::Json
             } else {
-                CellKind::Bytes
+                match numbered::result(native, field)? {
+                    None => CellKind::Bytes,
+                    Some(Numbered::Bit(bytes)) => CellKind::Bit { bytes },
+                    Some(Numbered::Enum(_) | Numbered::Set(_)) => CellKind::EnumSet,
+                }
             }
         }
+        DataType::Null => CellKind::Null,
         DataType::List(item) if item.data_type() == &DataType::Float32 => CellKind::Vector,
         _ => return Err(diagnostic("unexpected projection result type")),
     })
@@ -564,7 +581,10 @@ enum Values<'a> {
     Duration(&'a DurationNanosecondArray, u8),
     Bytes(&'a BinaryArray),
     Json(&'a BinaryArray),
+    EnumSet(&'a BinaryArray),
+    Bit(&'a BinaryArray, usize),
     Vector(&'a ListArray, &'a Float32Array),
+    Null,
 }
 
 /// One converted cell, as the write-back stores it in a TiKV column.
@@ -576,6 +596,8 @@ enum Value<'a> {
     Duration(Duration),
     Bytes(&'a [u8]),
     Json(JsonRef<'a>),
+    /// The number of an ENUM, a SET or a BIT.
+    Number(u64),
     Vector(VectorFloat32Ref<'a>),
 }
 
@@ -590,14 +612,15 @@ struct View<'a> {
 }
 
 impl<'a> View<'a> {
+    /// An array of the type NULL has no validity.
     fn is_null(&self, row: usize) -> bool {
-        self.array.is_null(row)
+        matches!(self.values, Values::Null) || self.array.is_null(row)
     }
 
     /// The cell at physical row `row`, converted as the write-back converts
     /// it. None is SQL NULL, whatever the slot holds.
     fn value(&mut self, row: usize) -> Result<Option<Value<'a>>> {
-        use crate::tiforth_projection::{real, working_decimal_cell};
+        use crate::tiforth_projection::{real, stored_real, working_decimal_cell};
         if let Values::Civil(dates, kind) = self.values {
             let Some(date) = civil_cell(&dates, row)? else {
                 return Ok(None);
@@ -605,14 +628,17 @@ impl<'a> View<'a> {
             let decoder = self.decoder.get_or_insert_with(EvalContext::default);
             return Ok(Some(Value::Time(civil_time(decoder, date, kind)?)));
         }
-        if self.array.is_null(row) {
+        if self.is_null(row) {
             return Ok(None);
         }
         Ok(Some(match self.values {
             Values::Int(ints) => Value::Int(ints.word(row)),
             Values::Bool(array) => Value::Int(i64::from(array.value(row))),
             Values::F32(array) => Value::Real(real(f64::from(array.value(row)))?.into_inner()),
-            Values::F64(array) => Value::Real(real(array.value(row))?.into_inner()),
+            Values::F64(array) => {
+                let value = stored_real(array.value(row), self.column.tp);
+                Value::Real(real(value)?.into_inner())
+            }
             Values::Words(array) => Value::Decimal(working_decimal_cell(array.value(row))?),
             Values::Decimal128(array, precision, scale) => Value::Decimal(fitted_decimal(
                 i256::from(array.value(row)),
@@ -626,6 +652,9 @@ impl<'a> View<'a> {
             Values::Duration(array, fsp) => Value::Duration(duration(array.value(row), fsp)?),
             Values::Bytes(array) => Value::Bytes(array.value(row)),
             Values::Json(array) => Value::Json(json_cell(array.value(row))?),
+            Values::EnumSet(array) => Value::Number(enum_set(array.value(row))?.0),
+            Values::Bit(array, _) => Value::Number(bit_number(array.value(row))?),
+            Values::Null => unreachable!("read above"),
             Values::Vector(list, lanes) => Value::Vector(vector(list, lanes, row)?),
         }))
     }

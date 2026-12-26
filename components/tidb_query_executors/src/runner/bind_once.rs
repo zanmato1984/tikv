@@ -213,8 +213,7 @@ fn corpus(test: &str) -> Vec<Shape> {
     let mut decimal = field(FieldTypeTp::NewDecimal, 10, 0);
     decimal.set_decimal(2);
     let mut datetime = field(FieldTypeTp::DateTime, 26, 0);
-    // An invalid precision keeps the projection native (K12).
-    datetime.set_decimal(7);
+    datetime.set_decimal(6);
     let mut shapes = vec![
         proj_stream(test),
         agg_proj(test),

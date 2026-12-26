@@ -3,7 +3,7 @@
 //! The executor of a fragment without a breaker: each scan page gives the
 //! host one batch.
 use super::*;
-use crate::{tiforth_projection::output_columns, tiforth_run::failure};
+use crate::{tiforth_grouped::append, tiforth_projection::output_columns, tiforth_run::failure};
 
 pub(crate) struct Stream<Src> {
     #[cfg(any(test, feature = "testexport"))]
@@ -81,11 +81,7 @@ impl<Src: BatchExecutor> Stream<Src> {
         let mut part = output_columns(&page, &self.fields)?;
         match &mut output.columns {
             None => output.columns = Some(part),
-            Some(columns) => {
-                for (into, from) in columns.as_mut_slice().iter_mut().zip(part.as_mut_slice()) {
-                    into.mut_decoded().append(from.mut_decoded());
-                }
-            }
+            Some(columns) => append(columns, &mut part),
         }
         Ok(())
     }

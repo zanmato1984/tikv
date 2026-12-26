@@ -382,6 +382,97 @@ fn a_bigint_reader_takes_the_word() {
     assert_eq!(words.iter().collect::<Vec<_>>(), [Some(-5), Some(7), None]);
 }
 
+/// A row v2 payload of an unsigned number, in the fewest bytes.
+fn number_payload(number: u64) -> Cell {
+    let bytes = number.to_le_bytes();
+    let len = match number {
+        0..=0xff => 1,
+        0x100..=0xffff => 2,
+        0x1_0000..=0xffff_ffff => 4,
+        _ => 8,
+    };
+    Cell::V2(bytes[..len].to_vec())
+}
+
+/// An ENUM or a SET column of three members.
+fn named(tp: FieldTypeTp, flags: FieldTypeFlag) -> FieldType {
+    let mut native = field(tp, -1, -1, flags);
+    native.set_elems(["b", "", "a"].map(str::to_owned).to_vec().into());
+    native
+}
+
+/// ENUM, SET and BIT are stored as a number, and so is YEAR. A reader that Go
+/// marks reads the number of an ENUM or a SET itself.
+#[test]
+fn numbered_columns_of_every_source() {
+    let config = config();
+    let mut ctx = EvalContext::new(config.clone());
+    let none = FieldTypeFlag::empty();
+    let as_number = FieldTypeFlag::ENUM_SET_AS_INT;
+    let mut full_set = field(FieldTypeTp::Set, -1, -1, none);
+    let members: Vec<_> = (0..64).map(|member| member.to_string()).collect();
+    full_set.set_elems(members.into());
+    let bit = |width| field(FieldTypeTp::Bit, width, 0, FieldTypeFlag::UNSIGNED);
+    for (native, numbers) in [
+        // 0 is the invalid value. An ENUM number past the members reads as 0.
+        (named(FieldTypeTp::Enum, none), vec![0, 1, 2, 3, 4, 70_000]),
+        (named(FieldTypeTp::Enum, as_number), vec![0, 1, 2, 3, 4]),
+        (named(FieldTypeTp::Set, none), vec![0, 1, 2, 5, 7]),
+        (named(FieldTypeTp::Set, as_number), vec![0, 1, 2, 5, 7]),
+        (full_set, vec![0, 1 << 63, u64::MAX]),
+        (bit(1), vec![0, 1]),
+        (bit(10), vec![0, 1, 0x3ff]),
+        (bit(64), vec![0, 1 << 63, u64::MAX]),
+        (
+            field(FieldTypeTp::Year, 4, 0, none),
+            vec![0, 1901, 1970, 2155],
+        ),
+    ] {
+        let year = native.as_accessor().tp() == FieldTypeTp::Year;
+        let typed = |number: u64| {
+            if year {
+                Datum::I64(number as i64)
+            } else {
+                Datum::U64(number)
+            }
+        };
+        let mut cells = vec![Cell::Null];
+        for &number in &numbers {
+            cells.push(if year {
+                v2(&mut ctx, &native, ScalarValue::Int(Some(number as i64)))
+            } else {
+                number_payload(number)
+            });
+            cells.push(value(&mut ctx, typed(number)));
+            cells.push(key(&mut ctx, typed(number)));
+        }
+        cells.push(Cell::Default(
+            datum::encode_value(&mut ctx, &[typed(numbers[1])]).unwrap(),
+        ));
+        cells.push(Cell::Default(datum::DATUM_DATA_NULL.to_vec()));
+        same(&format!("{native:?}"), &native, cells, &config);
+    }
+}
+
+/// Go cannot decode a SET number with a bit past the members.
+#[test]
+fn a_set_number_past_the_members_fails_the_column() {
+    let config = config();
+    let mut ctx = EvalContext::new(config.clone());
+    for flags in [FieldTypeFlag::empty(), FieldTypeFlag::ENUM_SET_AS_INT] {
+        let native = named(FieldTypeTp::Set, flags);
+        for past in [number_payload(8), value(&mut ctx, Datum::U64(9))] {
+            let cells = vec![number_payload(7), past];
+            let (today, field) = imported(&native, &cells, &config);
+            let error = today.unwrap_err();
+            assert!(error.contains("for Set"), "{error}");
+            let target = ScanTarget::decode(&native, field).unwrap();
+            let page = scanned(target, &cells, &config, PART_LIMIT, memory()).unwrap();
+            assert_eq!(page.err(), Some(error));
+        }
+    }
+}
+
 #[test]
 fn reals_keep_signed_zero_subnormals_infinities_and_null_nan() {
     let config = config();
@@ -700,6 +791,16 @@ fn invalid_payload_width_fails_in_phase_a() {
             field(FieldTypeTp::Duration, 10, 0, FieldTypeFlag::empty()),
             vec![1; 3],
         ),
+        (
+            field(FieldTypeTp::Year, 4, 0, FieldTypeFlag::empty()),
+            vec![1; 3],
+        ),
+        (
+            field(FieldTypeTp::Bit, 24, 0, FieldTypeFlag::UNSIGNED),
+            vec![1; 3],
+        ),
+        (named(FieldTypeTp::Enum, FieldTypeFlag::empty()), vec![]),
+        (named(FieldTypeTp::Set, FieldTypeFlag::empty()), vec![1; 5]),
     ] {
         let mut datum = Vec::new();
         let native_error = datum
@@ -1536,6 +1637,13 @@ fn each_row_v2_word_is_decoded_once() {
             v2(&mut ctx, &native, Some(duration))
         })
         .collect::<Vec<_>>();
+    cases.push((native, cells));
+    let cells = (0..N as u64).map(|i| number_payload(i % 4)).collect();
+    cases.push((named(FieldTypeTp::Enum, none), cells));
+    let cells = (0..N as u64).map(|i| number_payload(i % 8)).collect();
+    cases.push((named(FieldTypeTp::Set, none), cells));
+    let native = field(FieldTypeTp::Bit, 24, 0, FieldTypeFlag::UNSIGNED);
+    let cells = (0..N as u64).map(|i| number_payload(i * 1000)).collect();
     cases.push((native, cells));
     for (native, cells) in cases {
         let name = format!("{:?}", native.get_tp());

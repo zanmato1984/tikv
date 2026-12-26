@@ -115,7 +115,12 @@ fn binary_json_preserves_type_payload_offsets_and_shared_allocation() {
     let quota = Arc::new(MemoryQuota::new(4096));
     let host = host_memory(quota.clone());
     let rows = [2, 1, 3, 0, 2];
-    let imported = read_binary(&rows, true, &host, |row| native.get(row).map(Into::into)).unwrap();
+    let read = |host: &_| {
+        read_binary(rows.len(), VARIABLE_INPUT, host, |index| {
+            Ok(native.get(rows[index]))
+        })
+    };
+    let imported = read(&host).unwrap();
     let array = imported.as_any().downcast_ref::<BinaryArray>().unwrap();
     let nested_len = native.get(3).unwrap().value().len() as i32 + 1;
     assert_eq!(
@@ -147,9 +152,7 @@ fn binary_json_preserves_type_payload_offsets_and_shared_allocation() {
 
     let quota = Arc::new(MemoryQuota::new(charge - 1));
     let host = host_memory(quota.clone());
-    assert!(read_binary(&rows, true, &host, |row| native.get(row).map(Into::into)).is_err());
-    assert_eq!(quota.in_use(), 0);
-    assert!(read_binary(&rows, false, &host, |row| native.get(row).map(Into::into)).is_err());
+    assert!(read(&host).is_err());
     assert_eq!(quota.in_use(), 0);
 }
 

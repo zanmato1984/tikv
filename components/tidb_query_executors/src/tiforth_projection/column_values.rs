@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, FixedSizeBinaryArray, Float32Array, ListArray, PrimitiveArray,
-    StructArray,
+    Array, ArrayRef, BinaryArray, FixedSizeBinaryArray, Float32Array, Float64Array, ListArray,
+    PrimitiveArray, StructArray,
     types::{Decimal128Type, Decimal256Type, DecimalType},
 };
 use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer, i256};
@@ -15,7 +15,8 @@ use tidb_query_datatype::{
     codec::{
         batch::LazyBatchColumn,
         data_type::{
-            ChunkRef as _, ChunkedVec, ChunkedVecJson, ChunkedVecSized, Real, VectorValue,
+            ChunkRef as _, ChunkedVec, ChunkedVecJson, ChunkedVecSized, ChunkedVecVectorFloat32,
+            Real, VectorFloat32, VectorValue,
         },
         mysql::{
             Decimal, JsonType, Time, TimeType, VectorFloat32Encoder, VectorFloat32Ref,
@@ -32,55 +33,61 @@ use tiforth_types::{
 
 use super::diagnostic;
 
-const VARIABLE_INPUT: SiteId = SiteId::host(0x4b11);
+pub(super) const VARIABLE_INPUT: SiteId = SiteId::host(0x4b11);
 const DECIMAL_INPUT: SiteId = SiteId::host(0x4b12);
 const DECIMAL_VALIDITY: SiteId = SiteId::host(0x4b13);
 
-pub(super) struct BinaryCell<'a> {
-    tag: Option<u8>,
-    payload: &'a [u8],
+/// A variable-width value as the bytes of its Binary cell.
+pub(crate) trait Cell {
+    fn size(&self) -> usize;
+    /// Fill the cell, which has `size` bytes.
+    fn write(&self, cell: &mut [u8]);
 }
 
-impl<'a> From<&'a [u8]> for BinaryCell<'a> {
-    fn from(payload: &'a [u8]) -> Self {
-        Self { tag: None, payload }
+impl Cell for &[u8] {
+    fn size(&self) -> usize {
+        self.len()
+    }
+
+    fn write(&self, cell: &mut [u8]) {
+        cell.copy_from_slice(self);
     }
 }
 
-impl<'a> From<JsonRef<'a>> for BinaryCell<'a> {
-    fn from(value: JsonRef<'a>) -> Self {
-        Self {
-            tag: Some(value.get_type() as u8),
-            payload: value.value(),
-        }
+impl Cell for JsonRef<'_> {
+    fn size(&self) -> usize {
+        1 + self.value().len()
+    }
+
+    fn write(&self, cell: &mut [u8]) {
+        cell[0] = self.get_type() as u8;
+        cell[1..].copy_from_slice(self.value());
     }
 }
 
-// The validity follows the stored NULLs whatever the declaration; see
-// docs/requirements.md#declared-not-null-at-host-receipt.
-pub(super) fn read_binary<'a>(
-    rows: &[usize],
-    _nullable: bool,
+/// A Binary column of `rows` cells; `value_at` gives each of them twice. The
+/// validity follows the stored NULLs whatever the declaration; see
+/// docs/requirements.md#declared-not-null-at-host-receipt.
+pub(crate) fn read_binary<C: Cell>(
+    rows: usize,
+    site: SiteId,
     memory: &HostMemory,
-    value_at: impl Fn(usize) -> Option<BinaryCell<'a>>,
+    value_at: impl Fn(usize) -> Result<Option<C>>,
 ) -> Result<ArrayRef> {
     let mut payload_len = 0i32;
     let mut has_null = false;
     let too_large = || diagnostic("variable-width input exceeds Arrow Binary offsets");
-    for &row in rows {
-        if let Some(cell) = value_at(row) {
-            let bytes = i32::try_from(cell.payload.len()).map_err(|_| too_large())?;
-            payload_len = payload_len
-                .checked_add(bytes)
-                .and_then(|n| n.checked_add(i32::from(cell.tag.is_some())))
-                .ok_or_else(too_large)?;
+    for row in 0..rows {
+        if let Some(cell) = value_at(row)? {
+            let bytes = i32::try_from(cell.size()).map_err(|_| too_large())?;
+            payload_len = payload_len.checked_add(bytes).ok_or_else(too_large)?;
         } else {
             has_null = true;
         }
     }
 
     // One admitted backing owns the aligned offsets, payload and validity.
-    let offset_count = rows.len().checked_add(1).ok_or_else(too_large)?;
+    let offset_count = rows.checked_add(1).ok_or_else(too_large)?;
     let offset_bytes = offset_count
         .checked_mul(size_of::<i32>())
         .ok_or_else(too_large)?;
@@ -88,31 +95,23 @@ pub(super) fn read_binary<'a>(
     let validity_start = offset_bytes
         .checked_add(payload_len)
         .ok_or_else(too_large)?;
-    let validity_len = if has_null { rows.len().div_ceil(8) } else { 0 };
+    let validity_len = if has_null { rows.div_ceil(8) } else { 0 };
     let total = validity_start
         .checked_add(validity_len)
         .ok_or_else(too_large)?;
     let mut page = ScalarLayout::<u8>::try_new(total, 0)
-        .and_then(|layout| layout.try_allocate(memory, VARIABLE_INPUT))
+        .and_then(|layout| layout.try_allocate(memory, site))
         .map_err(diagnostic)?;
     let (offsets, buffers) = page.as_mut_bytes().split_at_mut(offset_bytes);
     let (payload, validity) = buffers.split_at_mut(payload_len);
     let mut end = 0usize;
-    for (index, (&row, offset)) in rows
-        .iter()
-        .zip(offsets.chunks_exact_mut(4).skip(1))
-        .enumerate()
-    {
-        if let Some(cell) = value_at(row) {
-            if let Some(tag) = cell.tag {
-                payload[end] = tag;
-                end += 1;
-            }
-            let next = end + cell.payload.len();
-            payload[end..next].copy_from_slice(cell.payload);
+    for (row, offset) in offsets.chunks_exact_mut(4).skip(1).enumerate() {
+        if let Some(cell) = value_at(row)? {
+            let next = end + cell.size();
+            cell.write(&mut payload[end..next]);
             end = next;
             if has_null {
-                validity[index / 8] |= 1 << (index % 8);
+                validity[row / 8] |= 1 << (row % 8);
             }
         }
         offset.copy_from_slice(&(end as i32).to_ne_bytes());
@@ -121,13 +120,8 @@ pub(super) fn read_binary<'a>(
     let backing = page.freeze().into_inner();
     let offsets = OffsetBuffer::new(ScalarBuffer::<i32>::new(backing.clone(), 0, offset_count));
     let payload = backing.slice_with_length(offset_bytes, payload_len);
-    let nulls = has_null.then(|| {
-        NullBuffer::new(BooleanBuffer::new(
-            backing.slice(validity_start),
-            0,
-            rows.len(),
-        ))
-    });
+    let nulls = has_null
+        .then(|| NullBuffer::new(BooleanBuffer::new(backing.slice(validity_start), 0, rows)));
     Ok(Arc::new(
         BinaryArray::try_new(offsets, payload, nulls).map_err(diagnostic)?,
     ))
@@ -170,20 +164,6 @@ pub(crate) fn coefficient(value: &Decimal, precision: u8, scale: u8) -> Result<i
         return Err(invalid_decimal());
     }
     Ok(if negative { -result } else { result })
-}
-
-/// Narrow a known native value only if the normal writer restores every word
-/// and all three digit counts, including anything past the reported scale.
-pub(super) fn fitted_coefficient(value: &Decimal, precision: u8, scale: u8) -> Option<i256> {
-    let fitted = coefficient(value, precision, scale).ok()?;
-    let restored = from_coefficient(fitted, scale).ok()?;
-    (value.tiforth_words() == restored.tiforth_words()).then_some(fitted)
-}
-
-/// `value` padded to `scale` fractional digits, as Go pads a shorter DECIMAL
-/// constant; the words are the fitted writer's. `None` past 65 digits.
-pub(super) fn padded(value: &Decimal, scale: u8) -> Option<Decimal> {
-    from_coefficient(coefficient(value, 65, scale).ok()?, scale).ok()
 }
 
 // The validity follows the stored NULLs whatever the declaration; see
@@ -439,6 +419,23 @@ pub(crate) fn civil_time(
     )?)
 }
 
+pub(super) fn write_vector(values: &ListArray) -> Result<LazyBatchColumn> {
+    let mut output = ChunkedVecVectorFloat32::with_capacity(values.len());
+    for lanes in values {
+        output.push(match lanes {
+            Some(lanes) => {
+                let lanes = lanes
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .ok_or_else(|| diagnostic("unexpected VectorFloat32 lanes"))?;
+                Some(VectorFloat32::from_f32(lanes.values().to_vec())?)
+            }
+            None => None,
+        });
+    }
+    Ok(VectorValue::VectorFloat32(output).into())
+}
+
 pub(super) fn write_json(values: &BinaryArray) -> Result<LazyBatchColumn> {
     let mut output = ChunkedVecJson::with_capacity(values.len());
     for cell in values {
@@ -507,6 +504,19 @@ pub(super) fn read_float32(
         values.freeze(),
         valid.map(|map| NullBuffer::new(map.freeze())),
     )))
+}
+
+/// The doubles an expression computed for a FLOAT column, as the column holds
+/// them.
+pub(crate) fn stored_float(values: &Float64Array, memory: &HostMemory) -> Result<ArrayRef> {
+    let mut stored = ScalarLayout::<f32>::try_new(values.len(), 0)
+        .and_then(|l| l.try_allocate(memory, VARIABLE_INPUT))
+        .map_err(diagnostic)?;
+    for (stored, value) in stored.as_mut_slice().iter_mut().zip(values.values()) {
+        *stored = *value as f32;
+    }
+    let nulls = values.nulls().cloned();
+    Ok(Arc::new(Float32Array::new(stored.freeze(), nulls)))
 }
 
 pub(super) fn read_vector<'a>(

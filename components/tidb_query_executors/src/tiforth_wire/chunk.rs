@@ -83,6 +83,10 @@ fn stored_chunk(
 impl WireColumn {
     fn append_chunk(&self, output: &ArrowOutput, out: &mut Vec<u8>) -> Result<()> {
         let width = self.chunk_width()?;
+        if self.kind == CellKind::Null {
+            null_column(output.rows(), out);
+            return Ok(());
+        }
         let mut pages = output
             .pages
             .iter()
@@ -212,6 +216,11 @@ impl View<'_> {
                 json_cell(cell)?;
                 cell.len()
             }
+            Values::EnumSet(array) => array.value(row).len(),
+            Values::Bit(array, bytes) => {
+                bit_number(array.value(row))?;
+                bytes
+            }
             Values::Vector(list, lanes) => vector(list, lanes, row)?.encoded_len(),
             _ => {
                 return Err(other_err!(
@@ -225,7 +234,17 @@ impl View<'_> {
         match self.values {
             // A valid BinaryJSON cell is the native chunk cell
             // (`JsonEncoder::write_json`: type code, then value).
-            Values::Bytes(array) | Values::Json(array) => copy_binary(array, selected, out),
+            Values::Bytes(array) | Values::Json(array) | Values::EnumSet(array) => {
+                copy_binary(array, selected, out)
+            }
+            Values::Bit(array, bytes) => {
+                for row in RowIter::new(array.len(), selected) {
+                    if array.is_valid(row) {
+                        let bits = bit_number(array.value(row))?.to_be_bytes();
+                        out.extend_from_slice(&bits[bits.len() - bytes..]);
+                    }
+                }
+            }
             Values::Vector(list, lanes) => {
                 for row in RowIter::new(list.len(), selected) {
                     if list.is_valid(row) {
@@ -243,6 +262,16 @@ impl View<'_> {
     }
 }
 
+/// A variable-width column of `rows` NULLs, as native writes the type NULL.
+fn null_column(rows: usize, out: &mut Vec<u8>) {
+    let nulls = rows as u32;
+    out.extend_from_slice(&nulls.to_le_bytes());
+    out.extend_from_slice(&nulls.to_le_bytes());
+    let validity = rows.div_ceil(8);
+    let offsets = (rows + 1) * size_of::<i64>();
+    out.resize(out.len() + validity + offsets, 0);
+}
+
 /// One fixed-width cell as native `Column::from_vector_value` appends it.
 fn write_fixed(value: Value<'_>, width: usize, out: &mut Vec<u8>) -> Result<()> {
     match value {
@@ -253,7 +282,7 @@ fn write_fixed(value: Value<'_>, width: usize, out: &mut Vec<u8>) -> Result<()> 
         Value::Decimal(value) => out.write_decimal_to_chunk(&value)?,
         Value::Time(value) => out.write_time(value)?,
         Value::Duration(value) => out.write_duration_to_chunk(value)?,
-        Value::Bytes(_) | Value::Json(_) | Value::Vector(_) => {
+        Value::Bytes(_) | Value::Json(_) | Value::Number(_) | Value::Vector(_) => {
             return Err(other_err!(
                 "TiForth response: variable-width value in a fixed slot"
             ));

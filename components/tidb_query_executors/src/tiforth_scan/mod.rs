@@ -12,10 +12,11 @@
 //!   common handle or index key datum, the column default, NULL, or an integer
 //!   word (the integer handle, a table or partition id, the commit ts). This is
 //!   storage read, as native's raw fill, and it raises the errors native's fill
-//!   raises: the width of a row v2 integer, date or time payload, a missing NOT
-//!   NULL value, a corrupt key. The check of a row v2 integer, date or time
-//!   payload decodes it, and that value is what is staged: nothing decodes the
-//!   payload again ([`Staged`] describes the layouts).
+//!   raises: the width of a row v2 payload that holds a number, a missing NOT
+//!   NULL value, a corrupt key. An integer, a date, a time, a YEAR, an ENUM, a
+//!   SET and a BIT are numbers. The check of such a payload decodes it, and
+//!   that value is what is staged: nothing decodes the payload again
+//!   ([`Staged`] describes the layouts).
 //! - Phase B starts at a bound expression's first use of a slot. [`Demand`]
 //!   marks its live physical rows and decodes only those cells. Later
 //!   references share the resulting Arrow arrays. The batch records one inbound
@@ -40,6 +41,9 @@
 //! - A stored integer outside its declared width (TINYINT through INT, and
 //!   MEDIUMINT's 24 bits in Int32 storage) fails the decode; native passes the
 //!   64-bit word on. Nothing is truncated.
+//! - An ENUM number past the members reads as the empty value 0, and a SET
+//!   number with a bit past them fails the decode, as in Go
+//!   (`tiforth_projection::numbered`).
 //! - A civil value TiForth's calendar rejects (a year above 9999, an hour above
 //!   23) fails the decode; native's DATE and DATETIME decode is unchecked.
 //! - A Binary, JSON or vector column holds at most `i32::MAX` bytes (lanes) per
@@ -87,6 +91,7 @@ use crate::runner::{BoundaryReceipt, RouteCapture};
 use crate::{
     tiforth_direct::{DirectColumns, DirectPage, Part},
     tiforth_field::TIKV_CARRIERS,
+    tiforth_projection::numbered,
 };
 
 /// Integer values decoded from storage (row format or index key).
@@ -265,6 +270,8 @@ enum Kind {
     Duration,
     Bytes,
     Json,
+    /// The cells of an ENUM, a SET or a BIT, made of the stored number.
+    Numbered,
     Vector {
         item: FieldRef,
     },
@@ -302,8 +309,8 @@ impl IntRange {
     }
 }
 
-/// The scan columns TiForth carries (`TIKV_CARRIERS`); every other code stays
-/// a native column.
+/// The scan columns TiForth carries (`TIKV_CARRIERS`): every type of a TiDB
+/// column. The type NULL has none.
 fn carried(native: &FieldType) -> Option<FieldTypeTp> {
     TIKV_CARRIERS
         .carries(&crate::tiforth_field::wire(native))
@@ -342,11 +349,12 @@ impl Kind {
             | FieldTypeTp::Short
             | FieldTypeTp::Int24
             | FieldTypeTp::Long
-            | FieldTypeTp::LongLong => {
+            | FieldTypeTp::LongLong
+            | FieldTypeTp::Year => {
                 let storage = IntegerStorage::from_data_type(data_type)?;
                 let bits = match tp {
                     FieldTypeTp::Tiny => 8,
-                    FieldTypeTp::Short => 16,
+                    FieldTypeTp::Short | FieldTypeTp::Year => 16,
                     FieldTypeTp::Int24 => 24,
                     FieldTypeTp::Long => 32,
                     _ => 64,
@@ -354,10 +362,23 @@ impl Kind {
                 // A 64-bit storage (BIGINT, or the BIGINT a reader declares)
                 // holds the whole word.
                 let range = (!storage.is_wide()).then_some(IntRange {
-                    unsigned: native.as_accessor().is_unsigned(),
+                    unsigned: tp == FieldTypeTp::Year || native.as_accessor().is_unsigned(),
                     bits,
                 });
                 Kind::Int { storage, range }
+            }
+            FieldTypeTp::Enum | FieldTypeTp::Set | FieldTypeTp::Bit => {
+                match IntegerStorage::from_data_type(data_type) {
+                    // A reader of the number (`tiforth_field::reads_number`).
+                    Some(storage) => Kind::Int {
+                        storage,
+                        range: None,
+                    },
+                    None => {
+                        numbered::result(native, field).ok()??;
+                        Kind::Numbered
+                    }
+                }
             }
             FieldTypeTp::Float | FieldTypeTp::Double => match data_type {
                 DataType::Float32 => Kind::F32,
@@ -424,8 +445,8 @@ impl Kind {
 }
 
 /// The scan-time check native's `write_v2_as_datum` applies to a row v2
-/// payload: an integer, date or time payload must have a valid width. Only a
-/// BIGINT differs from native.
+/// payload: an integer, date, time, YEAR, ENUM, SET or BIT payload must have a
+/// valid width. Only a BIGINT differs from native.
 #[derive(Clone, Copy)]
 enum V2Check {
     None,
@@ -447,6 +468,10 @@ impl V2Check {
                     Self::BigSigned
                 }
             }
+            // Row format v2 stores a YEAR as a signed word and the number of
+            // an ENUM, a SET or a BIT as an unsigned one, whatever the flag.
+            FieldTypeTp::Year => Self::Signed,
+            FieldTypeTp::Enum | FieldTypeTp::Set | FieldTypeTp::Bit => Self::Unsigned,
             FieldTypeTp::Tiny | FieldTypeTp::Short | FieldTypeTp::Int24 | FieldTypeTp::Long => {
                 if unsigned {
                     Self::Unsigned
@@ -565,10 +590,11 @@ pub(crate) enum Source<'a> {
 /// [`STAGING`]. Two layouts:
 ///
 /// - The word layout, for a slot whose row v2 payload phase A checks (the
-///   integer types, DATE, DATETIME, TIMESTAMP and TIME): each cell is a tag and
-///   one 64-bit word. The word holds a row v2 payload's validated value, an
-///   integer word, or a datum of at most [`INLINE_MAX`] bytes as is. A longer
-///   datum goes to the arena, and the word holds its place there.
+///   integer types, YEAR, ENUM, SET, BIT, DATE, DATETIME, TIMESTAMP and TIME):
+///   each cell is a tag and one 64-bit word. The word holds a row v2 payload's
+///   validated value, an integer word, or a datum of at most [`INLINE_MAX`]
+///   bytes as is. A longer datum goes to the arena, and the word holds its
+///   place there.
 /// - The variable layout, for every other slot: a tag, the end of the cell and
 ///   the stored bytes.
 ///

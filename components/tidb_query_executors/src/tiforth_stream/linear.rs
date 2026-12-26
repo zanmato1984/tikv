@@ -42,10 +42,7 @@ use tidb_query_common::{
     storage::IntervalRange,
 };
 use tidb_query_datatype::{
-    codec::{
-        batch::{LazyBatchColumn, LazyBatchColumnVec},
-        data_type::LogicalRows,
-    },
+    codec::batch::{LazyBatchColumn, LazyBatchColumnVec},
     expr::{EvalConfig, EvalWarnings},
 };
 use tiforth_expression::BoundExpression;
@@ -74,7 +71,7 @@ use crate::{
         diagnostic,
         resolved::{
             Binding, Conditions, InputColumns, Role, Scope, SourceColumns, projection_fields,
-            report, requires_native_typed_value,
+            report,
         },
     },
     tiforth_resolved::RequestStatement,
@@ -268,11 +265,11 @@ impl Builder {
         role: Role,
     ) -> Result<Binding<Vec<BoundExpression>>> {
         let segment = self.segments.last_mut().expect("a segment");
-        let page = segment.page.as_ref().filter(|_| segment.projected);
         let scope = Scope {
             native: &self.fields,
             aliases: self.aliases.as_deref(),
-            upstream: page.map(|page| &page.fields()[..]),
+            page: segment.page.as_ref().map(|page| &page.fields()[..]),
+            projected: segment.projected,
             config: &self.config,
             statement,
             id,
@@ -346,9 +343,6 @@ impl Builder {
             self.node(slot, ExecType::TypeSelection, stage, false, id);
             return Ok(Binding::Bound(()));
         }
-        if requires_native_typed_value(conditions, &self.fields, &self.config) {
-            return Ok(Binding::Native("K12".into()));
-        }
         // Bind every condition before recording one. A refusal must leave
         // the preceding fragment untouched.
         let mark = self.mark();
@@ -398,21 +392,12 @@ impl Builder {
         statement: &RequestStatement,
     ) -> Result<Binding<()>> {
         let exprs = desc.get_exprs();
-        if requires_native_typed_value(exprs, &self.fields, &self.config) {
-            return Ok(Binding::Native("K12".into()));
-        }
         let mark = self.mark();
         let outputs = match self.bind(exprs, statement, id, Role::Output)? {
             Binding::Bound(outputs) => outputs,
             Binding::Native(reason) => return Ok(Binding::Native(reason)),
         };
-        let fields = match projection_fields(desc, &self.fields, &outputs, id)? {
-            Binding::Bound(fields) => fields,
-            Binding::Native(reason) => {
-                self.restore(mark);
-                return Ok(Binding::Native(reason));
-            }
-        };
+        let fields = projection_fields(desc, &self.fields, &outputs, id)?;
         self.counts = exprs.iter().map(|expr| self.is_count(expr)).collect();
         if let Some(offsets) = self.moved(exprs) {
             self.restore(mark);
@@ -880,6 +865,7 @@ impl Program {
                     view = Some(View {
                         slots: slots.collect(),
                         schema: schema.clone(),
+                        memory: memory.clone(),
                     });
                 }
                 RowInput::Page(logical)

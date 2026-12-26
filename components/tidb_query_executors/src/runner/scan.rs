@@ -33,7 +33,9 @@ use tipb::{ColumnInfo, Executor, Expr, ExprType, IndexScan, ScalarFuncSig};
 use super::*;
 use crate::tiforth_count_test::observe_first_page;
 
+mod decimal;
 mod fragment;
+mod numbered;
 
 #[path = "integer_fixture.rs"]
 #[allow(dead_code)]
@@ -65,11 +67,14 @@ const HANDLE: usize = 0;
 const VECTOR: usize = 17;
 const DEFAULTED: usize = 18;
 
-/// Every routed type: the BIGINT handle, the integer widths, FLOAT, DOUBLE,
-/// two DECIMALs, the civil types, TIME, a string, a blob, JSON, a vector and
-/// an INT whose value is missing from some rows (its default fills in).
+/// Every type that has a chunk form: the BIGINT handle, the integer widths,
+/// FLOAT, DOUBLE, two DECIMALs, the civil types, TIME, a string, a blob, JSON,
+/// a vector, an INT whose value is missing from some rows (its default fills
+/// in), YEAR, ENUM and BIT. `numbered.rs` has the SET.
 fn fields() -> Vec<FieldType> {
     let none = FieldTypeFlag::empty();
+    let mut e = field(FieldTypeTp::Enum, 1, 0, none);
+    e.set_elems(["b", "", "a"].map(str::to_owned).to_vec().into());
     let unsigned = FieldTypeFlag::UNSIGNED;
     // MySQL PRI_KEY_FLAG (2) with NOT NULL.
     let pk = FieldTypeFlag::from_bits_truncate(2) | FieldTypeFlag::NOT_NULL;
@@ -93,6 +98,9 @@ fn fields() -> Vec<FieldType> {
         field(FieldTypeTp::Json, -1, -1, FieldTypeFlag::BINARY),
         field(FieldTypeTp::TiDbVectorFloat32, -1, 0, none),
         field(FieldTypeTp::Long, 11, 0, none),
+        field(FieldTypeTp::Year, 4, 0, none),
+        e,
+        field(FieldTypeTp::Bit, 20, 0, unsigned),
     ]
 }
 
@@ -181,6 +189,9 @@ fn value(i: i64, slot: usize) -> Datum {
             Datum::VectorFloat32(VectorFloat32::from_f32(vec![i as f32, -0.5]).unwrap())
         }
         VECTOR => Datum::Null,
+        19 => Datum::I64(if i % 4 == 0 { 0 } else { 1901 + i % 255 }),
+        20 => Datum::U64((i % 4) as u64),
+        21 => Datum::U64(((i * 7001) % (1 << 20)) as u64),
         _ => Datum::I64(if i % 2 == 0 { i } else { -i * 100_000 }),
     }
 }
@@ -207,6 +218,7 @@ fn column_info(i: usize, field: &FieldType) -> ColumnInfo {
     c.set_column_len(field.get_flen());
     c.set_decimal(field.get_decimal());
     c.set_collation(field.get_collate());
+    c.set_elems(field.get_elems().to_vec().into());
     c
 }
 
@@ -516,7 +528,7 @@ fn rows(pages: &[Page]) -> usize {
 }
 
 /// The IS NULL signature of each column a Selection can read.
-const READS: [(ScalarFuncSig, usize); 15] = [
+const READS: [(ScalarFuncSig, usize); 17] = [
     (ScalarFuncSig::IntIsNull, 1),
     (ScalarFuncSig::IntIsNull, 2),
     (ScalarFuncSig::IntIsNull, 3),
@@ -532,6 +544,8 @@ const READS: [(ScalarFuncSig, usize); 15] = [
     (ScalarFuncSig::DurationIsNull, 13),
     (ScalarFuncSig::StringIsNull, 14),
     (ScalarFuncSig::StringIsNull, 15),
+    (ScalarFuncSig::IntIsNull, 19),
+    (ScalarFuncSig::IntIsNull, 21),
 ];
 
 /// A Selection at the root reads one column of each type: that column is

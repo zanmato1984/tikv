@@ -4,10 +4,11 @@
 //! and counts what TiKV reports about them: see [`Shared`].
 use std::result::Result;
 
-use arrow_array::Array;
+use arrow_array::{Array, BinaryArray, Float64Array, Int64Array, UInt64Array};
 use tiforth_operator::row_program::RowProgram;
 
 use super::*;
+use crate::tiforth_projection::{numbered, stored_float};
 
 /// Where the rows of a breaker's result are counted: at the first pipe that
 /// takes them.
@@ -25,26 +26,39 @@ impl Entry {
     }
 }
 
-/// `array` as a later stage binds it. TiKV names the word of a count
-/// unsigned, which TiForth produces as a nonnegative Int64.
-fn column(array: &ArrayRef, field: &FieldRef) -> ArrayRef {
-    if field.data_type() == &DataType::UInt64 {
-        if let Some(input) = array.as_any().downcast_ref::<arrow_array::Int64Array>() {
+/// `array` as a later stage binds it. TiKV names the word of a count unsigned,
+/// which TiForth produces as a nonnegative Int64. A FLOAT column holds 32 bits
+/// of the double that an expression computed for it (Go
+/// `chunk.Column.AppendFloat32`). A reference to an ENUM or a SET column can
+/// read its number.
+fn column(array: &ArrayRef, field: &FieldRef, memory: &HostMemory) -> Result<ArrayRef, ArrowError> {
+    let input = array.as_any();
+    let read = match field.data_type() {
+        DataType::UInt64 if input.is::<Int64Array>() => {
+            let input = input.downcast_ref::<Int64Array>().unwrap();
             // ScalarBuffer already describes the visible slice. Reuse
             // both buffers, including the validity offset, without copying.
-            return Arc::new(arrow_array::UInt64Array::new(
+            Ok(Arc::new(UInt64Array::new(
                 input.values().inner().clone().into(),
                 input.nulls().cloned(),
-            ));
+            )) as ArrayRef)
         }
-    }
-    array.clone()
+        DataType::Float32 if input.is::<Float64Array>() => {
+            stored_float(input.downcast_ref().unwrap(), memory)
+        }
+        number if number.is_integer() && input.is::<BinaryArray>() => {
+            numbered::numbers(input.downcast_ref().unwrap(), number, memory)
+        }
+        _ => Ok(array.clone()),
+    };
+    read.map_err(|error| invalid(&error.to_string()))
 }
 
 /// The columns a pipe binds of the page of a Projection or a breaker.
 pub(super) struct View {
     pub(super) slots: Vec<usize>,
     pub(super) schema: SchemaRef,
+    pub(super) memory: HostMemory,
 }
 
 impl View {
@@ -54,8 +68,8 @@ impl View {
             .slots
             .iter()
             .zip(self.schema.fields())
-            .map(|(&slot, field)| column(page.column(slot), field))
-            .collect();
+            .map(|(&slot, field)| column(page.column(slot), field, &self.memory))
+            .collect::<Result<_, _>>()?;
         with_columns(input, &self.schema, columns)
     }
 }
@@ -110,11 +124,10 @@ impl ProgramPipe {
         };
         let page = view.read(&input)?;
         #[cfg(feature = "testexport")]
-        self.entry.shared.watch.read(
-            &page,
-            view.schema.fields(),
-            page.page().whole()?.columns(),
-        );
+        self.entry
+            .shared
+            .watch
+            .read(&page, view.schema.fields(), page.page().whole()?.columns());
         let mut output = self.program.pipe(ctx, task, Some(page))?;
         if self.forwards {
             if let OpOutput::PipeEven(batch) | OpOutput::SourcePipeHasMore(batch) = &mut output {
