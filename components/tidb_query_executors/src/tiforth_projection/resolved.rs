@@ -32,7 +32,7 @@ use tiforth_expression::BoundExpression;
 use tiforth_functions::statement::StatementSettings;
 use tiforth_functions::{
     cast::IntegerCondition,
-    scalar::{ConditionLevel, KernelError, RegistryError, SessionCapabilities},
+    scalar::{BIGINT, ConditionLevel, KernelError, RegistryError, SessionCapabilities},
 };
 #[cfg(all(test, feature = "testexport"))]
 use tiforth_host_binding::NodeBinding;
@@ -185,6 +185,27 @@ mod tests {
                 vec![column(0, field.clone())],
             );
             assert!(bind(cast, &[field]).unwrap().is_some(), "{source:?}");
+        }
+    }
+
+    /// Go computes the year of a TIME from the current date in the session
+    /// zone (`Duration.ConvertToYear`). No other TIME cast needs them.
+    #[test]
+    fn a_time_casts_to_a_year_by_the_clock_and_the_zone() {
+        let time = FieldType::from(FieldTypeTp::Duration);
+        for (target, zoned) in [(FieldTypeTp::Year, true), (FieldTypeTp::LongLong, false)] {
+            let mut target = FieldType::from(target);
+            target.set_flen(if zoned { 4 } else { 20 });
+            let cast = call(
+                ScalarFuncSig::CastDurationAsInt,
+                target,
+                vec![column(0, time.clone())],
+            );
+            let mut executor = tipb::Executor::default();
+            executor.set_tp(tipb::ExecType::TypeProjection);
+            executor.mut_projection().mut_exprs().push(cast.clone());
+            assert_eq!(crate::tiforth_resolved::needs_time_zone(&executor), zoned);
+            assert!(bind(cast, std::slice::from_ref(&time)).unwrap().is_some());
         }
     }
 
@@ -1347,7 +1368,13 @@ impl InputColumns {
             let bound = page
                 .get(slot)
                 .ok_or_else(|| diagnostic("unknown upstream slot"))?;
-            if scope.projected {
+            if matches!(declared.kind, SqlKind::Year { .. })
+                && bound.data_type() == &DataType::Int64
+            {
+                // Go evaluates a cast to YEAR as 64 bits (`builtinCastTimeAsIntSig`
+                // gives 20240229), and a chunk's YEAR column keeps them.
+                field.sql_type = BIGINT;
+            } else if scope.projected {
                 if let Some(imported) = upstream_import(slot, (declared, field.nullable), bound)? {
                     field.sql_type = imported;
                 }

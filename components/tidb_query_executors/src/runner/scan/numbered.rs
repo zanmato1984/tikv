@@ -416,6 +416,85 @@ fn expressions_read_the_columns() {
     }
 }
 
+/// `CAST(n AS YEAR)` keeps all 64 bits of the number
+/// (`builtinCastIntAsIntSig`), so a YEAR slot of a later page can hold more
+/// than a stored YEAR does.
+#[test]
+fn a_cast_to_year_keeps_its_number_in_every_stage() {
+    let year = || field(FieldTypeTp::Year, 4, 0, FieldTypeFlag::empty());
+    let cast = |operand| function(ScalarFuncSig::CastIntAsInt, year(), operand);
+    let mut text = field(FieldTypeTp::VarString, 20, 0, FieldTypeFlag::empty());
+    text.set_collate(-46);
+    text.set_charset("utf8mb4".into());
+    let input = Input::table(scattered);
+    let first = project(vec![
+        cast(column(input.handle, &input.fields)),
+        cast(input.column(YEAR)),
+    ]);
+    let years = [year(), year()];
+    // The slots themselves, their text and a comparison.
+    let read = |slots: usize| {
+        let fields = vec![year(); slots];
+        let slot = |slot| column(slot, &fields);
+        let string = |slot| function(ScalarFuncSig::CastIntAsString, text.clone(), slot);
+        let mut exprs: Vec<_> = (0..slots).map(slot).collect();
+        exprs.extend((0..slots).map(|at| string(slot(at))));
+        exprs.push(call(ScalarFuncSig::GtInt, slot(0), slot(slots - 1)));
+        (
+            project(exprs),
+            (0..2 * slots as u32 + 1).collect::<Vec<_>>(),
+        )
+    };
+    let datums = EncodeType::TypeDefault;
+    for encode in [datums, EncodeType::TypeChunk] {
+        input.both(vec![first.clone()], vec![0, 1], encode, None);
+        let (above, output) = read(2);
+        let stages = vec![first.clone(), above.clone()];
+        let rows = input.both(stages, output.clone(), encode, None).concat();
+        if encode == datums {
+            // The handle and the column of this row are 0.
+            let zeros = rows[150].matches("Bytes(\"0000\")").count();
+            assert_eq!(zeros, 2, "{}", rows[150]);
+        }
+        let wide = call(ScalarFuncSig::GtInt, column(0, &years), literal(65_535));
+        let stages = vec![first.clone(), selection(vec![wide]), above.clone()];
+        input.both(stages, output.clone(), encode, None);
+
+        let mut top = Executor::default();
+        top.set_tp(ExecType::TypeTopN);
+        top.mut_top_n().set_limit(40);
+        let mut by = tipb::ByItem::default();
+        by.set_expr(column(0, &years));
+        by.set_desc(true);
+        top.mut_top_n().mut_order_by().push(by);
+        input.both(vec![first.clone(), top.clone()], vec![0, 1], encode, None);
+        input.both(vec![first.clone(), top, above], output, encode, None);
+    }
+    for (tp, keys) in [
+        (ExecType::TypeAggregation, 0),
+        (ExecType::TypeAggregation, 1),
+        (ExecType::TypeStreamAgg, 1),
+    ] {
+        let mut executor = Executor::default();
+        executor.set_tp(tp);
+        let plan = executor.mut_aggregation();
+        for function in [ExprType::Min, ExprType::Max, ExprType::First] {
+            for slot in 0..2 {
+                let call = aggregate(function, year(), column(slot, &years));
+                plan.mut_agg_func().push(call);
+            }
+        }
+        if keys == 1 {
+            plan.mut_group_by().push(column(0, &years));
+        }
+        let width = 6 + keys;
+        let stages = vec![first.clone(), executor.clone()];
+        input.both(stages, (0..width as u32).collect(), datums, None);
+        let (above, output) = read(width);
+        input.both(vec![first.clone(), executor, above], output, datums, None);
+    }
+}
+
 /// Go stores a FLOAT result in 32 bits and evaluates everything else as a
 /// double, so an expression above the Projection reads the narrowed value.
 /// Native keeps the double (`Real`).

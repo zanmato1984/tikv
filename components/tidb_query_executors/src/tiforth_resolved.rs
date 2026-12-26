@@ -3,6 +3,7 @@
 use std::{
     cell::OnceCell,
     sync::{Arc, OnceLock},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use arrow_schema::ArrowError;
@@ -10,7 +11,7 @@ use tidb_query_datatype::expr::EvalConfig;
 use tiforth_functions::{
     cast::CivilTimeZone,
     scalar::RegistryError,
-    statement::{StatementContext, StatementSettings},
+    statement::{StatementContext, StatementInstant, StatementSettings},
 };
 use tiforth_host_binding::{
     AggregateMode, ConstantKind, Decline, HostBinding, NodeKind, ScalarSig, WireDagSettings,
@@ -103,7 +104,10 @@ pub(crate) fn request_zone(
     }
 }
 
-/// The request's statement settings in a zone `request_zone` resolved.
+/// The request's statement settings in a zone `request_zone` resolved. The
+/// clock is TiKV's own, read once: a request carries none, and Go reads the
+/// node's clock where a value needs the current date (`Duration.ConvertToYear`,
+/// pkg/types/time.go).
 pub(crate) fn settings_in_zone(
     config: &EvalConfig,
     zone: CivilTimeZone,
@@ -117,7 +121,12 @@ pub(crate) fn settings_in_zone(
         div_precision_increment: Some(u32::from(config.div_precision_increment)),
         max_allowed_packet: config.max_allowed_packet,
     };
-    settings_from_dag_in_zone(&dag, zone)
+    let mut settings = settings_from_dag_in_zone(&dag, zone)?;
+    settings.now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|now| StatementInstant::from_unix(now.as_secs() as i64, now.subsec_nanos()));
+    Ok(settings)
 }
 
 /// The request's statement settings and, once a binder first needs it, the
@@ -171,8 +180,11 @@ pub(crate) fn statement_settings(config: &EvalConfig) -> Result<StatementSetting
 /// integer.
 pub(crate) fn needs_time_zone(ed: &tipb::Executor) -> bool {
     fn temporal(expr: &Expr) -> bool {
-        matches!(expr.get_field_type().get_tp(), 7 | 10 | 12 | 14 | 17 | 18)
+        let tp = expr.get_field_type().get_tp();
+        matches!(tp, 7 | 10 | 12 | 14 | 17 | 18)
             || expr.get_sig() == tipb::ScalarFuncSig::CastTimeAsInt
+            // The year of a TIME is that of the current date moved by it.
+            || (tp == 13 && expr.get_sig() == tipb::ScalarFuncSig::CastDurationAsInt)
             || expr.get_children().iter().any(temporal)
     }
     use tipb::ExecType;
