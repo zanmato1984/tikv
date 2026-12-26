@@ -70,8 +70,8 @@ use crate::{
     tiforth_projection::{
         diagnostic,
         resolved::{
-            Binding, Conditions, InputColumns, Role, Scope, SourceColumns, projection_fields,
-            report,
+            Binding, Conditions, InputColumns, Operand, Role, Scope, SourceColumns,
+            projection_fields, report,
         },
     },
     tiforth_resolved::RequestStatement,
@@ -139,7 +139,8 @@ pub(crate) struct Builder {
     /// The columns of the scan, and those the last node hands on.
     native: Arc<[FieldType]>,
     fields: Arc<[FieldType]>,
-    /// Which of `fields` hold a COUNT: see [`Self::handed`].
+    /// Which of `fields` hold a COUNT: see [`Self::handed`]. Empty for the
+    /// scan.
     counts: Vec<bool>,
     config: Arc<EvalConfig>,
     memory: HostMemory,
@@ -178,7 +179,7 @@ impl Builder {
         let native: Arc<[FieldType]> = fields.into();
         Self {
             fields: native.clone(),
-            counts: vec![false; native.len()],
+            counts: Vec::new(),
             native,
             config,
             memory,
@@ -206,8 +207,14 @@ impl Builder {
         &self.fields
     }
 
-    pub(crate) fn counts(&self) -> &[bool] {
-        &self.counts
+    /// [`Self::schema`], for a node that hands on the columns it reads.
+    pub(crate) fn fields(&self) -> Arc<[FieldType]> {
+        self.fields.clone()
+    }
+
+    /// Which of [`Self::fields`] hold a COUNT, for the same node.
+    pub(crate) fn take_counts(&mut self) -> Vec<bool> {
+        std::mem::take(&mut self.counts)
     }
 
     /// Whether `expr` is a plain column that holds a COUNT.
@@ -257,13 +264,18 @@ impl Builder {
     }
 
     /// Bind expressions over the page of the last node.
-    pub(crate) fn bind(
+    pub(crate) fn bind<'a, E>(
         &mut self,
-        exprs: &[Expr],
+        exprs: E,
         statement: &RequestStatement,
         id: &str,
         role: Role,
-    ) -> Result<Binding<Vec<BoundExpression>>> {
+    ) -> Result<Binding<Vec<BoundExpression>>>
+    where
+        E: IntoIterator,
+        E::Item: Into<Operand<'a>>,
+        E::IntoIter: Clone,
+    {
         let segment = self.segments.last_mut().expect("a segment");
         let scope = Scope {
             native: &self.fields,
@@ -348,8 +360,7 @@ impl Builder {
         let mark = self.mark();
         let mut predicates = Vec::with_capacity(conditions.len());
         for condition in conditions {
-            let condition = std::slice::from_ref(condition);
-            match self.bind(condition, statement, id, Role::Predicate)? {
+            match self.bind([condition], statement, id, Role::Predicate)? {
                 Binding::Bound(bound) => predicates.extend(bound),
                 Binding::Native(reason) => {
                     self.restore(mark);
@@ -542,7 +553,7 @@ impl Builder {
         (slot, tp, id): (usize, ExecType, &str),
         sink: SharedSinkOp<Types>,
         page: SchemaRef,
-        (fields, counts): (Vec<FieldType>, Vec<bool>),
+        (fields, counts): (Arc<[FieldType]>, Vec<bool>),
         head: BlockingHead,
     ) {
         self.steps.push(Step::Sink(sink));
@@ -556,7 +567,7 @@ impl Builder {
         (slot, tp, id): (usize, ExecType, &str),
         pipe: SharedPipeOp<Types>,
         page: SchemaRef,
-        (fields, counts): (Vec<FieldType>, Vec<bool>),
+        (fields, counts): (Arc<[FieldType]>, Vec<bool>),
         head: BlockingHead,
     ) {
         self.steps.push(Step::Pipe(pipe));
@@ -567,14 +578,14 @@ impl Builder {
         &mut self,
         (slot, tp, id): (usize, ExecType, &str),
         page: SchemaRef,
-        (fields, counts): (Vec<FieldType>, Vec<bool>),
+        (fields, counts): (Arc<[FieldType]>, Vec<bool>),
         head: BlockingHead,
     ) {
         if self.depth == 0 {
             self.tasks = head.tasks;
             self.producer = Producer::Blocking(Box::new(head));
         }
-        self.fields = fields.into();
+        self.fields = fields;
         self.counts = counts;
         self.aliases = None;
         let stage = self.stage(None);

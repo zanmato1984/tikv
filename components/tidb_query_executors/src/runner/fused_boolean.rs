@@ -270,3 +270,30 @@ fn a_selection_reads_a_boolean_slot_as_bound() {
         bound_over_columns("selection", &[condition], &signed)
     );
 }
+
+/// A breaker takes its inputs as a call takes its arguments. The payload of
+/// this TopN is also its key.
+#[test]
+fn a_top_n_reads_a_boolean_slot_as_an_integer() {
+    let (_, scan, lower) = negated();
+    let signed = [field(FieldTypeTp::LongLong, 1, 0)];
+    let mut by = tipb::ByItem::default();
+    by.set_expr(column(0, &signed));
+    by.set_desc(true);
+    let mut top = Executor::default();
+    top.set_tp(ExecType::TypeTopN);
+    top.mut_top_n().mut_order_by().push(by);
+    top.mut_top_n().set_limit(3);
+    let executors = vec![scan, lower, top];
+    let native = run("top-n", executors.clone(), 1, false);
+    let tiforth = run("top-n", executors, 1, true);
+    assert_eq!(json!(native.rows), json!([[1], [0], [0]]));
+    assert_eq!(json!(tiforth.rows), json!([[1], [0], [0]]));
+    let top = tiforth.watches[1].trace.lock().unwrap();
+    assert_eq!((top.native, &top.catalog_decline), (0, &None));
+    let boolean = vec!["Boolean".to_owned()];
+    assert_eq!(
+        top.resolved_arguments,
+        [(ScalarFuncSig::CastIntAsInt, boolean)]
+    );
+}

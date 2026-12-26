@@ -4,13 +4,12 @@
 //! ranges and continuation. Ordered groups can be delivered during the scan.
 //! Blocking operators finish their input before returning a page.
 
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{borrow::Cow, num::NonZeroUsize, sync::Arc};
 
 #[cfg(test)]
 use arrow_schema::Field;
 use arrow_schema::{DataType, Schema, SchemaRef};
 use async_trait::async_trait;
-use codec::prelude::NumberEncoder;
 use tidb_query_common::{Result, metrics::ExecutorName, storage::IntervalRange};
 #[cfg(test)]
 use tidb_query_datatype::codec::data_type::VectorValue;
@@ -49,39 +48,60 @@ use crate::{
     runner::{BATCH_MAX_SIZE, routes::Routes},
     tiforth_budget::Budget,
     tiforth_direct::DirectColumns,
+    tiforth_field::{column_offset, reads_number},
     tiforth_memory::OperatorMemory,
-    tiforth_projection::resolved::{Binding, Role},
+    tiforth_projection::resolved::{Binding, Operand, Role},
     tiforth_resolved::RequestStatement,
     tiforth_run::{Run, Step, diagnostic},
     tiforth_stream::linear::{Builder, Charge, Compiled, Stages, field_of},
     tiforth_wire::WriteBack,
 };
 
-#[derive(Default)]
-struct Arguments {
-    exprs: Vec<Expr>,
-    /// The slot of each plain column, by its offset and whether the reference
-    /// reads an ENUM or a SET as its number.
-    columns: Vec<((usize, bool), usize)>,
+/// What a breaker reads of the page: for a TopN the columns it takes along,
+/// each at its own slot, and then the expressions of the request.
+struct Arguments<'a> {
+    payload: &'a [FieldType],
+    exprs: Vec<Cow<'a, Expr>>,
 }
 
-impl Arguments {
-    fn add(&mut self, expr: &Expr) -> Result<usize> {
-        let next = self.exprs.len();
-        if expr.get_tp() == ExprType::ColumnRef {
-            let offset = crate::tiforth_field::column_offset(expr)
-                .ok_or_else(|| diagnostic("invalid input column offset"))?;
-            let column = (
-                offset,
-                crate::tiforth_field::reads_number(expr.get_field_type()),
-            );
-            if let Some((_, slot)) = self.columns.iter().find(|(read, _)| *read == column) {
-                return Ok(*slot);
-            }
-            self.columns.push((column, next));
+impl<'a> Arguments<'a> {
+    fn new(payload: &'a [FieldType]) -> Self {
+        Self {
+            payload,
+            exprs: Vec::new(),
         }
-        self.exprs.push(expr.clone());
-        Ok(next)
+    }
+
+    fn len(&self) -> usize {
+        self.payload.len() + self.exprs.len()
+    }
+
+    /// The slot of `expr`. A column that has one keeps it. An ENUM or a SET
+    /// that is read as its number is another column than its value.
+    fn add(&mut self, expr: Cow<'a, Expr>) -> Result<usize> {
+        if expr.get_tp() == ExprType::ColumnRef {
+            let offset =
+                column_offset(&expr).ok_or_else(|| diagnostic("invalid input column offset"))?;
+            let number = reads_number(expr.get_field_type());
+            let taken = self.payload.get(offset);
+            if taken.is_some_and(|field| reads_number(field) == number) {
+                return Ok(offset);
+            }
+            let same = |other: &Expr| {
+                column_offset(other) == Some(offset)
+                    && reads_number(other.get_field_type()) == number
+            };
+            if let Some(at) = self.exprs.iter().position(|other| same(other)) {
+                return Ok(self.payload.len() + at);
+            }
+        }
+        self.exprs.push(expr);
+        Ok(self.len() - 1)
+    }
+
+    fn operands(&self) -> impl Iterator<Item = Operand<'_>> + Clone {
+        let payload = (0..self.payload.len()).map(Operand::Column);
+        payload.chain(self.exprs.iter().map(Operand::from))
     }
 }
 
@@ -97,14 +117,13 @@ fn signed_bigint(field: &FieldType) -> bool {
     field.as_accessor().tp() == FieldTypeTp::LongLong && !field.as_accessor().is_unsigned()
 }
 
-fn field(expr: &Expr, native: &[FieldType]) -> Result<FieldType> {
-    if let Some(slot) = crate::tiforth_field::column_offset(expr) {
-        return native
+fn field<'a>(expr: &'a Expr, native: &'a [FieldType]) -> Result<&'a FieldType> {
+    match column_offset(expr) {
+        Some(slot) => native
             .get(slot)
-            .cloned()
-            .ok_or_else(|| diagnostic("unknown group column"));
+            .ok_or_else(|| diagnostic("unknown group column")),
+        None => Ok(expr.get_field_type()),
     }
-    Ok(expr.get_field_type().clone())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,15 +139,15 @@ pub(crate) enum AggregateKind {
 /// comparisons as DECIMAL, exactly as they are. Every other type but DECIMAL
 /// and the reals is cast to DOUBLE, as in
 /// tidb_query_aggr::util::rewrite_exp_for_sum_avg.
-fn subtotal_argument(child: &Expr, native: &[FieldType]) -> Result<Expr> {
+fn subtotal_argument<'a>(child: &'a Expr, native: &[FieldType]) -> Result<Cow<'a, Expr>> {
     use tidb_query_datatype::{EvalType, MAX_REAL_WIDTH, UNSPECIFIED_LENGTH};
     use tipb::ScalarFuncSig::*;
 
     let input = field(child, native)?;
     let tp = input.as_accessor().tp();
     let signature = match EvalType::try_from(tp).map_err(diagnostic)? {
-        EvalType::Real | EvalType::Decimal => return Ok(child.clone()),
-        EvalType::Int if tp != FieldTypeTp::Bit => return Ok(child.clone()),
+        EvalType::Real | EvalType::Decimal => return Ok(Cow::Borrowed(child)),
+        EvalType::Int if tp != FieldTypeTp::Bit => return Ok(Cow::Borrowed(child)),
         // The number of a BIT or an ENUM.
         EvalType::Int | EvalType::Enum => CastIntAsReal,
         EvalType::Bytes => CastStringAsReal,
@@ -149,7 +168,7 @@ fn subtotal_argument(child: &Expr, native: &[FieldType]) -> Result<Expr> {
     expr.set_sig(signature);
     expr.set_field_type(target);
     expr.mut_children().push(child.clone());
-    Ok(expr)
+    Ok(Cow::Owned(expr))
 }
 
 /// The only argument of `def`, a subtotal that Go's final phase merges.
@@ -184,35 +203,39 @@ fn only_argument(def: &Expr) -> Result<&Expr> {
     }
 }
 
-struct GroupedInputs {
-    keys: Vec<Expr>,
-    arguments: Vec<Expr>,
+/// An aggregate as TiForth binds it.
+struct Descriptor<'a> {
+    /// The group keys, then the other arguments of the calls.
+    exprs: Vec<Cow<'a, Expr>>,
+    keys: usize,
+    plan: HashAggPlan,
+    /// What the host declares the result as.
+    fields: Vec<FieldType>,
+    /// Which of `fields` hold a COUNT.
+    counts: Vec<bool>,
 }
-
-/// The last part has the output columns and which of them hold a COUNT.
-type Descriptor = (GroupedInputs, HashAggPlan, (Vec<FieldType>, Vec<bool>));
 
 /// The keys and arguments of `request`, its calls and the columns it returns:
 /// one for each call, an AVG's count before its sum, then the keys.
-fn descriptor(
-    request: &Aggregation,
+fn descriptor<'a>(
+    request: &'a Aggregation,
     input: &Builder,
     settings: &StatementSettings,
-) -> Result<Descriptor> {
+) -> Result<Descriptor<'a>> {
     // Go keeps one of them (`PruneColumns` in logical_aggregation.go).
     if request.get_group_by().is_empty() && request.get_agg_func().is_empty() {
         return Err(diagnostic("an aggregation needs a key or a call"));
     }
     let native = input.schema();
-    let mut inputs = Arguments::default();
+    let mut inputs = Arguments::new(&[]);
     let groups = request
         .get_group_by()
         .iter()
-        .map(|expr| inputs.add(expr))
+        .map(|expr| inputs.add(Cow::Borrowed(expr)))
         .collect::<Result<Vec<_>>>()?;
     // Use the number of slots, not the number of keys. Repeated columns
     // and arguments that refer to a key reuse the original slot.
-    let key_slots = inputs.exprs.len();
+    let keys = inputs.len();
     let mut calls = Vec::new();
     let mut outputs = Vec::new();
     let mut fields = Vec::new();
@@ -229,9 +252,9 @@ fn descriptor(
                 AggregateArgument::Constant { null: false }
             }
             _ if subtotal => {
-                AggregateArgument::Column(inputs.add(&subtotal_argument(child, native)?)?)
+                AggregateArgument::Column(inputs.add(subtotal_argument(child, native)?)?)
             }
-            _ => AggregateArgument::Column(inputs.add(child)?),
+            _ => AggregateArgument::Column(inputs.add(Cow::Borrowed(child))?),
         };
         let mut result = crate::tiforth_field::wire(def.get_field_type());
         // As in rewrite_exp_for_sum_avg, a sum of integers has 65 digits.
@@ -304,22 +327,20 @@ fn descriptor(
             name: String::new(),
             column: HashAggColumn::Group(index),
         });
-        fields.push(field(key, native)?);
+        fields.push(field(key, native)?.clone());
         counts.push(input.is_count(key));
     }
-    let arguments = inputs.exprs.split_off(key_slots);
-    Ok((
-        GroupedInputs {
-            keys: inputs.exprs,
-            arguments,
-        },
-        HashAggPlan {
+    Ok(Descriptor {
+        exprs: inputs.exprs,
+        keys,
+        plan: HashAggPlan {
             groups,
             calls,
             outputs,
         },
-        (fields, counts),
-    ))
+        fields,
+        counts,
+    })
 }
 
 /// The columns a breaker takes. TiForth reads no name of them.
@@ -400,27 +421,20 @@ impl Builder {
         quota: &OperatorMemory,
         budget: Budget,
     ) -> Result<Binding<()>> {
-        let native = self.schema().to_vec();
+        let native = self.fields();
         let limit = request.get_limit() as usize;
-        let mut arguments = Arguments::default();
         // Keep the original payload first. A key may reuse one of its slots
         // or be a computed expression whose value must not escape the sort.
-        for (slot, field) in native.iter().enumerate() {
-            let mut column = Expr::default();
-            column.set_tp(ExprType::ColumnRef);
-            column
-                .mut_val()
-                .write_i64(slot as i64)
-                .map_err(diagnostic)?;
-            column.set_field_type(field.clone());
-            arguments.add(&column)?;
-        }
+        let mut arguments = Arguments::new(&native);
         let keys = request
             .get_order_by()
             .iter()
-            .map(|item| Ok((arguments.add(item.get_expr())?, item.get_desc())))
+            .map(|item| {
+                let slot = arguments.add(Cow::Borrowed(item.get_expr()))?;
+                Ok((slot, item.get_desc()))
+            })
             .collect::<Result<Vec<_>>>()?;
-        let bound = match self.bind(&arguments.exprs, statement, id, Role::Input)? {
+        let bound = match self.bind(arguments.operands(), statement, id, Role::Input)? {
             Binding::Bound(bound) => bound,
             Binding::Native(reason) => return Ok(Binding::Native(reason)),
         };
@@ -467,7 +481,7 @@ impl Builder {
         let part = (bound, charge(ExecutorName::batch_top_n, work, true));
         self.consume(vec![part], input.schema, None);
         let sink = top_n.sink(quota.host());
-        let fields = (native, self.counts().to_vec());
+        let fields = (native, self.take_counts());
         self.sink((slot, ExecType::TypeTopN, id), sink, page, fields, head);
         if limit == 0 {
             self.keeps_nothing();
@@ -488,20 +502,28 @@ impl Builder {
         budget: Budget,
     ) -> Result<Binding<()>> {
         let settings = statement.settings();
-        let (mut exprs, plan, fields) = descriptor(request, self, settings)?;
-        if kind != AggregateKind::Hash {
-            // Decode keys before arguments and evaluate them as one part.
-            exprs.keys.append(&mut exprs.arguments);
-        }
+        let Descriptor {
+            exprs,
+            keys,
+            plan,
+            fields,
+            counts,
+        } = descriptor(request, self, settings)?;
+        let fields = (fields.into(), counts);
+        // Decode keys before arguments. Only a HashAgg evaluates them apart.
+        let (keys, arguments) = match kind {
+            AggregateKind::Hash => exprs.split_at(keys),
+            AggregateKind::Ordered | AggregateKind::Scalar => (&exprs[..], &[][..]),
+        };
         let mark = self.mark();
-        let keys = match self.bind(&exprs.keys, statement, id, Role::Input)? {
+        let keys = match self.bind(keys, statement, id, Role::Input)? {
             Binding::Bound(keys) => keys,
             Binding::Native(reason) => return Ok(Binding::Native(reason)),
         };
-        let arguments = if exprs.arguments.is_empty() {
+        let arguments = if arguments.is_empty() {
             Vec::new()
         } else {
-            match self.bind(&exprs.arguments, statement, id, Role::Input)? {
+            match self.bind(arguments, statement, id, Role::Input)? {
                 Binding::Bound(arguments) => arguments,
                 Binding::Native(reason) => {
                     self.restore(mark);
@@ -1243,6 +1265,25 @@ fn host_output_schema_shares_what_already_matches() {
     ));
     assert!(relaxed.field(1).is_nullable());
     assert!(!physical.field(1).is_nullable());
+}
+
+/// A TopN takes along the value of an ENUM. A key that reads its number is
+/// another column.
+#[test]
+fn a_key_shares_a_slot_only_with_what_reads_the_same() {
+    use tipb_helper::ExprDefBuilder;
+
+    let value = FieldType::from(FieldTypeTp::Enum);
+    let mut number = value.clone();
+    number.set_flag(FieldTypeFlag::ENUM_SET_AS_INT.bits());
+    let column = |field: &FieldType| ExprDefBuilder::column_ref(0, field.clone()).build();
+    let (key, number) = (column(&value), column(&number));
+    let payload = [value];
+    let mut arguments = Arguments::new(&payload);
+    for (expr, slot) in [(&key, 0), (&number, 1), (&key, 0), (&number, 1)] {
+        assert_eq!(arguments.add(Cow::Borrowed(expr)).unwrap(), slot);
+    }
+    assert_eq!(arguments.operands().count(), 2);
 }
 
 /// An argument that does not bind leaves the fragment as it was, without the
