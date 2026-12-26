@@ -6,7 +6,7 @@
 
 use std::{borrow::Cow, num::NonZeroUsize, sync::Arc};
 
-use arrow_schema::{DataType, Schema, SchemaRef};
+use arrow_schema::DataType;
 use async_trait::async_trait;
 use tidb_query_common::{Result, metrics::ExecutorName, storage::IntervalRange};
 #[cfg(test)]
@@ -17,7 +17,6 @@ use tidb_query_datatype::{
     codec::batch::{LazyBatchColumn, LazyBatchColumnVec},
     expr::{EvalConfig, EvalWarnings},
 };
-use tiforth_expression::BoundExpression;
 use tiforth_functions::statement::StatementSettings;
 use tiforth_host_binding::{
     AggregateArgument, AggregateBinding, AggregateMode, ExprTypeId, WireAggregate, bind_aggregate,
@@ -35,7 +34,6 @@ use tiforth_operator::{
     },
     scalar_agg::{ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
 };
-use tiforth_types::{LogicalField, LogicalSchema, PhysicalLayout};
 #[cfg(test)]
 use tikv_util::memory::MemoryQuota;
 use tikv_util::memory::OwnedAllocated;
@@ -50,11 +48,11 @@ use crate::{
     tiforth_memory::OperatorMemory,
     tiforth_projection::{
         check_received,
-        resolved::{Binding, Operand, Role},
+        resolved::{Binding, BoundColumns, Operand, Role},
     },
     tiforth_resolved::RequestStatement,
     tiforth_run::{Run, Step, diagnostic},
-    tiforth_stream::linear::{Builder, Charge, Compiled, Stages, field_of},
+    tiforth_stream::linear::{Builder, Charge, Compiled, Stages},
     tiforth_wire::WriteBack,
 };
 
@@ -344,43 +342,6 @@ fn descriptor<'a>(
     })
 }
 
-/// The columns a breaker takes. TiForth reads no name of them.
-struct Input {
-    fields: Vec<LogicalField<'static>>,
-    layouts: Vec<PhysicalLayout>,
-    schema: SchemaRef,
-}
-
-impl Input {
-    fn new<'a>(bound: impl Iterator<Item = &'a BoundExpression>) -> Result<Self> {
-        let mut fields = Vec::new();
-        let mut layouts = Vec::new();
-        let mut arrow = Vec::new();
-        for output in bound {
-            let result = output.result_type();
-            fields.push(LogicalField {
-                id: fields.len() as u64,
-                name: "",
-                sql_type: result.sql_type,
-                nullable: result.nullable,
-            });
-            layouts.push(output.physical_layout());
-            arrow.push(field_of(output, result.nullable)?);
-        }
-        Ok(Self {
-            fields,
-            layouts,
-            schema: Arc::new(Schema::new(arrow)),
-        })
-    }
-
-    fn logical(&self) -> Result<LogicalSchema<'_>> {
-        LogicalSchema::new(&self.fields)
-            .and_then(|schema| schema.with_layouts(&self.layouts))
-            .map_err(diagnostic)
-    }
-}
-
 /// How the first breaker of a fragment consumes the scan.
 enum Kind {
     /// An ordered aggregate hands on a group once the next one starts, a
@@ -439,14 +400,15 @@ impl Builder {
             Binding::Bound(bound) => bound,
             Binding::Native(reason) => return Ok(Binding::Native(reason)),
         };
-        let input = Input::new(bound.iter())?;
+        let input = self.outputs(bound.iter())?;
+        let columns = input.layout.logical().fields();
         // Same RU estimate as BatchTopNExecutor::process_batch_input.
         let work = (keys.len() as u64).saturating_mul(u64::from(limit.max(2).ilog2()));
         let order = keys
             .into_iter()
             .map(|(slot, desc)| SortKey {
                 slot,
-                value_type: SortKeyType::Sql(input.fields[slot].sql_type),
+                value_type: SortKeyType::Sql(columns[slot].sql_type),
                 direction: if desc {
                     SortDirection::Descending
                 } else {
@@ -532,9 +494,8 @@ impl Builder {
                 }
             }
         };
-        let input = Input::new(keys.iter().chain(&arguments))?;
-        let schema = input.schema.clone();
-        let logical = input.logical()?;
+        let BoundColumns { layout, schema } = self.outputs(keys.iter().chain(&arguments))?;
+        let logical = layout.logical();
         let time_zone = settings.time_zone;
         let page_rows = NonZeroUsize::new(BATCH_MAX_SIZE).unwrap();
         let memory = quota.host();

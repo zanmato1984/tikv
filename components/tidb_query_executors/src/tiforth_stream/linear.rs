@@ -54,7 +54,7 @@ use tiforth_operator::{
     row_program::{RowInput, RowOutput, RowProgram},
 };
 use tiforth_pipeline::push::Breaker;
-use tiforth_types::{LogicalField, RecordBatchRows, record_batch_with_source_validity};
+use tiforth_types::{RecordBatchRows, record_batch_with_source_validity};
 use tipb::{ExecType, Expr, ExprType, FieldType, Selection};
 #[cfg(feature = "testexport")]
 use watch::{Role as Watched, Watch};
@@ -70,8 +70,8 @@ use crate::{
     tiforth_projection::{
         diagnostic,
         resolved::{
-            Binding, Conditions, InputColumns, Operand, Role, Scope, SourceColumns, moved_layouts,
-            projection_fields, report,
+            Binding, BoundColumns, Conditions, InputColumns, Operand, Role, Scope, SourceColumns,
+            moved_layouts, projection_fields, report,
         },
     },
     tiforth_resolved::RequestStatement,
@@ -82,8 +82,8 @@ use crate::{
 #[derive(Default)]
 struct Segment {
     input: InputColumns,
-    /// The schema of `input`, once its first program is built.
-    schema: Option<SchemaRef>,
+    /// The columns of `input`, once its first program is built.
+    bound: Option<BoundColumns>,
     /// The schema of the page, unless it is the scan's.
     page: Option<SchemaRef>,
     /// A Projection made the page: its fields say what each slot holds, which
@@ -92,11 +92,12 @@ struct Segment {
 }
 
 impl Segment {
-    /// The schema of the columns bound, which are all there will be.
-    fn schema(&mut self) -> SchemaRef {
-        let fields = &mut self.input.arrow;
-        let schema = || Arc::new(Schema::new(std::mem::take(fields)));
-        self.schema.get_or_insert_with(schema).clone()
+    /// The columns its programs read.
+    fn bound(&mut self) -> Result<BoundColumns> {
+        if self.bound.is_none() {
+            self.bound = Some(self.input.finish()?);
+        }
+        Ok(self.bound.clone().expect("finished above"))
     }
 }
 
@@ -298,6 +299,14 @@ impl Builder {
         Ok(result)
     }
 
+    /// The columns of a page that holds `outputs`, bound over that page.
+    pub(crate) fn outputs<'a>(
+        &self,
+        outputs: impl Iterator<Item = &'a BoundExpression>,
+    ) -> Result<BoundColumns> {
+        self.segment().input.outputs(outputs)
+    }
+
     /// A new stage. Stage 0 is the scan page.
     fn stage(&mut self, charge: Option<Charge>) -> usize {
         self.counters.push(Counter::new(charge));
@@ -428,7 +437,8 @@ impl Builder {
             .zip(&fields)
             .map(|(output, field)| {
                 let declared = crate::tiforth_field::wire(field).declared_nullable();
-                field_of(output, output.result_type().nullable || declared)
+                let input = &self.segment().input;
+                input.output_field(output, output.result_type().nullable || declared)
             })
             .collect::<Result<Vec<_>>>()?;
         let schema = Arc::new(Schema::new(schema));
@@ -640,12 +650,12 @@ impl Builder {
         for node in &nodes {
             routes.stream(node.slot(), node.tp, root);
         }
-        let scan = &mut segments[0];
+        let scan = segments[0].bound()?;
         let shared = Arc::new(Shared::new(
             Source::new(
                 SourceColumns::new(native, config.clone()),
-                std::mem::take(&mut scan.input.columns),
-                scan.schema(),
+                std::mem::take(&mut segments[0].input.columns),
+                scan.schema,
                 memory.clone(),
             ),
             Conditions::new(&config),
@@ -677,12 +687,12 @@ impl Builder {
             let pipe: SharedPipeOp<Types> = match step {
                 Step::Program(program) => {
                     let segment = &mut segments[program.segment];
-                    let schema = segment.schema();
+                    let bound = segment.bound()?;
                     let entry = entry(program.entry);
                     let tasks = if breakers.is_empty() { tasks.get() } else { 1 };
                     Arc::new(program.build(
                         segment,
-                        schema,
+                        bound,
                         entry,
                         programs.clone().expect("a program was bound"),
                         &memory,
@@ -812,18 +822,6 @@ impl Builder {
     }
 }
 
-/// The Arrow field of a bound output.
-pub(crate) fn field_of(output: &BoundExpression, nullable: bool) -> Result<FieldRef> {
-    let field = LogicalField {
-        id: 0,
-        name: "",
-        sql_type: output.result_type().sql_type,
-        nullable,
-    };
-    let field = output.physical_layout().arrow_field(field);
-    field.map(Arc::new).map_err(diagnostic)
-}
-
 /// A fragment whose pipes are built.
 pub(crate) struct Compiled {
     pub(crate) breakers: Vec<Breaker<Types>>,
@@ -840,13 +838,13 @@ impl Program {
     fn build(
         self,
         segment: &Segment,
-        schema: SchemaRef,
+        BoundColumns { layout, schema }: BoundColumns,
         entry: Entry,
         config: ExpressionConfig,
         memory: &HostMemory,
         tasks: usize,
     ) -> Result<ProgramPipe> {
-        let logical = segment.input.logical()?;
+        let logical = layout.logical();
         let mut view = None;
         let input = match &segment.page {
             None => RowInput::OnDemand(logical, &schema),
