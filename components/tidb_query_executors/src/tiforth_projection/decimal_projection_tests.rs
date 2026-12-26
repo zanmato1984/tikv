@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use codec::prelude::NumberEncoder;
 use futures::executor::block_on;
+use protobuf::Message;
 use tidb_query_datatype::{
-    FieldTypeTp,
+    FieldTypeFlag, FieldTypeTp,
     codec::{
         batch::{LazyBatchColumn, LazyBatchColumnVec},
         convert::ToStringValue,
@@ -14,7 +15,7 @@ use tidb_query_datatype::{
     expr::{EvalConfig, Flag},
 };
 use tikv_util::memory::MemoryQuota;
-use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
+use tipb::{Expr, ExprType, FieldType, InUnionMetadata, Projection, ScalarFuncSig};
 
 use crate::{
     interface::{BatchExecIsDrain, BatchExecuteResult, BatchExecutor},
@@ -2016,5 +2017,181 @@ fn decimal_overflow_names_the_nested_product_and_the_scaled_literal() {
             error.to_string(),
             format!("DECIMAL value is out of range in '({operand} * 999999999999999999.00)'")
         );
+    }
+}
+
+/// CAST of a BIGINT column to `DECIMAL(width, 0)`, signed or UNSIGNED.
+fn integer_cast(operand: &FieldType, width: i32, unsigned: bool, in_union: bool) -> Expr {
+    let mut result = decimal(width, 0);
+    if unsigned {
+        result.set_flag(FieldTypeFlag::UNSIGNED.bits());
+    }
+    let mut cast = call(
+        ScalarFuncSig::CastIntAsDecimal,
+        &result,
+        vec![slot(0, operand)],
+    );
+    let mut metadata = InUnionMetadata::default();
+    metadata.set_in_union(in_union);
+    cast.set_val(metadata.write_to_bytes().unwrap());
+    cast
+}
+
+/// Values, warnings and errors of Go 455ad14a's builtinCastIntAsDecimalSig:
+/// TiForth's captured rows in
+/// tests/function-oracle/families/cast-int-as-decimal, and for the UNION flag,
+/// which no pushed plan carries there, builtin_cast.go:1063.
+#[test]
+fn integer_to_decimal_casts_follow_go_with_tiforth_on_and_off() {
+    use tidb_query_common::error::ErrorInner;
+
+    let signed = field(FieldTypeTp::LongLong, 20, 0);
+    let mut unsigned = signed.clone();
+    unsigned.set_flag(FieldTypeFlag::UNSIGNED.bits());
+    let warn = Flag::TRUNCATE_AS_WARNING | Flag::OVERFLOW_AS_WARNING;
+    let max = u64::MAX as i64;
+    let config = Arc::new(EvalConfig::from_flag(warn));
+    // Operand, target width, UNSIGNED target, UNION; then value, result and
+    // whether the row reports 1690.
+    type Row<'a> = (i64, &'a str, bool);
+    let cases: [(&FieldType, i32, bool, bool, &[Row<'_>]); 8] = [
+        (
+            &signed,
+            20,
+            false,
+            false,
+            &[(-1, "-1", false), (i64::MIN, "-9223372036854775808", false)],
+        ),
+        (
+            &signed,
+            20,
+            true,
+            false,
+            &[
+                (1, "1", false),
+                (-1, "18446744073709551615", false),
+                (i64::MIN, "9223372036854775808", false),
+            ],
+        ),
+        (
+            &signed,
+            20,
+            true,
+            true,
+            &[(7, "7", false), (-1, "0", false)],
+        ),
+        (
+            &unsigned,
+            20,
+            false,
+            false,
+            &[(max, "18446744073709551615", false)],
+        ),
+        (
+            &unsigned,
+            20,
+            true,
+            false,
+            &[(max, "18446744073709551615", false)],
+        ),
+        (
+            &signed,
+            5,
+            false,
+            false,
+            &[
+                (99999, "99999", false),
+                (100000, "99999", true),
+                (-100000, "-99999", true),
+            ],
+        ),
+        (
+            &signed,
+            10,
+            true,
+            false,
+            &[(5, "5", false), (-1, "9999999999", true)],
+        ),
+        (
+            &unsigned,
+            5,
+            true,
+            false,
+            &[(99999, "99999", false), (max, "99999", true)],
+        ),
+    ];
+    for (index, (operand, width, target, in_union, rows)) in cases.into_iter().enumerate() {
+        let fields = [operand.clone()];
+        let id = format!("cast-int-as-decimal-{index}");
+        let count = rows.len() + 1;
+        let source = || {
+            let values = rows.iter().map(|row| Some(row.0)).chain([None]);
+            input(
+                fields.to_vec(),
+                vec![VectorValue::Int(values.collect::<Vec<_>>().into())],
+                count,
+                &config,
+            )
+        };
+        let cast = integer_cast(operand, width, target, in_union);
+        let mut descriptor = Projection::default();
+        descriptor.set_exprs(vec![cast.clone()].into());
+        let on = run_decimal_projection(&descriptor, &fields, &config, source(), &id, count);
+        let mut native =
+            BatchProjectionExecutor::new(config.clone(), source(), vec![cast]).unwrap();
+        let off = block_on(native.next_batch(count));
+        let expected: Vec<_> = rows
+            .iter()
+            .map(|row| Some(row.1.to_owned()))
+            .chain([None])
+            .collect();
+        let overflows = rows.iter().filter(|row| row.2).count();
+        // Go and TiForth write DECIMAL; TiKV's own message has Decimal.
+        for (arm, batch, name) in [("on", on, "DECIMAL"), ("off", off, "Decimal")] {
+            let actual: Vec<_> = decimals(&batch, 0)
+                .iter()
+                .map(|value| value.map(|value| value.to_string()))
+                .collect();
+            assert_eq!(actual, expected, "{id}/{arm}");
+            assert_eq!(batch.warnings.warning_cnt, overflows, "{id}/{arm}");
+            for warning in &batch.warnings.warnings {
+                assert_eq!(warning.get_code(), 1690, "{id}/{arm}");
+                assert_eq!(
+                    warning.get_msg(),
+                    format!("{name} value is out of range in '({width}, 0)'"),
+                    "{id}/{arm}"
+                );
+            }
+        }
+    }
+    // Without the warning flags the first overflow fails the statement.
+    let config = Arc::new(EvalConfig::new());
+    for (index, (width, target, value)) in [(5, false, -100000), (10, true, -1)].iter().enumerate()
+    {
+        let id = format!("cast-int-as-decimal-error-{index}");
+        let source = || {
+            let column = VectorValue::Int(vec![Some(*value)].into());
+            input(vec![signed.clone()], vec![column], 1, &config)
+        };
+        let cast = integer_cast(&signed, *width, *target, false);
+        let mut descriptor = Projection::default();
+        descriptor.set_exprs(vec![cast.clone()].into());
+        let fields = [signed.clone()];
+        let on = run_decimal_projection(&descriptor, &fields, &config, source(), &id, 1);
+        let mut native =
+            BatchProjectionExecutor::new(config.clone(), source(), vec![cast]).unwrap();
+        let off = block_on(native.next_batch(1));
+        for (arm, batch, name) in [("on", on, "DECIMAL"), ("off", off, "Decimal")] {
+            let error = batch.is_drained.unwrap_err();
+            let ErrorInner::Evaluate(error) = error.0.as_ref() else {
+                panic!("{id}/{arm}: expected a DECIMAL overflow");
+            };
+            assert_eq!(error.code(), 1690, "{id}/{arm}");
+            assert_eq!(
+                error.to_string(),
+                format!("{name} value is out of range in '({width}, 0)'"),
+                "{id}/{arm}"
+            );
+        }
     }
 }

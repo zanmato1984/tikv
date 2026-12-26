@@ -795,7 +795,10 @@ fn leaf(
         ExprType::MysqlDecimal => {
             let decimal = go_decimal_constant(v.read_decimal().map_err(diagnostic)?, expr)
                 .ok_or_else(|| diagnostic("DECIMAL literal cannot reach its declared scale"))?;
-            let SqlKind::Decimal { precision, scale } = ty.kind else {
+            let SqlKind::Decimal {
+                precision, scale, ..
+            } = ty.kind
+            else {
                 return Err(diagnostic("DECIMAL literal lacks a DECIMAL declaration"));
             };
             let value = match column_values::fitted_coefficient(&decimal, precision, scale) {

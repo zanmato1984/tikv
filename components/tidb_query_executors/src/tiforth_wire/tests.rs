@@ -455,11 +455,7 @@ fn working_decimals() -> Vec<Decimal> {
 fn decimals_match_the_write_back() {
     let native = declared(FieldTypeTp::NewDecimal, 30, FieldTypeFlag::empty());
     let values = working_decimals();
-    let words = SqlType::new(SqlKind::Decimal {
-        precision: 65,
-        scale: 30,
-    })
-    .unwrap();
+    let words = SqlType::new(SqlKind::decimal(65, 30)).unwrap();
     let field = DecimalIntermediateLayout::Words
         .arrow_field("d", true, words)
         .unwrap();
@@ -886,11 +882,7 @@ fn vectors_match_the_native_encoder() {
 
 /// A page of four Projection results of different widths.
 fn mixed_page(valid: &Option<Vec<bool>>) -> (Vec<FieldType>, Batch) {
-    let words = SqlType::new(SqlKind::Decimal {
-        precision: 65,
-        scale: 30,
-    })
-    .unwrap();
+    let words = SqlType::new(SqlKind::decimal(65, 30)).unwrap();
     let decimals = working_decimals();
     let (civil_field_arrow, civil_array) = civil(
         SqlKind::DateTime { fsp: 6 },
@@ -1002,15 +994,7 @@ fn aggregate_and_count_writers_match() {
                 Field::new("count", DataType::Int64, true),
                 Field::new("sum", DataType::Float64, true),
                 DecimalIntermediateLayout::Words
-                    .arrow_field(
-                        "avg",
-                        true,
-                        SqlType::new(SqlKind::Decimal {
-                            precision: 65,
-                            scale: 30,
-                        })
-                        .unwrap(),
-                    )
+                    .arrow_field("avg", true, SqlType::new(SqlKind::decimal(65, 30)).unwrap())
                     .unwrap(),
             ],
             vec![

@@ -249,11 +249,7 @@ fn integer_sum_avg_arguments_declare_decimal_65_0_from_the_native_rewrite() {
         );
         assert_eq!(argument.get_sig(), tipb::ScalarFuncSig::CastIntAsDecimal);
         let actual = plan.input.schema.field(slot);
-        let ty = tiforth_types::SqlType::new(tiforth_types::SqlKind::Decimal {
-            precision: 65,
-            scale: 0,
-        })
-        .unwrap();
+        let ty = tiforth_types::SqlType::new(tiforth_types::SqlKind::decimal(65, 0)).unwrap();
         let expected = tiforth_types::LogicalField {
             id: slot as u64,
             name: actual.name(),
