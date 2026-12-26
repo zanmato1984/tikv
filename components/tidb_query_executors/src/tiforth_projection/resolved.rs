@@ -37,8 +37,10 @@ use tiforth_functions::{
     cast::IntegerCondition,
     scalar::{ConditionLevel, KernelError, RegistryError, Scalar, SessionCapabilities},
 };
+#[cfg(all(test, feature = "testexport"))]
+use tiforth_host_binding::NodeBinding;
 use tiforth_host_binding::{
-    CallMetadata, ConstantValue, Decline, HostTree, NodeBinding, NodeKind, TreeError, WireField,
+    CallMetadata, ConstantValue, Decline, HostTree, NodeKind, TreeError, WireField,
 };
 use tiforth_memory::{BitmapLayout, HostMemory, ScalarLayout, SiteId};
 use tiforth_types::{
@@ -55,8 +57,8 @@ use crate::{
     tiforth_bigint::column_offset,
     tiforth_field::{TIKV_CARRIERS, wire},
     tiforth_resolved::{
-        LocalBindError, RequestStatement, attempt, binding_error, decline_catalog_call,
-        host_binding, node_kind, record_decline, record_reason, unrenderable_call,
+        RequestStatement, attempt, host_binding, node_kind, record_decline, record_reason,
+        unrenderable_call,
     },
     tiforth_scan::set_prefix,
 };
@@ -597,7 +599,7 @@ fn lower(
     let statement = lowering.scope.statement.settings();
     if let Some(sig) = unrenderable_call(expr) {
         attempt(id);
-        decline_catalog_call(id, &LocalBindError::Unrenderable(sig));
+        record_reason(id, || format!("TiKV cannot render the failures of {sig}"));
         return Err(LowerError::CatalogDeclined("K14".into()));
     }
     let mut tree = Resolved {
@@ -707,14 +709,14 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
         record_decline(self.lowering.scope.id, decline);
     }
 
-    fn on_bound(&mut self, _node: &'a Expr, bound: &NodeBinding) -> Result<()> {
-        #[cfg(all(test, feature = "testexport"))]
+    #[cfg(all(test, feature = "testexport"))]
+    fn on_bound(&mut self, node: &'a Expr, bound: &NodeBinding) -> Result<()> {
         if let Some(observer) = crate::tiforth_projection_test::lookup(self.lowering.scope.id) {
             let mut trace = observer.lock().unwrap();
-            trace.resolved_calls.push(_node.get_sig());
+            trace.resolved_calls.push(node.get_sig());
             let arguments = bound.call.argument_types().iter();
             trace.resolved_arguments.push((
-                _node.get_sig(),
+                node.get_sig(),
                 arguments
                     .map(|argument| match argument.sql_type.kind {
                         SqlKind::Signed {
@@ -727,13 +729,6 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
                         kind => format!("{kind:?}"),
                     })
                     .collect(),
-            ));
-        }
-        // A call that would wait for session services stays an error.
-        if bound.call.requirements().may_suspend() {
-            return Err(binding_error(
-                self.lowering.scope.id,
-                LocalBindError::RequiresWait,
             ));
         }
         Ok(())

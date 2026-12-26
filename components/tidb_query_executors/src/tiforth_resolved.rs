@@ -11,7 +11,7 @@ use tidb_query_common::error::{Error, EvaluateError};
 use tidb_query_datatype::expr::EvalConfig;
 use tiforth_functions::{
     cast::CivilTimeZone,
-    scalar::{BoundCall, RegistryError, SessionCapabilities, UnsupportedCall},
+    scalar::{BoundCall, RegistryError, SessionCapabilities},
     statement::{StatementContext, StatementSettings},
 };
 use tiforth_host_binding::{
@@ -20,16 +20,6 @@ use tiforth_host_binding::{
 };
 use tiforth_operator::{UnsupportedOperator, expression_program::ProgramError};
 use tipb::{AggFunctionMode, Expr, ExprType};
-
-#[derive(Debug)]
-pub(crate) enum LocalBindError {
-    /// The shared binding refused the call: the plan stays native.
-    Declined(Decline),
-    /// TiKV cannot render a failure the call can produce: the plan stays
-    /// native.
-    Unrenderable(&'static str),
-    RequiresWait,
-}
 
 /// Calls whose failures TiKV cannot render (#refine:#76, #refine:#88).
 /// JSON_UNQUOTE reports 3140 through `render`, which does not know it, and
@@ -61,22 +51,13 @@ pub(crate) fn host_binding() -> &'static HostBinding {
 pub(crate) fn bind_call(
     call: &WireCall<'_>,
     statement: &StatementSettings,
-) -> Result<BoundCall, LocalBindError> {
-    if let Some(sig) = unrenderable(call.sig) {
-        return Err(LocalBindError::Unrenderable(sig));
-    }
-    let call = host_binding()
-        .bind_call(call, SessionCapabilities::default(), statement)
-        .map_err(LocalBindError::Declined)?;
-    if call.requirements().may_suspend() {
-        return Err(LocalBindError::RequiresWait);
-    }
-    Ok(call)
+) -> Result<BoundCall, Decline> {
+    host_binding().bind_call(call, SessionCapabilities::default(), statement)
 }
 
 /// The first call under `expr`, operands first, whose failures TiKV cannot
-/// render ([`unrenderable`]): the shared tree walk binds the expression
-/// without [`bind_call`], so the walk's host checks it first.
+/// render ([`unrenderable`]). It is checked before the shared tree walk binds
+/// the expression.
 pub(crate) fn unrenderable_call(expr: &Expr) -> Option<&'static str> {
     if let Some(found) = expr.get_children().iter().find_map(unrenderable_call) {
         return Some(found);
@@ -285,21 +266,6 @@ pub(crate) fn operator_error(id: &str, e: UnsupportedOperator) -> Error {
     )
 }
 
-/// A call the shared binding declines leaves the native plan eligible.
-/// A call that would wait for session services stays an error.
-pub(crate) fn decline_catalog_call(id: &str, error: &LocalBindError) -> bool {
-    match error {
-        LocalBindError::Declined(decline) => record_decline(id, decline),
-        LocalBindError::Unrenderable(sig) => record_reason(id, || unrenderable_message(sig)),
-        LocalBindError::RequiresWait => return false,
-    }
-    true
-}
-
-fn unrenderable_message(sig: &str) -> String {
-    format!("TiKV cannot render the failures of {sig}")
-}
-
 /// Record why the TiForth route was declined for this executor.
 pub(crate) fn record_decline(id: &str, decline: &Decline) {
     record_reason(id, || decline_message(decline));
@@ -319,28 +285,6 @@ fn decline_message(decline: &Decline) -> String {
         }
         decline => decline.to_string(),
     }
-}
-
-pub(crate) fn binding_error(id: &str, error: LocalBindError) -> Error {
-    let message = match error {
-        LocalBindError::RequiresWait => {
-            return operator_error(
-                id,
-                UnsupportedOperator::new(
-                    "TiKV expression",
-                    "session services in a coprocessor batch",
-                ),
-            );
-        }
-        LocalBindError::Declined(decline) => decline_message(&decline),
-        LocalBindError::Unrenderable(sig) => unrenderable_message(sig),
-    };
-    condition(
-        id,
-        UnsupportedCall::ERROR_CODE,
-        UnsupportedCall::SQLSTATE,
-        message,
-    )
 }
 
 /// Both Projection adapters expose a compute diagnostic for a failed

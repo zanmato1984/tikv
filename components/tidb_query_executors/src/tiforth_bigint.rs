@@ -10,7 +10,6 @@ use arrow_array::ArrayRef;
 #[cfg(feature = "testexport")]
 use arrow_schema::{Field, Schema};
 use codec::prelude::NumberDecoder;
-use tidb_query_common::Result;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tiforth_types::{SqlType, mysql::FieldPurpose};
 use tipb::{Expr, ExprType, FieldType};
@@ -72,68 +71,6 @@ pub(crate) fn observed_schema(declared: &Arc<Schema>, arrays: &[ArrayRef]) -> Ar
         fields,
         declared.metadata().clone(),
     ))
-}
-
-pub(crate) fn check_integer_call(
-    expr: &Expr,
-    id: &str,
-    statement: &tiforth_functions::statement::StatementSettings,
-) -> Result<Option<tiforth_functions::scalar::ResultType>> {
-    check_integer_operand(expr, id, None, statement)
-}
-
-fn check_integer_operand(
-    expr: &Expr,
-    id: &str,
-    parent: Option<tiforth_host_binding::ScalarSig>,
-    statement: &tiforth_functions::statement::StatementSettings,
-) -> Result<Option<tiforth_functions::scalar::ResultType>> {
-    use tiforth_functions::scalar::ResultType;
-    use tiforth_host_binding::{CallMetadata, WireCall, WireOperand};
-    use tiforth_types::PhysicalLayout;
-
-    use crate::{
-        tiforth_field::wire,
-        tiforth_resolved::{
-            attempt, bind_call, binding_error, decline_catalog_call, node_kind, scalar_sig,
-        },
-    };
-    let Some((sql_type, nullable)) = crate::tiforth_bigint::integer_type(expr.get_field_type())
-    else {
-        return Ok(None);
-    };
-    if expr.get_tp() != ExprType::ScalarFunc {
-        return Ok(Some(ResultType { sql_type, nullable }));
-    }
-    let sig = scalar_sig(expr);
-    let mut operands = Vec::with_capacity(expr.get_children().len());
-    for child in expr.get_children() {
-        let Some(bound) = check_integer_operand(child, id, Some(sig), statement)? else {
-            return Ok(None);
-        };
-        operands.push(WireOperand {
-            bound,
-            // BIGINT operands: the default layout.
-            layout: PhysicalLayout::Default,
-            declared: wire(child.get_field_type()),
-            node: node_kind(child).operand(),
-        });
-    }
-    attempt(id);
-    let call = WireCall {
-        sig,
-        result: wire(expr.get_field_type()),
-        arguments: &operands,
-        metadata: CallMetadata::Raw(expr.get_val()),
-        explicit_cast_policy: None,
-        parent,
-    };
-    let fun = match bind_call(&call, statement) {
-        Ok(fun) => fun,
-        Err(error) if decline_catalog_call(id, &error) => return Ok(None),
-        Err(error) => return Err(binding_error(id, error)),
-    };
-    Ok(Some(fun.result_type()))
 }
 
 #[cfg(test)]

@@ -758,18 +758,6 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                     if let Some(plan) = stream.take() {
                         executor = plan.finish_dag(executor, chain.as_mut(), &routes)?;
                     }
-                    // A supported native Selection owns its fallback binding.
-                    if let (Some(_), Some(statement)) = (expression_quota, &statement) {
-                        if BatchSelectionExecutor::check_supported(ed.get_selection()).is_err() {
-                            for expr in ed.get_selection().get_conditions() {
-                                crate::tiforth_bigint::check_integer_call(
-                                    expr,
-                                    observer_id,
-                                    statement.settings(),
-                                )?;
-                            }
-                        }
-                    }
                     #[cfg(feature = "testexport")]
                     if let Some(observer) = crate::tiforth_projection_test::lookup(observer_id) {
                         observer.lock().unwrap().native += 1;
@@ -819,15 +807,6 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                 } else {
                     if let Some(plan) = stream.take() {
                         executor = plan.finish_dag(executor, chain.as_mut(), &routes)?;
-                    }
-                    if let (Some(_), Some(statement)) = (expression_quota, &statement) {
-                        for expr in desc.get_exprs() {
-                            crate::tiforth_bigint::check_integer_call(
-                                expr,
-                                observer_id,
-                                statement.settings(),
-                            )?;
-                        }
                     }
                     #[cfg(feature = "testexport")]
                     if let Some(observer) = crate::tiforth_projection_test::lookup(observer_id) {
