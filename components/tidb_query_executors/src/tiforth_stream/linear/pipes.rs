@@ -49,7 +49,7 @@ pub(super) struct View {
 
 impl View {
     fn read(&self, input: &Batch) -> Result<Batch, ArrowError> {
-        let page = input.page();
+        let page = input.page().dense_part();
         let columns = self
             .slots
             .iter()
@@ -101,7 +101,7 @@ impl ProgramPipe {
         let Some(view) = &self.view else {
             #[cfg(feature = "testexport")]
             if input.page().num_columns() > 0 {
-                let page = input.page();
+                let page = input.page().dense_part();
                 let schema = page.schema();
                 let watch = &self.entry.shared.watch;
                 watch.read(&input, schema.fields(), page.columns());
@@ -110,10 +110,11 @@ impl ProgramPipe {
         };
         let page = view.read(&input)?;
         #[cfg(feature = "testexport")]
-        self.entry
-            .shared
-            .watch
-            .read(&page, view.schema.fields(), page.page().columns());
+        self.entry.shared.watch.read(
+            &page,
+            view.schema.fields(),
+            page.page().dense_part().columns(),
+        );
         let mut output = self.program.pipe(ctx, task, Some(page))?;
         if self.forwards {
             if let OpOutput::PipeEven(batch) | OpOutput::SourcePipeHasMore(batch) = &mut output {
