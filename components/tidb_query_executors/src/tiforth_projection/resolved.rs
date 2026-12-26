@@ -133,15 +133,6 @@ fn result_type(f: &FieldType) -> Result<SqlType> {
         .map_err(diagnostic)
 }
 
-/// A scalar function produces its values; a column or literal supplies them.
-fn declared_type(expr: &Expr, native: &[FieldType]) -> Result<SqlType> {
-    if expr.get_tp() == ExprType::ScalarFunc {
-        result_type(expr.get_field_type())
-    } else {
-        field_type(input_field(expr, native))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use codec::prelude::NumberEncoder;
@@ -1526,18 +1517,8 @@ impl InputColumns {
         };
         let bound = exprs
             .iter()
-            .map(|expr| -> LowerResult<_> {
+            .map(|expr| {
                 let predicate = role == Role::Predicate;
-                // Native TiKV separates scalar JSON truth from vector JSON
-                // truth. The common predicate has only one truth contract.
-                if predicate && matches!(declared_type(expr, scope.native)?.kind, SqlKind::Json(_))
-                {
-                    attempt(scope.id);
-                    return Err(diagnostic(
-                        "bare JSON predicates have distinct native scalar and vector truth rules",
-                    )
-                    .into());
-                }
                 lower(expr, schema, &self.columns, predicate, &mut lowering)
             })
             .collect::<LowerResult<Vec<_>>>();

@@ -149,7 +149,34 @@ fn tiforth_decimal_json_through_endpoint() {
     let large = json(Json::from_string("x".repeat(2 << 20)).unwrap());
     insert(&mut engine, 72, 1, vec![one.clone(), wide.clone(), large]);
     let near_zero = json(Json::from_f64(1e-12).unwrap());
-    insert(&mut engine, 73, 1, vec![one, wide, near_zero]);
+    insert(&mut engine, 73, 1, vec![one, wide, near_zero.clone()]);
+    // `WHERE j` over a JSON column, and whether Go and native TiKV keep the
+    // row. Go 455ad14a compares the value with the JSON integer 0
+    // (pkg/types/json_binary.go BinaryJSON.IsZero): every kind but a number
+    // differs from it, and a real within 1e-8 equals it. Native TiKV uses
+    // machine epsilon for the real.
+    let conditions = [
+        (signed_zero.clone(), false, false),
+        (unsigned_zero.clone(), false, false),
+        (json(Json::from_f64(-0.0).unwrap()), false, false),
+        (json(Json::from_f64(0.0).unwrap()), false, false),
+        (json(Json::from_string("".into()).unwrap()), true, true),
+        (json(Json::from_string("0".into()).unwrap()), true, true),
+        (json_null.clone(), true, true),
+        (json(Json::from_array(vec![]).unwrap()), true, true),
+        (json(Json::from_object(Default::default()).unwrap()), true, true),
+        (Datum::Null, false, false),
+        (nested.clone(), true, true),
+        (json(Json::from_bool(false).unwrap()), true, true),
+        (json(Json::from_bool(true).unwrap()), true, true),
+        (json(Json::from_i64(-1).unwrap()), true, true),
+        (json(Json::from_f64(0.5).unwrap()), true, true),
+        (near_zero, false, true),
+    ];
+    for (index, (value, ..)) in conditions.iter().enumerate() {
+        let values = vec![zero.clone(), Datum::Null, value.clone()];
+        insert(&mut engine, 74, index as i64 + 1, values);
+    }
 
     let read_pool = ReadPool::from(build_read_pool_for_test(
         &CoprReadPoolConfig::default_for_test(),
@@ -483,22 +510,29 @@ fn tiforth_decimal_json_through_endpoint() {
         }
     }
 
-    let bare = dag(71, Some(slot(3, &fields[3])), None);
-    let copr = endpoint(true, 64 << 20);
-    let refusal = block_on(copr.parse_and_handle_unary_request(request(71, &bare), None));
-    let error_message = |outer: &coppb::Response| {
-        if !outer.get_other_error().is_empty() {
-            return outer.get_other_error().to_owned();
+    let mut bare = dag(74, Some(slot(3, &fields[3])), None);
+    bare.set_output_offsets(vec![0]);
+    for enabled in [false, true] {
+        let stages = native_selections::observe_with_projection(bare.get_executors());
+        let copr = endpoint(enabled, 64 << 20);
+        let kept: Vec<_> = conditions
+            .iter()
+            .zip(1..)
+            .filter(|((_, go, native), _)| if enabled { *go } else { *native })
+            .map(|(_, id)| Datum::I64(id))
+            .collect();
+        assert_eq!(
+            row_bytes(&response(&copr, request(74, &bare))),
+            encode_key(&mut EvalContext::default(), &kept).unwrap(),
+            "JSON condition/{enabled}"
+        );
+        for (_, stage) in &stages.stages {
+            let stage = stage.trace.lock().unwrap();
+            assert_eq!(stage.native, usize::from(!enabled), "{stage:?}");
+            assert_eq!(stage.opens.len(), usize::from(enabled), "{stage:?}");
         }
-        let inner: SelectResponse = protobuf::parse_from_bytes(outer.get_data()).unwrap();
-        inner.get_error().get_msg().to_owned()
-    };
-    assert!(
-        error_message(&refusal)
-            .contains("bare JSON predicates have distinct native scalar and vector truth rules"),
-        "{refusal:?}"
-    );
-    assert_eq!(copr.settled_memory_quota_in_use_for_test(), 0);
+        assert_eq!(copr.settled_memory_quota_in_use_for_test(), 0);
+    }
 
     let quota = endpoint(true, 1 << 20);
     let watch = observe_first_page(quota.tiforth_memory_quota_for_test());
