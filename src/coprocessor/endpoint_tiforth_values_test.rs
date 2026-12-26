@@ -531,17 +531,26 @@ fn tiforth_decimal_json_through_endpoint() {
         assert_eq!(copr.settled_memory_quota_in_use_for_test(), 0);
     }
 
+    let refused = |endpoint: &Endpoint<RocksEngine>, request| {
+        let outer = block_on(endpoint.parse_and_handle_unary_request(request, None));
+        assert!(!outer.has_region_error() && outer.get_other_error().is_empty());
+        let inner: SelectResponse = protobuf::parse_from_bytes(outer.get_data()).unwrap();
+        assert_eq!(inner.get_error().get_code(), 8001);
+        assert_eq!(
+            inner.get_error().get_msg(),
+            "TiForth operator memory exceeded server.end-point-tiforth-memory-quota"
+        );
+    };
+    // An aggregate takes memory as it binds, before the request reads a row.
+    let observer = observe("decimal-sum-avg-native");
+    let tiny = endpoint(true, 1);
+    refused(&tiny, request(71, &aggregate));
+    assert!(observer.trace.lock().unwrap().opens.is_empty());
+    assert_eq!(tiny.settled_memory_quota_in_use_for_test(), 0);
+
     let quota = endpoint(true, 1 << 20);
     let watch = observe_first_page(quota.tiforth_memory_quota_for_test());
-    let large = dag(72, None, None);
-    let error = block_on(quota.parse_and_handle_unary_request(request(72, &large), None));
-    assert!(!error.has_region_error() && error.get_other_error().is_empty());
-    let inner: SelectResponse = protobuf::parse_from_bytes(error.get_data()).unwrap();
-    assert_eq!(inner.get_error().get_code(), 8001);
-    assert_eq!(
-        inner.get_error().get_msg(),
-        "TiForth operator memory exceeded server.end-point-tiforth-memory-quota"
-    );
+    refused(&quota, request(72, &dag(72, None, None)));
     // The scan stages each page's stored values (STAGING) before it imports
     // the variable-width column into Arrow, so the page's staging is denied.
     let denial = watch.denial().expect("denial at the host page staging");
