@@ -351,13 +351,14 @@ fn integers_of_every_width_and_source() {
     }
 }
 
-/// A COUNT key reads any integer declaration as its 64-bit word.
+/// A reader that declares BIGINT takes any stored integer as its 64-bit
+/// word.
 #[test]
-fn count_keys_decode_the_word() {
+fn a_bigint_reader_takes_the_word() {
     let config = config();
     let mut ctx = EvalContext::new(config.clone());
     let native = field(FieldTypeTp::Tiny, 4, 0, FieldTypeFlag::empty());
-    let word = Arc::new(Field::new("key", DataType::Int64, true));
+    let word = Arc::new(Field::new("word", DataType::Int64, true));
     let cells = vec![
         v2(&mut ctx, &native, ScalarValue::Int(Some(-5))),
         value(&mut ctx, Datum::I64(7)),
@@ -367,12 +368,12 @@ fn count_keys_decode_the_word() {
     let page = scanned(target, &cells, &config, PART_LIMIT, memory())
         .unwrap()
         .unwrap();
-    let keys = page.column(0).unwrap();
-    let keys = keys
+    let words = page.column(0).unwrap();
+    let words = words
         .as_any()
         .downcast_ref::<arrow_array::Int64Array>()
         .unwrap();
-    assert_eq!(keys.iter().collect::<Vec<_>>(), [Some(-5), Some(7), None]);
+    assert_eq!(words.iter().collect::<Vec<_>>(), [Some(-5), Some(7), None]);
 }
 
 #[test]

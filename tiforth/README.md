@@ -24,8 +24,7 @@ behind a Cargo feature; #52 merged the two revisions:
   integer plan and every other resolved predicate through `typed`;
 - `tiforth_projection` holds the catalog binder and the resolved-expression
   binder;
-- `tiforth_count` holds the grouped COUNT, prepared HashAgg and simple
-  aggregation adapters;
+- `tiforth_grouped` holds the aggregations and TopN;
 - `tiforth_stream` holds the driver;
 - `runner/host_parity.rs` holds both suites' cases (`runner/locate*.rs` for
   the LOCATE suite). The Endpoint tests (`src/coprocessor/endpoint_tiforth_*_test.rs`)

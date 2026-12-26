@@ -4,11 +4,11 @@
 //!
 //! When every executor that reads a column of a TableScan or IndexScan is a
 //! TiForth stage, no native code reads that column. The stages of such a
-//! chain are TiForth Selections, then a TiForth Projection, grouped COUNT,
-//! HashAgg or TopN that replaces their columns; or the Selections reach the
-//! DAG root, where the response encoder reads the page (`tiforth_wire`).
-//! The scan then decodes each column the stages read into the Arrow layout
-//! they bind (`tiforth_scan`), and keeps an empty native entry. A column the
+//! chain are TiForth Selections, then a TiForth Projection, HashAgg or TopN
+//! that replaces their columns; or the Selections reach the DAG root, where
+//! the response encoder reads the page (`tiforth_wire`). The scan then
+//! decodes each column the stages read into the Arrow layout they bind
+//! (`tiforth_scan`), and keeps an empty native entry. A column the
 //! encoder outputs but no Selection reads is staged, not decoded: the
 //! encoder copies its stored cells as native copies a raw column.
 //!
@@ -22,7 +22,6 @@ use arrow_schema::{DataType, Field, FieldRef, Schema};
 use smallvec::SmallVec;
 use tidb_query_common::Result;
 use tiforth_memory::HostMemory;
-use tiforth_types::IntegerStorage;
 
 #[cfg(any(test, feature = "testexport"))]
 use crate::runner::RouteCapture;
@@ -411,20 +410,11 @@ pub(crate) type Need = (usize, FieldRef);
 /// the runner builds the chain from the scan upwards.
 pub(crate) struct DirectChain {
     handle: DirectColumns,
-    needs: Vec<(usize, FieldRef, Reader)>,
+    needs: Vec<Need>,
     state: ChainState,
     /// The TiForth Selections passed so far.
     selections: usize,
     aliases: Option<Vec<usize>>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Reader {
-    Selection,
-    /// A Projection, HashAgg or TopN replacing the scan's columns.
-    Stage,
-    /// A grouped COUNT key: any integer storage, read as its 64-bit word.
-    Count,
 }
 
 #[derive(PartialEq)]
@@ -468,26 +458,25 @@ impl DirectChain {
         if self.state != ChainState::Passing {
             return None;
         }
-        for (slot, field) in needs {
-            self.needs
-                .push((self.scan_slot(slot), field, Reader::Selection));
-        }
+        self.read(needs);
         self.selections += 1;
         Some(self.handle.clone())
     }
 
-    /// A TiForth stage replacing its input columns; `count` for the grouped
-    /// COUNT key.
-    pub fn replace(&mut self, needs: Vec<Need>, count: bool) -> Option<DirectColumns> {
+    fn read(&mut self, needs: Vec<Need>) {
+        for (slot, field) in needs {
+            self.needs.push((self.scan_slot(slot), field));
+        }
+    }
+
+    /// A TiForth stage replacing its input columns.
+    pub fn replace(&mut self, needs: Vec<Need>) -> Option<DirectColumns> {
         match self.state {
             ChainState::Passing => {}
             // A later stage reads the replacing stage's output.
             ChainState::Replaced | ChainState::Broken => return None,
         }
-        let reader = if count { Reader::Count } else { Reader::Stage };
-        for (slot, field) in needs {
-            self.needs.push((self.scan_slot(slot), field, reader));
-        }
+        self.read(needs);
         self.state = ChainState::Replaced;
         Some(self.handle.clone())
     }
@@ -520,26 +509,17 @@ impl DirectChain {
         };
         let mut targets: Vec<Option<ScanTarget>> = vec![None; scan.len()];
         for (slot, native) in scan.iter().enumerate() {
-            let needs: Vec<_> = self.needs.iter().filter(|n| n.0 == slot).collect();
-            if needs.is_empty() {
+            let mut needs = self.needs.iter().filter(|need| need.0 == slot);
+            let Some((_, field)) = needs.next() else {
                 // Only the encoder reads it.
                 if outputs.contains(&slot) {
                     targets[slot] = ScanTarget::stored(native);
                 }
                 continue;
-            }
-            let mut layouts = needs.iter().filter(|n| n.2 != Reader::Count).map(|n| &n.1);
-            let field = match layouts.next() {
-                // Read only as a COUNT key: decode the 64-bit word.
-                None => Arc::new(Field::new("key", DataType::Int64, true)),
-                Some(first) if layouts.all(|f| same_layout(f, first)) => first.clone(),
-                Some(_) => continue,
             };
-            let count = needs.iter().any(|n| n.2 == Reader::Count);
-            if count && IntegerStorage::from_data_type(field.data_type()).is_none() {
-                continue;
+            if needs.all(|(_, other)| same_layout(other, field)) {
+                targets[slot] = ScanTarget::decode(native, field.clone());
             }
-            targets[slot] = ScanTarget::decode(native, field);
         }
         if outputs
             .iter()

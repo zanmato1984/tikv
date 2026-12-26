@@ -218,7 +218,7 @@ pub(super) fn run() -> Vec<Value> {
         count_projection("reordered", &sql["t"]).pair(),
     ];
     let computed = count_projection("computed", &sql["t"]).pair();
-    assert_delegated_computed_parent(&computed, "grouped_count");
+    assert_delegated_computed_parent(&computed, "hash_agg");
     cases.push(computed);
 
     cases.extend(grouped_join::probes(&sql["t"]));
@@ -249,22 +249,9 @@ pub(super) fn run() -> Vec<Value> {
     assert!(observation.take().is_none());
     assert_eq!(quota.in_use(), 0);
     let denied = observation.denial().unwrap();
-    // The 513 keys arrive in one scan page of BATCH_MAX_SIZE rows. The
-    // direct scan stages the BIGINT key column at its first cell: one tag
-    // byte and one 8-byte word per row, 9 KiB, with every v1 datum (2 or 3
-    // bytes) held in its word. That staging and the decoded page stay live
-    // while the hash aggregation admits the page's groups. A new group
-    // (`Lane::admit_words`) pushes its key into HostWordIndex's u64 buffer
-    // (0xa622), which is where a BIGINT key's value stays, and then a COUNT
-    // state (0xa626); each buffer doubles. At the 257th group the 32 KiB
-    // budget admits the key buffer's growth to 512 and refuses the states'.
-    // Multiple tasks build separate partial tables.
-    if crate::runner::harness_task_count().get() == 1 {
-        // TiForth's core libraries count their sites under version 1.
-        assert_eq!((denied.site.version(), denied.site.site()), (1, 0xa626));
-        let next_charge = 512 * 8 + tiforth_functions::gather::OVERHEAD;
-        assert_eq!(denied.layout.charge(), next_charge);
-    }
+    // The 513 keys arrive in one scan page of BATCH_MAX_SIZE rows, whose
+    // staging and decoded column stay live while the aggregate's buffers
+    // double. 32 KiB does not hold them for all of its groups.
     assert_eq!(denied.attempts, 1);
     assert!(denied.in_use <= quota.capacity());
     assert!(denied.in_use + denied.layout.charge() > quota.capacity());

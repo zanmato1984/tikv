@@ -313,7 +313,6 @@ impl ScanTarget {
             decode: None,
         })
     }
-
 }
 
 impl Kind {
@@ -333,8 +332,8 @@ impl Kind {
                     FieldTypeTp::Long => 32,
                     _ => 64,
                 };
-                // A 64-bit storage (BIGINT, or a COUNT key word) holds the
-                // whole word.
+                // A 64-bit storage (BIGINT, or the BIGINT a reader declares)
+                // holds the whole word.
                 let range = (!storage.is_wide()).then_some(IntRange {
                     unsigned: native.as_accessor().is_unsigned(),
                     bits,

@@ -63,8 +63,8 @@ use tiforth_types::{
 use tipb::FieldType;
 
 use crate::tiforth_projection::{
-    civil_cell, civil_column, civil_time, decimal_digits, duration, duration_fsp, fitted_decimal,
-    json_cell, resolved,
+    civil_cell, civil_column, civil_time, decimal_digits, diagnostic, duration, duration_fsp,
+    fitted_decimal, json_cell, resolved,
 };
 
 /// Rows of one page in output order. None is every row of the (possibly
@@ -106,15 +106,12 @@ impl ArrowPage {
     }
 }
 
-/// The write-back a TiForth root uses for the TiKV columns it returns. It
-/// selects the Arrow types the root returns and their diagnostics.
+/// The write-back a TiForth root uses for the TiKV columns it returns.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WriteBack {
     /// `tiforth_projection::output_columns`: Projection, grouped or scalar
     /// aggregates and TopN.
     Projection,
-    /// The grouped COUNT's `[count, key]` columns (`count_columns`).
-    Count,
     /// A scan page under TiForth Selections: the scan's columns, which no
     /// write-back converted (`tiforth_direct::DirectPage::output`).
     Scan,
@@ -129,17 +126,9 @@ impl WriteBack {
     ) -> Result<LazyBatchColumnVec> {
         match self {
             Self::Projection => crate::tiforth_projection::output_columns(page, schema),
-            Self::Count => crate::tiforth_count::count_columns(page),
             Self::Scan => Err(other_err!(
                 "TiForth response: a scan page has no write-back"
             )),
-        }
-    }
-
-    fn diagnostic(self, error: impl std::fmt::Display) -> Error {
-        match self {
-            Self::Projection | Self::Scan => crate::tiforth_projection::diagnostic(error),
-            Self::Count => crate::tiforth_run::diagnostic(error),
         }
     }
 }
@@ -274,9 +263,7 @@ impl ResponseEncoder {
             .ok_or_else(|| other_err!("TiForth response: no Arrow page to bind"))?;
         let fields = page.batch.schema_ref().fields();
         if output.permutation.is_none() && fields.len() != schema.len() {
-            return Err(output
-                .writer
-                .diagnostic("unexpected projection result count"));
+            return Err(diagnostic("unexpected projection result count"));
         }
         let columns = schema
             .iter()
@@ -295,7 +282,7 @@ impl ResponseEncoder {
                 let field = fields
                     .get(column)
                     .ok_or_else(|| other_err!("TiForth response: missing page column"))?;
-                WireColumn::bind(output.writer, native, field, column).map(Some)
+                WireColumn::bind(native, field, column).map(Some)
             })
             .collect::<Result<Vec<_>>>()?;
         let offsets = output_offsets
@@ -341,9 +328,7 @@ impl ResponseEncoder {
                     .get(column.column)
                     .ok_or_else(|| other_err!("TiForth response: missing page column"))?;
                 if array.data_type() != &column.data_type {
-                    return Err(output
-                        .writer
-                        .diagnostic("unexpected projection result type"));
+                    return Err(diagnostic("unexpected projection result type"));
                 }
             }
         }
@@ -397,14 +382,8 @@ enum CellKind {
 }
 
 impl WireColumn {
-    fn bind(writer: WriteBack, native: &FieldType, field: &Field, column: usize) -> Result<Self> {
-        let kind = match writer {
-            WriteBack::Projection | WriteBack::Scan => projection_kind(native, field)?,
-            WriteBack::Count => match field.data_type() {
-                DataType::Int64 => CellKind::Int(IntegerStorage::Int64),
-                _ => return Err(writer.diagnostic("invalid output type")),
-            },
-        };
+    fn bind(native: &FieldType, field: &Field, column: usize) -> Result<Self> {
+        let kind = projection_kind(native, field)?;
         let accessor = native.as_accessor();
         let width = Column::new(accessor.tp(), 0).get_fixed_len();
         Ok(Self {
@@ -489,8 +468,6 @@ impl WireColumn {
 /// `tiforth_projection::output_columns` reads it. The tests keep the two
 /// tables equal.
 fn projection_kind(native: &FieldType, field: &Field) -> Result<CellKind> {
-    use crate::tiforth_projection::diagnostic;
-
     Ok(match field.data_type() {
         data_type if data_type.is_integer() => CellKind::Int(
             IntegerStorage::from_data_type(data_type)

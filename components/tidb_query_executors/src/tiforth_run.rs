@@ -18,7 +18,7 @@ use tiforth_pipeline::push::{Breaker, PushError, PushRun, Turn};
 use crate::tiforth_budget::Budget;
 
 pub(crate) fn diagnostic(error: impl std::fmt::Display) -> Error {
-    other_err!("TiForth grouped COUNT: {}", error)
+    other_err!("TiForth blocking executor: {}", error)
 }
 
 #[derive(Debug)]
@@ -146,7 +146,7 @@ impl Run {
         }
     }
 
-    pub(super) fn turn(&mut self) -> std::result::Result<Turn, RunError> {
+    fn turn(&mut self) -> std::result::Result<Turn, RunError> {
         let budget = &self.budget;
         self.run
             .turn(|| budget.proceed().map_err(RunError::Deadline))

@@ -39,8 +39,7 @@ fn plus(left: Expr, right: Expr) -> Expr {
     function(ScalarFuncSig::PlusInt, bigint(), vec![left, right])
 }
 
-/// HashAgg `group by keys, count(arg)`; two keys keep it off the one-word
-/// COUNT path. Its result is `[count, keys..]`.
+/// HashAgg `group by keys, count(arg)`. Its result is `[count, keys..]`.
 fn count_by(fields: &[FieldType], keys: &[usize], arg: usize) -> Executor {
     let mut agg = Executor::default();
     agg.set_tp(ExecType::TypeAggregation);

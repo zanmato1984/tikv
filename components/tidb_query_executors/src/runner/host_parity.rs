@@ -328,8 +328,6 @@ impl Case {
         }
         let id = root.get_executor_id().to_owned();
         let watch = observe(&id);
-        let count = (request.get_executors().last().unwrap().get_tp() == ExecType::TypeAggregation)
-            .then(|| crate::tiforth_count_test::observe_first_page(quota));
         // Counts every granted host allocation of this run by site.
         let sites = crate::tiforth_count_test::observe_first_page(quota);
         let options = TiforthOptions {
@@ -338,47 +336,7 @@ impl Case {
             ..TiforthOptions::default()
         };
         let submitted = json_datum(&Datum::Bytes(request.write_to_bytes().unwrap()));
-        let built = try_fixture_runner(request, storage, options);
-        let mut runner = match built {
-            Ok(runner) => runner,
-            Err(err) => {
-                let trace = watch.trace.lock().unwrap();
-                let mut rejected = trace.core_rejection.clone();
-                let mut attempts = trace.bind_attempts;
-                let mut child_routes = Vec::new();
-                for child in &parents {
-                    let stage = child.trace.lock().unwrap();
-                    attempts += stage.bind_attempts;
-                    if stage.core_rejection.is_some() {
-                        rejected = stage.core_rejection.clone();
-                    }
-                    child_routes.push(
-                        json!({"native":stage.native,"opens":stage.opens,"pages":stage.pages,
-                        "finishes":stage.finishes,"bind_attempts":stage.bind_attempts}),
-                    );
-                }
-                let (code, sqlstate, message) = rejected
-                    .unwrap_or_else(|| panic!("{}: unexpected construction error {err}", self.id));
-                let tidb_query_common::error::ErrorInner::Evaluate(e) = *err.0 else {
-                    panic!("unexpected storage error")
-                };
-                assert_eq!(
-                    (e.code(), e.to_string()),
-                    (i32::from(code), message.clone())
-                );
-                assert!(
-                    enabled
-                        && attempts > 0
-                        && trace.native == 0
-                        && trace.encoded_schema.is_empty()
-                        && trace.pages.is_empty()
-                );
-                let condition = json!({"code":code,"sqlstate":sqlstate,"message":message});
-                return json!({"dag_hex":submitted,"route":"tiforth_unsupported","rows":[],"fields":[],"warning_count":0,"warnings":[],
-                    "error":condition,"rows_produced":[],"witness":{"native":trace.native,"bind_attempts":attempts,
-                    "core_rejection":condition,"opens":trace.opens,"pages":trace.pages,"finishes":trace.finishes,"child_routes":child_routes}});
-            }
-        };
+        let mut runner = fixture_runner(request, storage, options);
         let result = block_on(runner.handle_request());
         drop(runner);
         let trace = watch.trace.lock().unwrap();
@@ -439,13 +397,6 @@ impl Case {
             },
         }
 
-        let count_output = count.as_ref().and_then(|watch| watch.take()).map(|page| {
-            assert_eq!(page.len(), 1);
-            json!({"retained_value": page.value(0), "array_length": page.len()})
-        });
-        let count_denial = count.as_ref().and_then(|watch| watch.denial()).map(|event| {
-            json!({"site": [event.site.version(), event.site.site()], "bytes": event.layout.charge(), "attempts": event.attempts})
-        });
         let child_routes: Vec<_> = parents
             .iter()
             .map(|watch| {
@@ -455,7 +406,6 @@ impl Case {
                     "finishes":t.finishes,"bind_attempts":t.bind_attempts})
             })
             .collect();
-        let count_eof = count.as_ref().is_some_and(|watch| watch.observed_eof());
         let host_site_grants: serde_json::Map<String, Value> = sites
             .all_grants()
             .into_iter()
@@ -467,13 +417,6 @@ impl Case {
             })
             .collect();
         drop(sites);
-        if count.is_some() {
-            assert_eq!(
-                route == "tiforth",
-                count_output.is_some() || count_denial.is_some() || count_eof
-            );
-            assert!(!(count_output.is_some() && count_denial.is_some()));
-        }
         json!({
             "dag_hex": submitted, "route": route, "rows": rows, "fields": fields,
             "warning_count": warning_count, "warnings": warnings, "error": error,
@@ -483,8 +426,7 @@ impl Case {
                         "finishes": trace.finishes, "pipe_inputs": trace.pipe_inputs,
                         "shared_arrow_columns": trace.shared_columns,
                         "arrow_types": trace.arrow_types.iter().map(|ty| format!("{ty:?}")).collect::<Vec<_>>(),
-                        "source_pages": trace.source_pages, "count_output": count_output,
-                        "count_denial": count_denial, "count_eof": count_eof, "child_routes": child_routes,
+                        "source_pages": trace.source_pages, "child_routes": child_routes,
                         "host_site_grants": host_site_grants, "adapter": (self.detail)(&trace)}
         })
     }
@@ -515,12 +457,7 @@ impl Case {
         self.compare_go(&mut off, false);
         assert_eq!(quota.in_use(), 0);
         let mut on = self.execute(true, &quota);
-        if on["route"] == "tiforth_unsupported" {
-            assert_eq!(on["error"], on["witness"]["core_rejection"]);
-            assert_eq!(on["witness"]["native"], 0);
-        } else {
-            self.compare_go(&mut on, true);
-        }
+        self.compare_go(&mut on, true);
         assert_eq!(quota.in_use(), 0);
         use protobuf::Message;
         let request = json_datum(&Datum::Bytes(self.dag.write_to_bytes().unwrap()));

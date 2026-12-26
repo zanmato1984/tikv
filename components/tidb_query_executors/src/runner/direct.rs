@@ -38,7 +38,6 @@ const DIRECT: SiteId = SiteId::host(0x4b0b);
 const GATHER: SiteId = SiteId::host(0x4b0d);
 const DATUM_VALUES: SiteId = SiteId::host(0x4b02);
 const NARROWED: SiteId = SiteId::host(0x4b0a);
-const COUNT_KEYS: SiteId = SiteId::host(0x4b01);
 const STAGING: SiteId = SiteId::host(0x4b19);
 
 /// The scan columns: the INT handle, five integer widths (signed and
@@ -739,16 +738,14 @@ fn tiforth_time_zone_system_node() {
     }
 }
 
-/// A grouped COUNT reads its key as a 64-bit word straight from the row:
-/// a TINYINT key with v2 payloads of one byte.
+/// A grouped COUNT reads its key straight from the row: a TINYINT key with v2
+/// payloads of one byte.
 #[test]
 fn grouped_count_key_from_row_format() {
     let request = grouped_count_request();
     let (rows, watch) = both(request, 2, true);
     assert!(rows.len() > 1);
     assert!(watch.grants(DIRECT) > 0);
-    // The key page is the scan's own buffer.
-    assert_eq!(watch.grants(COUNT_KEYS), 0);
 }
 
 /// A Selection at the root hands the scan's page to the response encoder:

@@ -42,7 +42,6 @@ mod table_scan_executor;
 mod tiforth_budget;
 #[cfg(test)]
 mod tiforth_construction_test;
-mod tiforth_count;
 #[cfg(feature = "testexport")]
 pub mod tiforth_count_test;
 mod tiforth_direct;

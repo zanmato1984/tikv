@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use arrow_array::{
     ArrayRef, ArrowPrimitiveType, BinaryArray, BooleanArray, Decimal128Array, Decimal256Array,
-    DurationNanosecondArray, FixedSizeBinaryArray, Float32Array, Int64Array, ListArray,
-    PrimitiveArray, RecordBatch, StructArray, UInt8Array, UInt64Array, new_null_array,
+    DurationNanosecondArray, FixedSizeBinaryArray, Float32Array, ListArray, PrimitiveArray,
+    RecordBatch, StructArray, UInt8Array, UInt64Array, new_null_array,
     types::{
         Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
         UInt32Type, UInt64Type,
@@ -146,17 +146,7 @@ fn today(
     let mut batch: Option<LazyBatchColumnVec> = None;
     let mut logical_rows = Vec::new();
     for page in &output.pages {
-        let written = output.writer.columns(&page.batch, schema)?;
-        let mut written = match (&output.permutation, output.writer) {
-            // CountExec: each slot reads `[count, key]` columns, page
-            // columns 1 and 0.
-            (Some(permutation), WriteBack::Count) => permutation
-                .iter()
-                .map(|&column| written[1 - column].clone())
-                .collect::<Vec<_>>()
-                .into(),
-            _ => written,
-        };
+        let mut written = output.writer.columns(&page.batch, schema)?;
         let base = batch.as_ref().map_or(0, LazyBatchColumnVec::rows_len);
         match &page.rows {
             Some(rows) => logical_rows.extend(rows.iter().map(|&row| base + row as usize)),
@@ -308,7 +298,7 @@ fn integers_match_the_write_back() {
             })
         });
     }
-    // Int64 words also hold COUNT keys under narrower and UNSIGNED fields.
+    // Int64 also holds the words of narrower and UNSIGNED fields.
     for tp in [
         FieldTypeTp::Tiny,
         FieldTypeTp::Short,
@@ -465,7 +455,7 @@ fn decimals_match_the_write_back() {
     // All aggregate slots now carry their layout. A naked fixed-size
     // binary field must not be interpreted as working DECIMAL.
     let bare = Field::new("d", DecimalIntermediateLayout::DATA_TYPE, true);
-    assert!(WireColumn::bind(WriteBack::Projection, &native, &bare, 0).is_err());
+    assert!(WireColumn::bind(&native, &bare, 0).is_err());
 
     let max = 10i128.pow(38) - 1;
     let field = Field::new("d", DataType::Decimal128(38, 9), true);
@@ -985,7 +975,7 @@ fn not_null_fields_keep_their_nulls_like_the_write_back() {
 }
 
 #[test]
-fn aggregate_and_count_writers_match() {
+fn aggregate_pages_match_the_write_back() {
     let mut ctx = EvalContext::default();
     for valid in patterns() {
         let schema = vec![
@@ -1020,34 +1010,6 @@ fn aggregate_and_count_writers_match() {
             vec![(batch.clone(), None), (batch, Some(vec![3, 1]))],
         );
         assert!(assert_same(&output, &schema, &[0, 1, 2], &mut ctx));
-
-        // The COUNT page is [key, count]; its slots read count, key, count,
-        // key (slots 0, 1, 0, 1 of TiKV's [count, key] columns).
-        let schema = vec![
-            declared(FieldTypeTp::LongLong, 0, FieldTypeFlag::UNSIGNED),
-            plain(FieldTypeTp::Tiny),
-            plain(FieldTypeTp::LongLong),
-            plain(FieldTypeTp::Tiny),
-        ];
-        let counts: ArrayRef = Arc::new(Int64Array::from((1..=ROWS as i64).collect::<Vec<_>>()));
-        let batch = page(
-            vec![
-                Field::new("key", DataType::Int64, true),
-                Field::new("count", DataType::Int64, false),
-            ],
-            vec![
-                primitive::<Int64Type>(&valid, 77, |row| row as i64 % 7 - 3),
-                counts,
-            ],
-        );
-        let output = arrow_output(
-            WriteBack::Count,
-            vec![(batch.clone(), None), (Arc::new(batch.slice(60, 10)), None)],
-        )
-        .permuted(Arc::from([1, 0, 1, 0]));
-        for offsets in [&[0, 1, 2, 3][..], &[3, 0]] {
-            assert!(assert_same(&output, &schema, offsets, &mut ctx));
-        }
     }
 }
 
@@ -1070,7 +1032,7 @@ fn bound_kinds_match_the_projection_write_back() {
         );
         let schema = std::slice::from_ref(field);
         let written = crate::tiforth_projection::output_columns(&batch, schema).is_ok();
-        let bound = WireColumn::bind(WriteBack::Projection, field, &arrow, 0).is_ok();
+        let bound = WireColumn::bind(field, &arrow, 0).is_ok();
         // A vector can only leave through the encoder.
         let vector = matches!(sql_type.kind, SqlKind::VectorFloat32 { .. });
         assert_eq!(

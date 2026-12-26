@@ -15,39 +15,12 @@ pub(super) struct Entry {
     pub(super) shared: Arc<Shared>,
     /// The stage that hands them on, if the pipe is the first one after it.
     pub(super) stage: Option<usize>,
-    #[cfg(feature = "testexport")]
-    pub(super) count: Option<CountTrace>,
-}
-
-#[cfg(feature = "testexport")]
-pub(crate) struct CountTrace {
-    pub(crate) observer: Option<crate::tiforth_projection_test::Observer>,
-    pub(crate) quota: Arc<tikv_util::memory::MemoryQuota>,
 }
 
 impl Entry {
     fn take(&self, batch: &Batch) {
-        let Some(stage) = self.stage else { return };
-        self.shared.leave(stage, batch.len());
-        #[cfg(feature = "testexport")]
-        if let Some(count) = &self.count {
-            let page = batch.page();
-            if let Some(counts) = page
-                .column(1)
-                .as_any()
-                .downcast_ref::<arrow_array::Int64Array>()
-            {
-                crate::tiforth_count_test::capture(&count.quota, counts);
-            }
-            if count.observer.is_some() {
-                let mut output = ArrowOutput::new(WriteBack::Count);
-                output.push(page.clone());
-                crate::tiforth_count::resolved::observe_arrow_handoff(
-                    &count.observer,
-                    &output,
-                    false,
-                );
-            }
+        if let Some(stage) = self.stage {
+            self.shared.leave(stage, batch.len());
         }
     }
 }

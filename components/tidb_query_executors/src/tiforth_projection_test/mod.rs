@@ -24,11 +24,8 @@ pub struct Trace {
     pub bind_attempts: usize,
     /// Calls to TiForth Projection inside a HashAgg, before evaluation.
     pub grouped_inputs: Vec<(&'static str, usize)>,
-    pub count_bind_attempts: usize,
     pub count_native: usize,
-    pub count_key_rows: Vec<Vec<[Option<i64>; 2]>>,
     pub sql_conditions: Vec<(u64, String, i32, String, String, Vec<Vec<u8>>)>,
-    pub core_rejection: Option<(u16, &'static str, String)>,
     pub catalog_decline: Option<String>,
     pub opens: Vec<String>,
     /// Times the stream remapped this projection's slots as an alias,

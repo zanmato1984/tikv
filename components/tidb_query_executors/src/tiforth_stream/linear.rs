@@ -28,8 +28,6 @@ use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, FieldRef, Schema, SchemaRef};
 use async_trait::async_trait;
 use broken_pipeline::SharedSinkOp;
-#[cfg(feature = "testexport")]
-pub(crate) use pipes::CountTrace;
 use pipes::{Entry, LimitPipe, ProgramPipe, View};
 pub(crate) use source::Charge;
 use source::{Host, Shared, Source, index};
@@ -70,7 +68,6 @@ use crate::tiforth_projection_test::{Observer, lookup};
 use crate::{
     interface::*,
     runner::routes::Routes,
-    tiforth_count::{CountExec, CountHead},
     tiforth_direct::{DirectChain, DirectColumns, DirectPage},
     tiforth_grouped::{BlockingExec, BlockingHead, host_output_schema},
     tiforth_projection::{
@@ -138,7 +135,6 @@ enum Output {
 enum Producer {
     /// Streaming pipes over the scan.
     Scan,
-    Count(Box<CountHead>),
     Blocking(Box<BlockingHead>),
 }
 
@@ -204,24 +200,6 @@ impl Builder {
             producer: Producer::Scan,
             head: Head::default(),
         }
-    }
-
-    /// The fragment of a grouped COUNT that reads its key by itself. Its
-    /// pages are `[key, count]`.
-    pub(crate) fn after_count(
-        slot: usize,
-        count: CountHead,
-        config: Arc<EvalConfig>,
-    ) -> Result<Self> {
-        let memory = count.quota.host();
-        let mut builder = Self::new(&count.plan.schema, config, memory, NonZeroUsize::MIN);
-        // TiKV's COUNT columns are `[count, key]`.
-        let slots = &count.plan.slots;
-        builder.aliases = Some(slots.iter().map(|&slot| usize::from(slot == 0)).collect());
-        let page = count.aggregate.output_schema().clone();
-        builder.producer = Producer::Count(Box::new(count));
-        builder.breaker_node(slot, ExecType::TypeAggregation, "", page);
-        Ok(builder)
     }
 
     pub(crate) fn schema(&self) -> &[FieldType] {
@@ -595,12 +573,8 @@ impl Builder {
             self.tasks = head.tasks;
             self.producer = Producer::Blocking(Box::new(head));
         }
-        self.breaker_node(slot, tp, id, page.clone());
         self.fields = fields.into();
         self.aliases = None;
-    }
-
-    fn breaker_node(&mut self, slot: usize, tp: ExecType, id: &str, page: SchemaRef) {
         let stage = self.stage(None);
         self.node(slot, tp, stage, true, id);
         if self.depth == 0 {
@@ -636,11 +610,7 @@ impl Builder {
     }
 
     /// Build the pipes.
-    fn compile(
-        self,
-        routes: &Routes,
-        #[cfg(feature = "testexport")] mut count: Option<CountTrace>,
-    ) -> Result<Compiled> {
+    fn compile(self, routes: &Routes) -> Result<Compiled> {
         let Self {
             native,
             config,
@@ -696,10 +666,8 @@ impl Builder {
                     )
                 })
         });
-        let mut entry = |stage: Option<usize>| Entry {
+        let entry = |stage: Option<usize>| Entry {
             shared: shared.clone(),
-            #[cfg(feature = "testexport")]
-            count: stage.and_then(|_| count.take()),
             stage,
         };
         let mut breakers = Vec::new();
@@ -709,12 +677,13 @@ impl Builder {
                 Step::Program(program) => {
                     let segment = &segments[program.segment];
                     let schema = &schemas[program.segment];
+                    let entry = entry(program.entry);
                     let tasks = if breakers.is_empty() { tasks.get() } else { 1 };
                     Arc::new(program.build(
                         segment,
                         schema,
                         &shared,
-                        &mut entry,
+                        entry,
                         programs.clone().expect("a program was bound"),
                         &memory,
                         tasks,
@@ -792,7 +761,7 @@ impl Builder {
             .and_then(|chain| {
                 let needs = self.direct_needs();
                 if declared.is_some() {
-                    return chain.replace(needs, false);
+                    return chain.replace(needs);
                 }
                 let handle = chain.pass(needs);
                 if let Some(offsets) = &self.aliases {
@@ -803,11 +772,7 @@ impl Builder {
             .unwrap_or_default();
         let fields = self.fields.clone();
         let aliases = self.aliases.clone();
-        let compiled = self.compile(
-            routes,
-            #[cfg(feature = "testexport")]
-            None,
-        )?;
+        let compiled = self.compile(routes)?;
         Ok(Stream::new(
             src, compiled, fields, declared, aliases, direct, routes,
         ))
@@ -825,55 +790,14 @@ impl Builder {
         };
         let declared = self.delivered()?.expect("a breaker made the page");
         let direct = chain
-            .and_then(|chain| chain.replace(self.direct_needs(), false))
+            .and_then(|chain| chain.replace(self.direct_needs()))
             .unwrap_or_default();
         let fields = self.fields.clone();
         let aliases = self.aliases.clone();
-        let compiled = self.compile(
-            routes,
-            #[cfg(feature = "testexport")]
-            None,
-        )?;
+        let compiled = self.compile(routes)?;
         Ok(BlockingExec::new(
             src, *head, compiled, fields, declared, aliases, direct, routes,
         ))
-    }
-
-    /// Run a grouped COUNT over `src`.
-    pub(crate) fn finish_count<Src: BatchExecutor>(
-        mut self,
-        src: Src,
-        chain: Option<&mut DirectChain>,
-        routes: &Routes,
-    ) -> Result<CountExec<Src>> {
-        let Producer::Count(mut head) = std::mem::replace(&mut self.producer, Producer::Scan)
-        else {
-            return Err(diagnostic("a fragment without a COUNT"));
-        };
-        // Its own pages keep both columns, whatever the host reads of them.
-        let declared = if self.segments.len() == 2 {
-            let aliases = self.aliases.as_deref().expect("the slots of a COUNT");
-            head.plan.slots = aliases.iter().map(|&at| usize::from(at == 0)).collect();
-            None
-        } else {
-            head.plan.slots.clear();
-            self.delivered()?
-        };
-        head.plan.schema = self.fields.to_vec();
-        let direct = chain
-            .and_then(|chain| chain.replace(head.plan.direct_needs(), true))
-            .unwrap_or_default();
-        #[cfg(feature = "testexport")]
-        let trace = CountTrace {
-            observer: head.plan.observer.clone(),
-            quota: head.quota.pool().clone(),
-        };
-        let compiled = self.compile(
-            routes,
-            #[cfg(feature = "testexport")]
-            Some(trace),
-        )?;
-        CountExec::new(src, *head, compiled, declared, direct, routes)
     }
 
     pub(crate) fn finish_dag<Src: BatchExecutor + 'static>(
@@ -884,7 +808,6 @@ impl Builder {
     ) -> Result<Box<dyn BatchExecutor<StorageStats = Src::StorageStats>>> {
         Ok(match self.producer {
             Producer::Scan => Box::new(self.finish(src, chain, routes)?),
-            Producer::Count(_) => Box::new(self.finish_count(src, chain, routes)?),
             Producer::Blocking(_) => Box::new(self.finish_blocking(src, chain, routes)?),
         })
     }
@@ -920,7 +843,7 @@ impl Program {
         segment: &Segment,
         schema: &SchemaRef,
         shared: &Arc<Shared>,
-        entry: &mut impl FnMut(Option<usize>) -> Entry,
+        entry: Entry,
         config: ExpressionConfig,
         memory: &HostMemory,
         tasks: usize,
@@ -997,7 +920,7 @@ impl Program {
             name,
             view,
             forwards,
-            entry: entry(self.entry),
+            entry,
             #[cfg(feature = "testexport")]
             first: self.first,
             #[cfg(feature = "testexport")]

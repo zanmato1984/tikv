@@ -300,7 +300,7 @@ fn first_use_spans_all_arrow_parts_before_exposing_any_survivors() {
                 let mut stream = builder
                     .finish(source, Some(&mut chain), &Routes::new(true, None))
                     .unwrap();
-                chain.replace(Vec::new(), false).unwrap();
+                chain.replace(Vec::new()).unwrap();
                 chain.finish(&fields, None);
                 let mut sink = handle
                     .sink(memory.host(), Some(capture.clone()))
@@ -411,7 +411,7 @@ fn receipt_follows_survivors_across_scan_parts() {
             let mut stream = builder
                 .finish(source, Some(&mut chain), &Routes::new(true, None))
                 .unwrap();
-            chain.replace(Vec::new(), false).unwrap();
+            chain.replace(Vec::new()).unwrap();
             chain.finish(&fields, None);
             let mut sink = handle.sink(memory.host(), None).with_part_limit(4);
             sink.begin_page(5);

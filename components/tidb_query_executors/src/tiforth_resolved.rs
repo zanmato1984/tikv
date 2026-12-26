@@ -6,8 +6,6 @@ use std::{
 };
 
 use arrow_schema::ArrowError;
-use protobuf::Message;
-use tidb_query_common::error::{Error, EvaluateError};
 use tidb_query_datatype::expr::EvalConfig;
 use tiforth_functions::{
     cast::CivilTimeZone,
@@ -18,7 +16,7 @@ use tiforth_host_binding::{
     AggregateMode, ConstantKind, Decline, HostBinding, NodeKind, ScalarSig, WireDagSettings,
     semantics::HostSemantics, settings_from_dag_in_zone,
 };
-use tiforth_operator::{UnsupportedOperator, expression_program::ProgramError};
+use tiforth_operator::expression_program::ProgramError;
 use tipb::{AggFunctionMode, Expr, ExprType};
 
 /// Calls whose failures TiKV cannot render (#refine:#76, #refine:#88).
@@ -224,38 +222,6 @@ pub(crate) fn attempt(_id: &str) {
     }
 }
 
-fn record_rejection(_id: &str, _code: u16, _state: &'static str, _message: &str) {
-    #[cfg(feature = "testexport")]
-    if let Some(observer) = crate::tiforth_projection_test::lookup(_id) {
-        observer.lock().unwrap().core_rejection = Some((_code, _state, _message.to_owned()));
-    }
-}
-
-fn condition(id: &str, code: u16, state: &'static str, message: String) -> Error {
-    record_rejection(id, code, state, &message);
-    let mut response = tipb::SelectResponse::default();
-    response.mut_error().set_code(i32::from(code));
-    response.mut_error().set_msg(message.clone());
-    match response.write_to_bytes() {
-        Ok(data) => EvaluateError::SelectResponse {
-            code: i32::from(code),
-            msg: message,
-            data,
-        }
-        .into(),
-        Err(error) => EvaluateError::Other(error.to_string()).into(),
-    }
-}
-
-pub(crate) fn operator_error(id: &str, e: UnsupportedOperator) -> Error {
-    condition(
-        id,
-        UnsupportedOperator::ERROR_CODE,
-        UnsupportedOperator::SQLSTATE,
-        e.to_string(),
-    )
-}
-
 /// Record why the TiForth route was declined for this executor.
 pub(crate) fn record_decline(id: &str, decline: &Decline) {
     record_reason(id, || decline_message(decline));
@@ -295,6 +261,7 @@ pub(crate) fn projection_failure(error: ArrowError) -> ArrowError {
 
 #[test]
 fn projection_quota_denial_keeps_its_diagnostic_without_relabeling_native_errors() {
+    use tidb_query_common::error::{Error, EvaluateError};
     use tiforth_expression::ExecutionError;
     use tiforth_memory::MemoryError;
 
@@ -313,6 +280,7 @@ fn projection_quota_denial_keeps_its_diagnostic_without_relabeling_native_errors
 
 #[cfg(test)]
 mod wire_tests {
+    use protobuf::Message;
     use tipb::ScalarFuncSig;
 
     use super::*;

@@ -17,52 +17,68 @@ fn execute(case: &Case, quota: &Arc<MemoryQuota>, selected: bool, spec: &Value) 
         quota: selected.then(|| quota.clone().into()),
         ..TiforthOptions::default()
     };
-    let mut runner = case.runner(request, options);
-    let mut ctx = EvalContext::new(runner.config.clone());
-    let mut warnings = runner.config.new_eval_warnings();
+    let refusal = |error: tidb_query_common::error::Error| match *error.0 {
+        tidb_query_common::error::ErrorInner::Evaluate(e) => {
+            json!({"code":e.code(),"message":e.to_string()})
+        }
+        other => panic!("unexpected COUNT error: {other}"),
+    };
     let mut chunks = Vec::new();
     let mut page_rows = Vec::new();
+    let mut warning_count = 0;
     let batch_rows = spec["chunk_rows"].as_u64().unwrap() as usize;
-    let error = loop {
-        let mut batch = Chunk::default();
-        match block_on(runner.internal_handle_request(
-            false,
-            batch_rows,
-            &mut batch,
-            &mut [],
-            &mut warnings,
-            &mut ctx,
-        )) {
-            Ok((state, rows, _)) => {
-                if rows != 0 {
-                    chunks.push(batch);
-                    page_rows.push(rows);
+    // The aggregate allocates its state when it binds, so the smallest quotas
+    // refuse the request before its first page.
+    let storage = fixture_storage(&case.dag, &case.input);
+    let (opened, error) = match try_fixture_runner(request, storage, options) {
+        Err(error) => (false, Some(refusal(error))),
+        Ok(mut runner) => {
+            let mut ctx = EvalContext::new(runner.config.clone());
+            let mut warnings = runner.config.new_eval_warnings();
+            let error = loop {
+                let mut batch = Chunk::default();
+                match block_on(runner.internal_handle_request(
+                    false,
+                    batch_rows,
+                    &mut batch,
+                    &mut [],
+                    &mut warnings,
+                    &mut ctx,
+                )) {
+                    Ok((state, rows, _)) => {
+                        if rows != 0 {
+                            chunks.push(batch);
+                            page_rows.push(rows);
+                        }
+                        if !state.is_remain() {
+                            break None;
+                        }
+                    }
+                    Err(error) => {
+                        assert!(batch.get_rows_data().is_empty());
+                        break Some(refusal(error));
+                    }
                 }
-                if !state.is_remain() {
-                    break None;
-                }
-            }
-            Err(error) => match *error.0 {
-                tidb_query_common::error::ErrorInner::Evaluate(e) => {
-                    assert!(batch.get_rows_data().is_empty());
-                    break Some(json!({"code":e.code(),"message":e.to_string()}));
-                }
-                other => panic!("unexpected COUNT error: {other}"),
-            },
+            };
+            warning_count = warnings.warning_cnt;
+            (true, error)
         }
     };
-    drop(runner);
     let trace = route.trace.lock().unwrap();
-    assert_eq!(
-        (trace.native, trace.opens.len()),
-        (usize::from(!selected), usize::from(selected))
-    );
+    assert_eq!(trace.native, usize::from(!selected));
+    if opened {
+        assert_eq!(trace.opens.len(), usize::from(selected));
+    }
     let fields: Vec<_> = trace.encoded_schema.iter().map(describe).collect();
     let after_close = quota.in_use();
     let mut response = SelectResponse::default();
     response.set_encode_type(EncodeType::TypeDefault);
     response.set_chunks(chunks.into());
-    let rows = decode(&response, fields.len());
+    let rows = if opened {
+        decode(&response, fields.len())
+    } else {
+        Vec::new()
+    };
     assert_eq!(rows.len(), page_rows.iter().sum::<usize>());
     let retained = spec["retained_page"].as_u64().and_then(|ordinal| {
         let index = ordinal as usize - 1;
@@ -94,13 +110,13 @@ fn execute(case: &Case, quota: &Arc<MemoryQuota>, selected: bool, spec: &Value) 
         ))
     };
     if selected && error.is_none() {
-        assert_eq!(json!(warnings.warning_cnt), spec["go"]["warning_count"]);
+        assert_eq!(json!(warning_count), spec["go"]["warning_count"]);
     }
     json!({"quota":quota.capacity(),"route":if selected {"tiforth"} else {"native"},
            "fields":fields,"rows":rows,"page_rows":page_rows,"retained_after_close":retained,
            "retained_adapter_count":view,"tracker_after_close":after_close,
            "tracker_after_release":released,"error":error,"refusal":denial,
-           "warnings":warnings.warning_cnt,"rows_match_go":rows_match_go})
+           "warnings":warning_count,"rows_match_go":rows_match_go})
 }
 
 #[test]

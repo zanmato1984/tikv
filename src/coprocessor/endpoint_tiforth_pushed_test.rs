@@ -279,8 +279,6 @@ fn stage_observations(
                 .collect::<Vec<_>>(),
             "selection_fragments":trace.selection_fragments, "pipe_inputs":trace.pipe_inputs,
             "continuations":trace.continuations, "resumes":trace.resumes,
-            "core_rejection":trace.core_rejection.as_ref()
-                .map(|(code,state,text)| json!({"code":code,"sqlstate":state,"message":text})),
         }));
     }
     stages

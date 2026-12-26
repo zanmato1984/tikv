@@ -70,7 +70,6 @@ use routes::{Engine, Routes};
 pub use crate::tiforth_memory::OperatorQuota;
 use crate::{
     interface::ArrowOutput,
-    tiforth_count::{CountHead, CountPlan},
     tiforth_grouped::AggregateKind,
     tiforth_memory::OperatorMemory,
     tiforth_projection::resolved::Binding,
@@ -485,32 +484,6 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
     // the first binding needs it.
     let statement = statement.map(crate::tiforth_resolved::RequestStatement::new);
     let aggregate_quota = operator_memory;
-    let linear_table = executor_descriptors.first().is_some_and(|scan| {
-        scan.get_tp() == ExecType::TypeTableScan
-            && scan.get_tbl_scan().get_primary_column_ids().is_empty()
-    }) && executor_descriptors.iter().enumerate().all(|(i, e)| {
-        (i == 0
-            || matches!(
-                e.get_tp(),
-                ExecType::TypeProjection
-                    | ExecType::TypeSelection
-                    | ExecType::TypeAggregation
-                    | ExecType::TypeLimit
-            ))
-            && (e.get_parent_idx() == 0 || e.get_parent_idx() as usize == i + 1)
-    });
-    let linear = intermediate_output_descriptors.is_empty() && linear_table;
-    let unpaged = !is_scanned_range_aware && linear;
-    // The dedicated one-key COUNT source only feeds streaming consumers.
-    // Use the general aggregate when another sink may need its result.
-    let unpaged_quota = aggregate_quota.filter(|_| {
-        unpaged
-            && executor_descriptors
-                .iter()
-                .filter(|e| e.get_tp() == ExecType::TypeAggregation)
-                .nth(1)
-                .is_none()
-    });
     let expression_quota = operator_memory;
     // A paged request resumes from the scanned range of the page it returns;
     // it runs every TiForth pipeline on one task.
@@ -524,8 +497,8 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
     // Arrow layout its stages bind (tiforth_direct, tiforth_scan): a
     // TableScan (with any handle) or an IndexScan, paged or not, whose rows
     // each executor in turn reads, with no intermediate output reading TiKV
-    // columns. A TiForth Projection, grouped COUNT, HashAgg or TopN ends
-    // such a chain, or the response encoder above its Selections.
+    // columns. A TiForth Projection, HashAgg or TopN ends such a chain, or
+    // the response encoder above its Selections.
     let scan_chain = intermediate_output_descriptors.is_empty()
         && executor_descriptors.first().is_some_and(|scan| {
             matches!(
@@ -902,114 +875,74 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeAggregation => {
                 let aggregation = ed.get_aggregation();
-                // The one-word fast path is an optimization. Other supported
-                // shapes (including paged COUNT) use the general HashAgg.
-                let count = match unpaged_quota.zip(statement.as_ref()) {
-                    Some((quota, statement))
-                        if stream.is_none()
-                            && CountPlan::one_word(aggregation, executor.schema()) =>
-                    {
-                        CountPlan::bind_request(
+                let new = stream.is_none();
+                let grouped = match aggregate_quota.zip(statement.as_ref()) {
+                    Some((quota, statement)) => stream
+                        .get_or_insert_with(|| {
+                            Builder::new(executor.schema(), config.clone(), quota.host(), tasks)
+                        })
+                        .aggregate(
+                            AggregateKind::Hash,
+                            (summary_slot_index, stage_tp, ed.get_executor_id()),
                             aggregation,
-                            executor.schema(),
-                            statement.settings(),
-                            ed.get_executor_id(),
-                        )?
-                        .map(|plan| (quota, plan))
-                    }
-                    _ => None,
+                            statement,
+                            quota,
+                            request_budget(),
+                        )?,
+                    None => Binding::Native("switch_off".into()),
                 };
-                if let Some((quota, plan)) = count {
-                    engine = Engine::Tiforth;
-                    EXECUTOR_COUNT_METRICS.batch_tiforth_count.inc();
-                    #[cfg(feature = "testexport")]
-                    if let Some(watch) =
-                        crate::tiforth_projection_test::lookup(ed.get_executor_id())
-                    {
-                        watch.lock().unwrap().opens.push("grouped_count".into());
+                match grouped {
+                    Binding::Bound(()) => {
+                        engine = Engine::Tiforth;
+                        EXECUTOR_COUNT_METRICS.batch_tiforth_hash_agg.inc();
+                        #[cfg(feature = "testexport")]
+                        if let Some(watch) =
+                            crate::tiforth_projection_test::lookup(ed.get_executor_id())
+                        {
+                            watch.lock().unwrap().opens.push("hash_agg".into());
+                        }
+                        direct_stage = true;
+                        executor
                     }
-                    // Hold the aggregate until the result channel is known.
-                    // Its consumers bind against its logical TiKV slots.
-                    let count = CountHead::new(plan, quota.clone(), tasks, request_budget())?;
-                    stream = Some(Builder::after_count(
-                        summary_slot_index,
-                        count,
-                        config.clone(),
-                    )?);
-                    direct_stage = true;
-                    executor
-                } else {
-                    let new = stream.is_none();
-                    let grouped = match aggregate_quota.zip(statement.as_ref()) {
-                        Some((quota, statement)) => stream
-                            .get_or_insert_with(|| {
-                                Builder::new(executor.schema(), config.clone(), quota.host(), tasks)
-                            })
-                            .aggregate(
-                                AggregateKind::Hash,
-                                (summary_slot_index, stage_tp, ed.get_executor_id()),
-                                aggregation,
-                                statement,
-                                quota,
-                                request_budget(),
-                            )?,
-                        None => Binding::Native("switch_off".into()),
-                    };
-                    match grouped {
-                        Binding::Bound(()) => {
-                            engine = Engine::Tiforth;
-                            EXECUTOR_COUNT_METRICS.batch_tiforth_hash_agg.inc();
+                    Binding::Native(reason) => {
+                        if let Some(child) = stream.take().filter(|_| !new) {
+                            executor = child.finish_dag(executor, chain.as_mut(), &routes)?;
+                        }
+                        engine = Engine::Native(reason);
+                        if BatchFastHashAggregationExecutor::check_supported(ed.get_aggregation())
+                            .is_ok()
+                        {
+                            EXECUTOR_COUNT_METRICS.batch_fast_hash_aggr.inc();
                             #[cfg(feature = "testexport")]
                             if let Some(watch) =
                                 crate::tiforth_projection_test::lookup(ed.get_executor_id())
                             {
-                                watch.lock().unwrap().opens.push("hash_agg".into());
+                                let mut trace = watch.lock().unwrap();
+                                trace.native += 1;
+                                trace.count_native += 1;
                             }
-                            direct_stage = true;
-                            executor
-                        }
-                        Binding::Native(reason) => {
-                            if let Some(child) = stream.take().filter(|_| !new) {
-                                executor = child.finish_dag(executor, chain.as_mut(), &routes)?;
-                            }
-                            engine = Engine::Native(reason);
-                            if BatchFastHashAggregationExecutor::check_supported(
-                                ed.get_aggregation(),
+
+                            Box::new(
+                                BatchFastHashAggregationExecutor::new(
+                                    config.clone(),
+                                    executor,
+                                    ed.mut_aggregation().take_group_by().into(),
+                                    ed.mut_aggregation().take_agg_func().into(),
+                                )?
+                                .collect_summary(summary_slot_index),
                             )
-                            .is_ok()
-                            {
-                                EXECUTOR_COUNT_METRICS.batch_fast_hash_aggr.inc();
-                                #[cfg(feature = "testexport")]
-                                if let Some(watch) =
-                                    crate::tiforth_projection_test::lookup(ed.get_executor_id())
-                                {
-                                    let mut trace = watch.lock().unwrap();
-                                    trace.native += 1;
-                                    trace.count_native += 1;
-                                }
+                        } else {
+                            EXECUTOR_COUNT_METRICS.batch_slow_hash_aggr.inc();
 
-                                Box::new(
-                                    BatchFastHashAggregationExecutor::new(
-                                        config.clone(),
-                                        executor,
-                                        ed.mut_aggregation().take_group_by().into(),
-                                        ed.mut_aggregation().take_agg_func().into(),
-                                    )?
-                                    .collect_summary(summary_slot_index),
-                                )
-                            } else {
-                                EXECUTOR_COUNT_METRICS.batch_slow_hash_aggr.inc();
-
-                                Box::new(
-                                    BatchSlowHashAggregationExecutor::new(
-                                        config.clone(),
-                                        executor,
-                                        ed.mut_aggregation().take_group_by().into(),
-                                        ed.mut_aggregation().take_agg_func().into(),
-                                    )?
-                                    .collect_summary(summary_slot_index),
-                                )
-                            }
+                            Box::new(
+                                BatchSlowHashAggregationExecutor::new(
+                                    config.clone(),
+                                    executor,
+                                    ed.mut_aggregation().take_group_by().into(),
+                                    ed.mut_aggregation().take_agg_func().into(),
+                                )?
+                                .collect_summary(summary_slot_index),
+                            )
                         }
                     }
                 }
