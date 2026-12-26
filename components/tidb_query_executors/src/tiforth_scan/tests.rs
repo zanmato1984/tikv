@@ -1835,7 +1835,7 @@ fn receipts_count_the_stored_bytes_of_word_cells() {
         let stored: usize = cells
             .iter()
             .map(|cell| match cell {
-                Cell::V2(data) | Cell::Datum(data) => data.len(),
+                Cell::V2(data) | Cell::Datum(data) | Cell::V1(data) => data.len(),
                 Cell::Int(_) => 8,
                 Cell::Null | Cell::Default(_) => 0,
             })
