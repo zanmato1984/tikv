@@ -248,8 +248,18 @@ fn tiforth_resolved_calls_through_endpoint() {
                 "packet_hex":hex::encode(outer.get_data()), "terminal":actual.has_error(),
             });
             if let Some(witness) = witness {
+                // The Go plans leave every executor id empty, so the trace is
+                // of the whole request. The route names the aggregate.
+                let engines = routes
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|route| route["operator"] == "TypeAggregation")
+                    .map(|route| &route["engine"])
+                    .collect::<Vec<_>>();
+                let engine = if enabled { "tiforth" } else { "native" };
+                assert_eq!(engines, [engine], "{id}/{mode}");
                 let trace = witness.trace.lock().unwrap();
-                assert_eq!(trace.native, usize::from(!enabled), "{id}/{mode}");
                 assert_eq!(
                     trace
                         .opens
