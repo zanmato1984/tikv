@@ -69,7 +69,7 @@ use crate::{
     interface::*,
     runner::routes::Routes,
     tiforth_direct::{DirectChain, DirectColumns, DirectPage},
-    tiforth_grouped::{BlockingExec, BlockingHead, host_output_schema},
+    tiforth_grouped::{BlockingExec, BlockingHead, count_field, host_output_schema},
     tiforth_projection::{
         diagnostic,
         resolved::{
@@ -143,6 +143,8 @@ pub(crate) struct Builder {
     /// The columns of the scan, and those the last node hands on.
     native: Arc<[FieldType]>,
     fields: Arc<[FieldType]>,
+    /// Which of `fields` hold a COUNT: see [`Self::handed`].
+    counts: Vec<bool>,
     config: Arc<EvalConfig>,
     memory: HostMemory,
     /// The tasks of the input stage.
@@ -180,6 +182,7 @@ impl Builder {
         let native: Arc<[FieldType]> = fields.into();
         Self {
             fields: native.clone(),
+            counts: vec![false; native.len()],
             native,
             config,
             memory,
@@ -202,8 +205,32 @@ impl Builder {
         }
     }
 
+    /// The columns of the last node, as the next one reads them.
     pub(crate) fn schema(&self) -> &[FieldType] {
         &self.fields
+    }
+
+    pub(crate) fn counts(&self) -> &[bool] {
+        &self.counts
+    }
+
+    /// Whether `expr` is a plain column that holds a COUNT.
+    pub(crate) fn is_count(&self, expr: &Expr) -> bool {
+        crate::tiforth_field::column_offset(expr)
+            .is_some_and(|slot| self.counts.get(slot) == Some(&true))
+    }
+
+    /// The columns of the last node, as the fragment hands them on. A COUNT is
+    /// a signed BIGINT to Go and to the nodes of the fragment, but unsigned to
+    /// native executors and in the response of a native request.
+    pub(crate) fn handed(&self) -> Arc<[FieldType]> {
+        if !self.counts.contains(&true) {
+            return self.fields.clone();
+        }
+        let fields = self.fields.iter().zip(&self.counts);
+        fields
+            .map(|(field, &count)| if count { count_field() } else { field.clone() })
+            .collect()
     }
 
     pub(crate) fn config(&self) -> &Arc<EvalConfig> {
@@ -387,6 +414,7 @@ impl Builder {
                 return Ok(Binding::Native(reason));
             }
         };
+        self.counts = exprs.iter().map(|expr| self.is_count(expr)).collect();
         if let Some(offsets) = self.moved(exprs) {
             self.restore(mark);
             self.alias(slot, id, &offsets, fields);
@@ -532,11 +560,11 @@ impl Builder {
         (slot, tp, id): (usize, ExecType, &str),
         sink: SharedSinkOp<Types>,
         page: SchemaRef,
-        fields: Vec<FieldType>,
+        (fields, counts): (Vec<FieldType>, Vec<bool>),
         head: BlockingHead,
     ) {
         self.steps.push(Step::Sink(sink));
-        self.breaker((slot, tp, id), page, fields, head);
+        self.breaker((slot, tp, id), page, (fields, counts), head);
     }
 
     /// Like [`Self::sink`], for an ordered aggregate, which hands on a group
@@ -546,18 +574,18 @@ impl Builder {
         (slot, tp, id): (usize, ExecType, &str),
         pipe: SharedPipeOp<Types>,
         page: SchemaRef,
-        fields: Vec<FieldType>,
+        (fields, counts): (Vec<FieldType>, Vec<bool>),
         head: BlockingHead,
     ) {
         self.steps.push(Step::Pipe(pipe));
-        self.breaker((slot, tp, id), page, fields, head);
+        self.breaker((slot, tp, id), page, (fields, counts), head);
     }
 
     fn breaker(
         &mut self,
         (slot, tp, id): (usize, ExecType, &str),
         page: SchemaRef,
-        fields: Vec<FieldType>,
+        (fields, counts): (Vec<FieldType>, Vec<bool>),
         head: BlockingHead,
     ) {
         if self.depth == 0 {
@@ -565,6 +593,7 @@ impl Builder {
             self.producer = Producer::Blocking(Box::new(head));
         }
         self.fields = fields.into();
+        self.counts = counts;
         self.aliases = None;
         let stage = self.stage(None);
         self.node(slot, tp, stage, true, id);
@@ -590,12 +619,12 @@ impl Builder {
         let Some(page) = &self.segment().page else {
             return Ok(None);
         };
+        let fields = self.handed();
         match &self.aliases {
-            None => host_output_schema(page, &self.fields),
-            Some(slots) => host_output_schema(
-                &Arc::new(page.project(slots).map_err(diagnostic)?),
-                &self.fields,
-            ),
+            None => host_output_schema(page, &fields),
+            Some(slots) => {
+                host_output_schema(&Arc::new(page.project(slots).map_err(diagnostic)?), &fields)
+            }
         }
         .map(Some)
     }
@@ -761,7 +790,7 @@ impl Builder {
                 handle
             })
             .unwrap_or_default();
-        let fields = self.fields.clone();
+        let fields = self.handed();
         let aliases = self.aliases.clone();
         let compiled = self.compile(routes)?;
         Ok(Stream::new(
@@ -783,7 +812,7 @@ impl Builder {
         let direct = chain
             .and_then(|chain| chain.replace(self.direct_needs()))
             .unwrap_or_default();
-        let fields = self.fields.clone();
+        let fields = self.handed();
         let aliases = self.aliases.clone();
         let compiled = self.compile(routes)?;
         Ok(BlockingExec::new(

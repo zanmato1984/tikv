@@ -81,7 +81,7 @@ impl Arguments {
 }
 
 /// The type native TiKV gives a COUNT.
-fn count_field() -> FieldType {
+pub(crate) fn count_field() -> FieldType {
     FieldTypeBuilder::new()
         .tp(FieldTypeTp::LongLong)
         .flag(FieldTypeFlag::UNSIGNED)
@@ -202,15 +202,17 @@ struct GroupedInputs {
     arguments: Vec<Expr>,
 }
 
-type Descriptor = (GroupedInputs, HashAggPlan, Vec<FieldType>);
+/// The last part has the output columns and which of them hold a COUNT.
+type Descriptor = (GroupedInputs, HashAggPlan, (Vec<FieldType>, Vec<bool>));
 
 fn descriptor(
     kind: AggregateKind,
     id: &str,
     request: &Aggregation,
-    native: &[FieldType],
+    input: &Builder,
     settings: &StatementSettings,
 ) -> Result<Binding<Descriptor>> {
+    let native = input.schema();
     let mut inputs = Arguments::default();
     let groups = request
         .get_group_by()
@@ -223,6 +225,7 @@ fn descriptor(
     let mut calls = Vec::new();
     let mut outputs = Vec::new();
     let mut fields = Vec::new();
+    let mut counts = Vec::new();
     for def in request.get_agg_func() {
         let mut args = Vec::new();
         for child in def.get_children() {
@@ -318,6 +321,7 @@ fn descriptor(
                         column: HashAggColumn::PartialCount(index),
                     });
                     fields.push(count_field());
+                    counts.push(false);
                 }
                 calls.push(call);
                 HashAggColumn::Aggregate(index)
@@ -327,12 +331,16 @@ fn descriptor(
             name: String::new(),
             column,
         });
-        fields.push(match def.get_tp() {
-            // Go declares COUNT as signed BIGINT. A stage above has to read it
-            // so: `COUNT(*) + 1` over an unsigned COUNT is unsigned.
-            ExprType::Count if !signed_bigint(def.get_field_type()) => count_field(),
-            _ => def.get_field_type().clone(),
+        // Go declares COUNT as signed BIGINT. A stage above has to read it so:
+        // `COUNT(*) + 1` over an unsigned COUNT is unsigned.
+        let count = def.get_tp() == ExprType::Count;
+        let signed = signed_bigint(def.get_field_type());
+        fields.push(if count && !signed {
+            count_field()
+        } else {
+            def.get_field_type().clone()
         });
+        counts.push(count && signed);
     }
     for (index, key) in request.get_group_by().iter().enumerate() {
         outputs.push(HashAggOutput {
@@ -340,6 +348,7 @@ fn descriptor(
             column: HashAggColumn::Group(index),
         });
         fields.push(field(key, native)?);
+        counts.push(input.is_count(key));
     }
     for expr in &mut inputs.exprs {
         working_real_addition(expr);
@@ -355,7 +364,7 @@ fn descriptor(
             calls,
             outputs,
         },
-        fields,
+        (fields, counts),
     )))
 }
 
@@ -507,7 +516,8 @@ impl Builder {
         let part = (bound, charge(ExecutorName::batch_top_n, work, true));
         self.consume(vec![part], OutputEffectOrder::RowMajor, input.schema, None);
         let sink = top_n.sink(quota.host());
-        self.sink((slot, ExecType::TypeTopN, id), sink, page, native, head);
+        let fields = (native, self.counts().to_vec());
+        self.sink((slot, ExecType::TypeTopN, id), sink, page, fields, head);
         if limit == 0 {
             self.keeps_nothing();
         }
@@ -549,11 +559,10 @@ impl Builder {
             return Ok(Binding::Native(kind.reason().into()));
         }
         let settings = statement.settings();
-        let (mut exprs, plan, fields) =
-            match descriptor(kind, id, request, self.schema(), settings)? {
-                Binding::Bound(descriptor) => descriptor,
-                Binding::Native(reason) => return Ok(Binding::Native(reason)),
-            };
+        let (mut exprs, plan, fields) = match descriptor(kind, id, request, self, settings)? {
+            Binding::Bound(descriptor) => descriptor,
+            Binding::Native(reason) => return Ok(Binding::Native(reason)),
+        };
         if kind != AggregateKind::Hash {
             // Decode keys before arguments and evaluate them as one part.
             exprs.keys.append(&mut exprs.arguments);
@@ -1381,6 +1390,77 @@ fn a_refused_hash_aggregate_leaves_the_fragment_unchanged() {
     assert_eq!(builder.mark(), 0);
     assert_eq!(builder.schema(), fields);
     assert_eq!(builder.input_tasks(), two);
+}
+
+/// The nodes above an aggregate read its COUNT as Go does, signed, so that
+/// `COUNT(*) + 1` has its declared type. The fragment hands it on unsigned, as
+/// native executors do, also through a TopN and a Projection.
+#[test]
+fn a_count_leaves_the_fragment_with_its_native_type() {
+    use tipb::ScalarFuncSig;
+    use tipb_helper::ExprDefBuilder;
+
+    let bigint = || FieldTypeTp::LongLong;
+    let input: [FieldType; 1] = [bigint().into()];
+    let mut request = Aggregation::default();
+    request
+        .mut_group_by()
+        .push(ExprDefBuilder::column_ref(0, bigint()).build());
+    let mut count = ExprDefBuilder::aggr_func(ExprType::Count, bigint())
+        .push_child(ExprDefBuilder::constant_int(1))
+        .build();
+    count.set_agg_func_mode(AggFunctionMode::Partial1Mode);
+    request.mut_agg_func().push(count);
+    let config = Arc::new(EvalConfig::default());
+    let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+    let statement = RequestStatement::new(settings);
+    let quota = OperatorMemory::from(Arc::new(MemoryQuota::new(1 << 24)));
+    let mut builder = Builder::new(&input, config, quota.host(), NonZeroUsize::MIN);
+    let flags = |builder: &Builder| {
+        let unsigned = |fields: &[FieldType]| -> Vec<_> {
+            let fields = fields.iter();
+            fields.map(|f| f.as_accessor().is_unsigned()).collect()
+        };
+        (unsigned(builder.schema()), unsigned(&builder.handed()))
+    };
+
+    let node = (1, ExecType::TypeAggregation, "native-count");
+    let kind = AggregateKind::Hash;
+    let bound = builder.aggregate(kind, node, &request, &statement, &quota, Budget::default());
+    assert!(matches!(bound.unwrap(), Binding::Bound(())));
+    assert_eq!(flags(&builder), (vec![false, false], vec![true, false]));
+
+    let mut top_n = tipb::TopN::default();
+    top_n.set_limit(3);
+    let mut by = tipb::ByItem::default();
+    by.set_expr(ExprDefBuilder::column_ref(1, bigint()).build());
+    top_n.mut_order_by().push(by);
+    let bound = builder.top_n(
+        2,
+        "native-count",
+        &top_n,
+        &statement,
+        &quota,
+        Budget::default(),
+    );
+    assert!(matches!(bound.unwrap(), Binding::Bound(())));
+    assert_eq!(flags(&builder), (vec![false, false], vec![true, false]));
+
+    let mut projection = tipb::Projection::default();
+    let sum = ExprDefBuilder::scalar_func(ScalarFuncSig::PlusInt, bigint())
+        .push_child(ExprDefBuilder::column_ref(0, bigint()))
+        .push_child(ExprDefBuilder::constant_int(1));
+    for expr in [
+        ExprDefBuilder::column_ref(1, bigint()).build(),
+        sum.build(),
+        ExprDefBuilder::column_ref(0, bigint()).build(),
+    ] {
+        projection.mut_exprs().push(expr);
+    }
+    let bound = builder.projection(3, "native-count", &projection, &statement);
+    assert!(matches!(bound.unwrap(), Binding::Bound(())));
+    let read = vec![false, false, false];
+    assert_eq!(flags(&builder), (read, vec![false, false, true]));
 }
 
 #[test]
