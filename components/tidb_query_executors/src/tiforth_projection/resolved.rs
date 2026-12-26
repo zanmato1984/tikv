@@ -12,7 +12,7 @@ use arrow_array::{
     UInt8Array, UInt64Array,
 };
 use arrow_buffer::NullBuffer;
-use arrow_schema::{DataType, Field, FieldRef};
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use codec::prelude::NumberDecoder;
 use smallvec::SmallVec;
 use tidb_query_common::{Result, error::Error};
@@ -43,7 +43,7 @@ use tiforth_host_binding::{
 use tiforth_memory::{BitmapLayout, HostMemory, ScalarLayout, SiteId};
 use tiforth_types::{
     DateTimeValue, DecimalIntermediateLayout, IntegerStorage, IntegerWord, LogicalField,
-    LogicalSchema, PhysicalLayout, SqlKind, SqlType, binary_json::JsonEncoding,
+    LogicalSchema, PhysicalLayout, RecordBatchLayout, SqlKind, SqlType, binary_json::JsonEncoding,
     statement::RenderedCondition,
 };
 use tikv_util::buffer_vec::BufferVec;
@@ -1426,6 +1426,28 @@ fn position(columns: &[InputColumn], slot: usize, declared: SqlType) -> Option<u
         .position(|column| column.slot == slot && column.declared == declared)
 }
 
+/// Columns that programs or a breaker read: their declarations, and the Arrow
+/// fields of their arrays.
+#[derive(Clone)]
+pub(crate) struct BoundColumns {
+    pub(crate) layout: Arc<RecordBatchLayout>,
+    pub(crate) schema: SchemaRef,
+}
+
+impl BoundColumns {
+    fn new(
+        fields: Vec<LogicalField<'static>>,
+        layouts: Vec<PhysicalLayout>,
+        arrow: Vec<FieldRef>,
+    ) -> Result<Self> {
+        let layout = RecordBatchLayout::from_parts(fields, layouts).map_err(diagnostic)?;
+        Ok(Self {
+            layout: Arc::new(layout),
+            schema: Arc::new(Schema::new(arrow)),
+        })
+    }
+}
+
 /// The columns of one segment: the executors that read the same page, from
 /// the scan, a Projection or a breaker to the next one. Its stages share one
 /// list, in the order they first use the columns, so a stage never moves the
@@ -1452,10 +1474,64 @@ impl InputColumns {
         self.arrow.truncate(len);
     }
 
-    pub(crate) fn logical(&self) -> Result<LogicalSchema<'_>> {
+    fn logical(&self) -> Result<LogicalSchema<'_>> {
         LogicalSchema::new(&self.fields)
             .and_then(|schema| schema.with_layouts(&self.layouts))
             .map_err(diagnostic)
+    }
+
+    /// Take the columns for the programs that read them. No stage binds
+    /// another one.
+    pub(crate) fn finish(&mut self) -> Result<BoundColumns> {
+        BoundColumns::new(
+            std::mem::take(&mut self.fields),
+            std::mem::take(&mut self.layouts),
+            std::mem::take(&mut self.arrow),
+        )
+    }
+
+    /// The columns of a page that holds `outputs`, which were bound over
+    /// these columns.
+    pub(crate) fn outputs<'a>(
+        &self,
+        outputs: impl Iterator<Item = &'a BoundExpression>,
+    ) -> Result<BoundColumns> {
+        let len = outputs.size_hint().0;
+        let mut fields = Vec::with_capacity(len);
+        let mut layouts = Vec::with_capacity(len);
+        let mut arrow = Vec::with_capacity(len);
+        for output in outputs {
+            let result = output.result_type();
+            fields.push(LogicalField {
+                id: fields.len() as u64,
+                name: "",
+                sql_type: result.sql_type,
+                nullable: result.nullable,
+            });
+            layouts.push(output.physical_layout());
+            arrow.push(self.output_field(output, result.nullable)?);
+        }
+        BoundColumns::new(fields, layouts, arrow)
+    }
+
+    /// The Arrow field of one such output. A plain column keeps its own.
+    pub(crate) fn output_field(
+        &self,
+        output: &BoundExpression,
+        nullable: bool,
+    ) -> Result<FieldRef> {
+        let column = output.column_index().map(|slot| &self.arrow[slot]);
+        if let Some(field) = column.filter(|field| field.is_nullable() == nullable) {
+            return Ok(field.clone());
+        }
+        let field = LogicalField {
+            id: 0,
+            name: "",
+            sql_type: output.result_type().sql_type,
+            nullable,
+        };
+        let field = output.physical_layout().arrow_field(field);
+        field.map(Arc::new).map_err(diagnostic)
     }
 
     /// Add the columns `expr` is the first to use. Native RPN visits the
