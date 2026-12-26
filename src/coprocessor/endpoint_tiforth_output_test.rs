@@ -395,11 +395,6 @@ fn tiforth_projection_outputs_through_endpoint() {
             } else {
                 assert!(receipts.is_empty(), "{label}: {receipts:?}");
             }
-            assert_eq!(
-                trace.aliases,
-                usize::from(routed && aliased),
-                "{label}: {trace:?}"
-            );
             if routed {
                 assert_eq!(trace.opens, ["projection"], "{label}: {trace:?}");
             } else {

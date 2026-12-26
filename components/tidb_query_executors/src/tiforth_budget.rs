@@ -19,8 +19,6 @@ const TIME_SLICE: Duration = Duration::from_millis(1);
 struct Slice {
     started: Option<Instant>,
     #[cfg(test)]
-    collected: Option<usize>,
-    #[cfg(test)]
     yielding: bool,
 }
 
@@ -75,23 +73,5 @@ impl Budget {
 
     pub(super) fn expire_slice(&self) {
         self.slice.lock().unwrap().started = Some(Instant::now() - TIME_SLICE * 2);
-    }
-
-    pub(super) fn observe_collection(&self) {
-        self.slice.lock().unwrap().collected = Some(0);
-    }
-
-    pub(super) fn collected(&self) -> usize {
-        self.slice.lock().unwrap().collected.unwrap()
-    }
-
-    pub(super) fn on_collected_page(&self) {
-        let mut state = self.slice.lock().unwrap();
-        if let Some(n) = &mut state.collected {
-            *n += 1;
-            if *n == 1 {
-                state.started = Some(Instant::now() - TIME_SLICE * 2);
-            }
-        }
     }
 }

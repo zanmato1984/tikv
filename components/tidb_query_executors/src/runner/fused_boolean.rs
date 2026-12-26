@@ -231,11 +231,8 @@ fn an_unsigned_read_of_a_boolean_slot_stays_native() {
     assert_eq!(lower.opens, ["projection"], "{lower:?}");
     assert!(upper.opens.is_empty(), "{upper:?}");
     assert_eq!((lower.native, upper.native), (0, 1));
-    assert!(
-        !upper.resolved_calls.contains(&ScalarFuncSig::LtInt),
-        "{:?}",
-        upper.resolved_calls
-    );
+    let mut calls = upper.resolved_arguments.iter().map(|(call, _)| *call);
+    assert!(calls.all(|call| call != ScalarFuncSig::LtInt), "{upper:?}");
 }
 
 #[test]

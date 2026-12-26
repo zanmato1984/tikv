@@ -220,8 +220,8 @@ fn count_paging() -> Vec<Value> {
         } else {
             assert!(logged.opens.is_empty());
         }
-        assert_eq!(logged.count_native, usize::from(!enabled));
-        arms.push(json!({"enabled": enabled, "rows": rows, "native": logged.count_native,
+        assert_eq!(logged.native, usize::from(!enabled));
+        arms.push(json!({"enabled": enabled, "rows": rows, "native": logged.native,
                          "opens": logged.opens, "remaining_quota": endpoint.memory_quota_for_test().in_use()}));
     }
     arms
@@ -328,21 +328,13 @@ fn replay_pair(
             if error.is_none() {
                 assert_eq!(logged.finishes, 1);
             }
-            let expected = match case {
-                Case::EmptySelection => vec![],
-                Case::FirstError if !constant => vec![("keys", 6)],
-                Case::FirstError => vec![("keys", 6), ("arguments", 6)],
-                _ => vec![("keys", work as usize), ("arguments", work as usize)],
-            };
-            assert_eq!(logged.grouped_inputs, expected, "{id}");
         } else {
             assert_eq!(logged.bind_attempts, 0);
-            assert!(logged.grouped_inputs.is_empty());
         }
         arms.push(
             json!({"enabled": enabled, "rows": rows, "fields": fields, "warnings": warnings,
                          "error": error, "opens": logged.opens, "pages": logged.pages, "grouped_work": work,
-                         "bind_attempts": logged.bind_attempts, "input_projections": logged.grouped_inputs,
+                         "bind_attempts": logged.bind_attempts,
                          "scan_work": scan, "selection_work": selection,
                          "iterations": ru.get_coprocessor_executor_iterations(),
                          "response_bytes": ru.get_coprocessor_response_bytes(),

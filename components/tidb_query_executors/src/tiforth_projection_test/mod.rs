@@ -22,23 +22,11 @@ pub struct Trace {
     /// records it.
     pub(crate) failure: Option<&'static str>,
     pub bind_attempts: usize,
-    /// Calls to TiForth Projection inside a HashAgg, before evaluation.
-    pub grouped_inputs: Vec<(&'static str, usize)>,
-    pub count_native: usize,
     pub sql_conditions: Vec<(u64, String, i32, String, String, Vec<Vec<u8>>)>,
     pub catalog_decline: Option<String>,
     pub opens: Vec<String>,
-    /// Times the stream remapped this projection's slots as an alias,
-    /// forwarding its input columns unread.
-    pub aliases: usize,
     #[cfg(test)]
     pub(crate) stream: Option<crate::tiforth_stream::probe::Watch>,
-    #[cfg(test)]
-    pub(crate) stage_inputs: Vec<Vec<Weak<dyn arrow_array::Array>>>,
-    #[cfg(test)]
-    pub(crate) gathers: Vec<(usize, Vec<u32>)>,
-    #[cfg(test)]
-    pub(crate) resolved_calls: Vec<tipb::ScalarFuncSig>,
     /// Each resolved call with the type each argument was bound as.
     #[cfg(test)]
     pub(crate) resolved_arguments: Vec<(tipb::ScalarFuncSig, Vec<String>)>,
@@ -55,17 +43,11 @@ pub struct Trace {
     /// that stores a NULL under a NOT NULL declaration carries a relaxed field.
     pub input_layouts: Vec<(usize, arrow_schema::SchemaRef)>,
     pub arrow_types: Vec<DataType>,
-    pub arrow_nullable: Vec<bool>,
-    #[cfg(test)]
-    pub arrow_null_counts: Vec<usize>,
     pub shared_columns: Vec<(usize, usize)>,
     pub encoded_schema: Vec<FieldType>,
     /// The Arrow schema, rows and buffer bytes of the first input page the
     /// TiForth Projection imports.
     pub projection_input: Option<(arrow_schema::SchemaRef, usize, usize)>,
-    /// The first row of that page's BIGINT columns.
-    #[cfg(test)]
-    pub projection_values: Vec<Option<i64>>,
 }
 impl Trace {
     pub(crate) fn observe_projection(
@@ -81,20 +63,6 @@ impl Trace {
                 .iter()
                 .map(|col| col.data_type().clone())
                 .collect();
-            self.arrow_nullable = page
-                .schema()
-                .fields()
-                .iter()
-                .map(|f| f.is_nullable())
-                .collect();
-            #[cfg(test)]
-            {
-                self.arrow_null_counts = page
-                    .columns()
-                    .iter()
-                    .map(|column| column.null_count())
-                    .collect();
-            }
             self.shared_columns = (0..page.num_columns())
                 .flat_map(|i| {
                     (i + 1..page.num_columns()).filter_map(move |j| {

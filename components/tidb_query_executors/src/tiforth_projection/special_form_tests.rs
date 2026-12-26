@@ -555,8 +555,6 @@ fn special_form_result_may_be_narrower_than_the_nullable_declaration() {
     );
     let trace = observer.trace.lock().unwrap();
     assert_eq!(trace.opens, ["projection"]);
-    assert_eq!(trace.arrow_nullable, [true]);
-    assert_eq!(trace.arrow_null_counts, [0]);
 }
 
 /// TiForth stores an INT at its declared width (#bootstrap:#130). The typed

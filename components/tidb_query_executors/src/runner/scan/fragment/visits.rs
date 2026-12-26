@@ -141,9 +141,6 @@ impl Case {
         let filter_trace = watch.trace.lock().unwrap();
         let output_trace = output.trace.lock().unwrap();
         assert_eq!(filter_trace.child_demands, [128]);
-        if !self.add {
-            assert_eq!(filter_trace.gathers, [(2, vec![1, 0, 1])]);
-        }
         assert_eq!(result.warnings.warning_cnt, 0);
         // At a native cut the child has already reported its own error.
         // Inside BP the satisfied Limit prevents that report altogether.

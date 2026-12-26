@@ -202,10 +202,9 @@ fn two_tasks_share_the_bound_scan_pipeline() {
     let trace = selection.trace.lock().unwrap();
     let tasks: Vec<_> = trace.input_layouts.iter().map(|(task, _)| *task).collect();
     let observed = probe.lock().unwrap();
-    assert_eq!(
-        projection.trace.lock().unwrap().resolved_calls,
-        [ScalarFuncSig::PlusInt, ScalarFuncSig::LtInt],
-    );
+    let projection = projection.trace.lock().unwrap();
+    let calls = projection.resolved_arguments.iter().map(|(call, _)| *call);
+    assert!(calls.eq([ScalarFuncSig::PlusInt, ScalarFuncSig::LtInt]));
     assert_eq!(trace.selection_fragments.len(), 1);
     assert_eq!(trace.selection_fragments[0].0, 2);
     assert_eq!(

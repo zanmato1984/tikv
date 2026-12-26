@@ -249,7 +249,7 @@ fn tiforth_resolved_calls_through_endpoint() {
             });
             if let Some(witness) = witness {
                 let trace = witness.trace.lock().unwrap();
-                assert_eq!(trace.count_native, usize::from(!enabled), "{id}/{mode}");
+                assert_eq!(trace.native, usize::from(!enabled), "{id}/{mode}");
                 assert_eq!(
                     trace
                         .opens

@@ -880,9 +880,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
                             if let Some(watch) =
                                 crate::tiforth_projection_test::lookup(ed.get_executor_id())
                             {
-                                let mut trace = watch.lock().unwrap();
-                                trace.native += 1;
-                                trace.count_native += 1;
+                                watch.lock().unwrap().native += 1;
                             }
 
                             Box::new(

@@ -327,7 +327,6 @@ fn tiforth_decimal_json_through_endpoint() {
             assert!(trace.opens.is_empty());
         }
         assert_eq!(trace.native, usize::from(!enabled));
-        assert_eq!(trace.count_native, usize::from(!enabled));
         println!(
             "decimal-sum-avg enabled={enabled} opens={:?} native={} finishes={} groups={} wire={}",
             trace.opens,

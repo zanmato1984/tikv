@@ -460,10 +460,6 @@ impl Builder {
 
     /// A Projection that only moves columns has no pipe.
     fn alias(&mut self, slot: usize, id: &str, offsets: &[usize], fields: Vec<FieldType>) {
-        #[cfg(feature = "testexport")]
-        if let Some(observer) = lookup(id) {
-            observer.lock().unwrap().aliases += 1;
-        }
         self.fields = fields.into();
         self.aliases = Some(match &self.aliases {
             None => offsets.to_vec(),
@@ -517,12 +513,7 @@ impl Builder {
             let _stage = self.stage(charge);
             #[cfg(feature = "testexport")]
             if let Some(watch) = _grouped.and_then(lookup) {
-                let role = if outputs.is_empty() {
-                    Watched::Keys
-                } else {
-                    Watched::Arguments
-                };
-                self.watched[_stage] = Some((watch, role));
+                self.watched[_stage] = Some((watch, Watched::Grouped));
             }
             outputs.push(part);
         }

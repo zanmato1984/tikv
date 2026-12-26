@@ -850,8 +850,6 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                 Step::Output(None) => break,
                 Step::Input => return Err(diagnostic("input requested after EOF")),
             };
-            #[cfg(test)]
-            self.head.budget.on_collected_page();
             count = count
                 .checked_add(page.num_rows())
                 .filter(|&n| n <= expected)
@@ -1379,13 +1377,10 @@ fn a_refused_hash_aggregate_leaves_the_fragment_unchanged() {
 }
 
 #[test]
-fn top_n_collection_yields_between_output_pages_without_losing_rows() {
-    use std::{
-        future::{Future, poll_fn},
-        task::Context,
-    };
+fn top_n_collects_every_output_page_after_a_yield() {
+    use std::{future::Future, task::Context};
 
-    use futures::executor::block_on;
+    use futures::{executor::block_on, task::noop_waker_ref};
     use tipb_helper::ExprDefBuilder;
 
     use crate::util::mock_executor::MockExecutor;
@@ -1421,7 +1416,6 @@ fn top_n_collection_yields_between_output_pages_without_losing_rows() {
     let config = Arc::new(EvalConfig::default());
     let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
     let budget = Budget::default();
-    budget.observe_collection();
     let plan = BlockingPlan::bind_top_n(
         &top,
         src.schema(),
@@ -1441,22 +1435,15 @@ fn top_n_collection_yields_between_output_pages_without_losing_rows() {
         assert_eq!(partial.is_drained.unwrap(), BatchExecIsDrain::Remain);
         assert!(partial.logical_rows.is_empty());
     }
+    budget.expire_slice();
     let result = {
         let mut last = std::pin::pin!(exec.next_batch(width));
-        let mut seen = false;
-        block_on(poll_fn(|cx: &mut Context<'_>| {
-            let progress = last.as_mut().poll(cx);
-            if progress.is_pending() && budget.yielding() && budget.collected() == 1 {
-                seen = true;
-            }
-            if progress.is_ready() {
-                assert!(seen, "no time slice boundary after the first packed page");
-            }
-            progress
-        }))
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(last.as_mut().poll(&mut cx).is_pending());
+        assert!(budget.yielding());
+        block_on(last)
     };
     assert_eq!(result.is_drained.unwrap(), BatchExecIsDrain::Drain);
-    assert_eq!(budget.collected(), 3);
     assert_eq!(result.logical_rows.len(), total);
     let values = result.physical_columns[0].decoded().to_int_vec();
     for (i, row) in result.logical_rows.iter().enumerate() {

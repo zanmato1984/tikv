@@ -711,10 +711,8 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
     #[cfg(all(test, feature = "testexport"))]
     fn on_bound(&mut self, node: &'a Expr, bound: &NodeBinding) -> Result<()> {
         if let Some(observer) = crate::tiforth_projection_test::lookup(self.lowering.scope.id) {
-            let mut trace = observer.lock().unwrap();
-            trace.resolved_calls.push(node.get_sig());
             let arguments = bound.call.argument_types().iter();
-            trace.resolved_arguments.push((
+            observer.lock().unwrap().resolved_arguments.push((
                 node.get_sig(),
                 arguments
                     .map(|argument| match argument.sql_type.kind {

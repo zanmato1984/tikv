@@ -484,18 +484,15 @@ fn selection_and_projection_share_decoded_columns() {
     let output = output.trace.lock().unwrap();
     // The filter decodes its column of every page; the Projection the others
     // of a page with survivors.
-    let (pages, kept) = (filter.stage_inputs.len(), output.stage_inputs.len());
+    let pages = filter.input_layouts.len();
+    let survivors = filter.source_pages.iter().map(|(.., survivors)| survivors);
+    let kept = survivors.filter(|rows| !rows.is_empty()).count();
     assert!(0 < kept && kept < pages);
     let columns = plain.grants(DIRECT) / pages;
     assert!(columns > 1);
     assert_eq!(watch.grants(DIRECT), pages + kept * (columns - 1));
-    assert!(filter.stage_inputs.iter().all(|page| page.len() == 1));
-    assert!(
-        output
-            .stage_inputs
-            .iter()
-            .all(|page| page.len() == width - 1)
-    );
+    let (input, ..) = output.projection_input.as_ref().unwrap();
+    assert_eq!(input.fields().len(), width - 1);
     assert_eq!(watch.grants(DATUM_VALUES), 0);
 }
 
