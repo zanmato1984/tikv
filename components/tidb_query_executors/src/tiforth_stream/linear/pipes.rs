@@ -8,7 +8,6 @@ use arrow_array::Array;
 use tiforth_operator::row_program::RowProgram;
 
 use super::*;
-use crate::tiforth_count::product::Error;
 
 /// Where the rows of a breaker's result are counted: at the first pipe that
 /// takes them.
@@ -121,7 +120,7 @@ impl ProgramPipe {
         ctx: &TaskContext<Types>,
         task: usize,
         input: Option<Batch>,
-    ) -> Result<OpOutput<Batch>, Error> {
+    ) -> Result<OpOutput<Batch>, RunError> {
         let Some(input) = input else {
             return self.program.pipe(ctx, task, None);
         };
@@ -165,7 +164,7 @@ impl PipeOperator<Types> for ProgramPipe {
         ctx: &TaskContext<Types>,
         task: usize,
         input: Option<Batch>,
-    ) -> Result<OpOutput<Batch>, Error> {
+    ) -> Result<OpOutput<Batch>, RunError> {
         #[cfg(feature = "testexport")]
         self.entry.shared.watch.pipe(self.first, task, &input);
         let output = self.run(ctx, task, input);
@@ -197,7 +196,7 @@ impl PipeOperator<Types> for LimitPipe {
         ctx: &TaskContext<Types>,
         task: usize,
         input: Option<Batch>,
-    ) -> Result<OpOutput<Batch>, Error> {
+    ) -> Result<OpOutput<Batch>, RunError> {
         let shared = &self.entry.shared;
         #[cfg(feature = "testexport")]
         shared.watch.pipe(self.stage, task, &input);

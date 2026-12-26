@@ -139,7 +139,7 @@ impl WriteBack {
     fn diagnostic(self, error: impl std::fmt::Display) -> Error {
         match self {
             Self::Projection | Self::Scan => crate::tiforth_projection::diagnostic(error),
-            Self::Count => crate::tiforth_count::diagnostic(error),
+            Self::Count => crate::tiforth_run::diagnostic(error),
         }
     }
 }

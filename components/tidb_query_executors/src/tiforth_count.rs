@@ -13,7 +13,6 @@ use async_trait::async_trait;
 use codec::prelude::NumberDecoder;
 use tidb_query_common::{
     Result,
-    error::Error,
     metrics::{ExecutorName, record_executor_work},
     storage::IntervalRange,
 };
@@ -30,7 +29,7 @@ use tidb_query_datatype::{
 use tidb_query_datatype::{FieldTypeTp, builder::FieldTypeBuilder};
 use tiforth_functions::aggregate::{CountArgument, CountMode};
 use tiforth_memory::HostMemory;
-use tiforth_operator::{Batch, batch_rows::Page, hash_agg::HashAgg};
+use tiforth_operator::{Batch, hash_agg::HashAgg};
 use tiforth_pipeline::push::Breaker;
 #[cfg(any(test, feature = "testexport"))]
 use tikv_util::memory::MemoryQuota;
@@ -38,15 +37,13 @@ use tikv_util::memory::MemoryQuota;
 use tipb::AggFunctionMode;
 use tipb::{Aggregation, Expr, ExprType, FieldType};
 
-use self::{
-    product::Types as HashAggTypes,
-    run::{Run, Step},
-};
 use crate::{
     interface::*,
     runner::{BATCH_MAX_SIZE, routes::Routes},
+    tiforth_budget::Budget,
     tiforth_direct::DirectColumns,
     tiforth_memory::OperatorMemory,
+    tiforth_run::{Run, Step, Types, diagnostic},
     tiforth_stream::linear::{Compiled, Stages},
     tiforth_wire::WriteBack,
 };
@@ -57,17 +54,8 @@ use crate::{
 /// of at most this many rows.
 const COUNT_OUTPUT_ROWS: usize = BATCH_MAX_SIZE;
 
-#[path = "tiforth_grouped.rs"]
-mod grouped;
-pub(crate) use grouped::{AggregateKind, BlockingExec, BlockingHead, host_output_schema};
-#[path = "tiforth_budget.rs"]
-mod budget;
 #[path = "tiforth_product_hash_agg.rs"]
-pub(crate) mod product;
-#[path = "tiforth_run.rs"]
-mod run;
-pub(crate) use budget::Budget;
-pub(crate) use run::failure;
+mod product;
 #[path = "tiforth_resolved_count.rs"]
 pub(crate) mod resolved;
 
@@ -180,10 +168,6 @@ fn column_offset(expr: &Expr) -> Option<usize> {
     usize::try_from(expr.get_val().read_i64().ok()?).ok()
 }
 
-pub(crate) fn diagnostic(error: impl std::fmt::Display) -> Error {
-    other_err!("TiForth grouped COUNT: {}", error)
-}
-
 /// Today's write-back of a result page: TiKV's `[count, key]` columns, from
 /// page columns 1 and 0. Each result slot then reads one of them.
 pub(crate) fn count_columns(page: &RecordBatch) -> Result<LazyBatchColumnVec> {
@@ -266,7 +250,7 @@ impl<Src> CountExec<Src> {
         let (breakers, suffix) = (compiled.breakers, compiled.suffix);
         // A refused allocation is the first page's error, not one of the plan.
         let run = aggregate
-            .sink::<HashAggTypes>(memory.clone())
+            .sink::<Types>(memory.clone())
             .map_err(diagnostic)
             .map(|sink| {
                 let count = Breaker {

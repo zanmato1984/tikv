@@ -70,8 +70,9 @@ use crate::tiforth_projection_test::{Observer, lookup};
 use crate::{
     interface::*,
     runner::routes::Routes,
-    tiforth_count::{BlockingExec, BlockingHead, CountExec, CountHead, host_output_schema},
+    tiforth_count::{CountExec, CountHead},
     tiforth_direct::{DirectChain, DirectColumns, DirectPage},
+    tiforth_grouped::{BlockingExec, BlockingHead, host_output_schema},
     tiforth_projection::{
         diagnostic,
         resolved::{

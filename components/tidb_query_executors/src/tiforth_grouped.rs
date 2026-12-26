@@ -4,9 +4,22 @@
 //! ranges and continuation. Ordered groups can be delivered during the scan.
 //! Blocking operators finish their input before returning a page.
 
-use arrow_schema::SchemaRef;
+use std::{num::NonZeroUsize, sync::Arc};
+
+#[cfg(test)]
+use arrow_schema::Field;
+use arrow_schema::{DataType, Schema, SchemaRef};
+use async_trait::async_trait;
 use codec::prelude::NumberEncoder;
-use tidb_query_datatype::{FieldTypeTp, builder::FieldTypeBuilder, expr::EvalConfig};
+use tidb_query_common::{Result, error::Error, metrics::ExecutorName, storage::IntervalRange};
+#[cfg(test)]
+use tidb_query_datatype::codec::{batch::LazyBatchColumn, data_type::VectorValue};
+use tidb_query_datatype::{
+    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
+    builder::FieldTypeBuilder,
+    codec::batch::LazyBatchColumnVec,
+    expr::{EvalConfig, EvalWarnings},
+};
 use tiforth_expression::{BoundExpression, OutputEffectOrder};
 use tiforth_functions::statement::StatementSettings;
 use tiforth_host_binding::{
@@ -14,6 +27,7 @@ use tiforth_host_binding::{
 };
 use tiforth_operator::{
     aggregate::{AggregateError, AggregateErrorKind},
+    batch_rows::Page,
     hash_agg::{
         HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggProgress, HashAggRoute,
         HashAggShape,
@@ -26,16 +40,20 @@ use tiforth_operator::{
     scalar_agg::{ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
 };
 use tiforth_types::{LogicalField, LogicalSchema, PhysicalLayout};
+#[cfg(test)]
+use tikv_util::memory::MemoryQuota;
 use tikv_util::memory::OwnedAllocated;
-use tipb::{AggFunctionMode, ExecType};
+use tipb::{AggFunctionMode, Aggregation, ExecType, Expr, ExprType, FieldType};
 
-use super::*;
 use crate::{
-    runner::routes::Routes,
+    interface::*,
+    runner::{BATCH_MAX_SIZE, routes::Routes},
+    tiforth_budget::Budget,
     tiforth_direct::DirectColumns,
     tiforth_memory::OperatorMemory,
     tiforth_projection::resolved::{Binding, Role, requires_native_typed_value},
     tiforth_resolved::RequestStatement,
+    tiforth_run::{Run, Step},
     tiforth_stream::linear::{Builder, Charge, Compiled, Stages, field_of},
     tiforth_wire::WriteBack,
 };

@@ -21,7 +21,7 @@ use tiforth_pipeline::{
     types::Batch,
 };
 
-use crate::tiforth_count::product::{Error as RunError, Types};
+use crate::tiforth_run::{RunError, Types};
 
 /// The most tasks a fragment compiles with
 /// (`server.end-point-tiforth-task-count`).

@@ -1,13 +1,12 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Native unary demand over compiled HashAgg and global TopN pipelines.
+//! The HashAgg of the grouped COUNT and its key column.
 
 use std::num::NonZeroUsize;
 
 use arrow_array::{Array, Int64Array};
 use arrow_buffer::NullBuffer;
 use arrow_schema::SchemaRef;
-use broken_pipeline::PipelineTypes;
 use tidb_query_common::Result as NativeResult;
 use tidb_query_datatype::codec::data_type::{ChunkedVec, ChunkedVecSized};
 use tiforth_functions::{
@@ -16,87 +15,12 @@ use tiforth_functions::{
 };
 use tiforth_memory::{BitmapLayout, HostMemory, ScalarLayout, SiteId};
 use tiforth_operator::{
-    Batch,
     aggregate::AggregateError,
-    expression_program::ProgramError,
     hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggShape},
-    ordering::OrderingError,
 };
-use tiforth_pipeline::push::PushError;
 use tiforth_types::{LogicalField, LogicalSchema, SqlKind, SqlType};
 
-use super::diagnostic;
-
-#[derive(Debug)]
-pub(crate) enum Error {
-    Stream(arrow_schema::ArrowError),
-    Operator(AggregateError),
-    Expression(ProgramError),
-    Ordering(OrderingError),
-    /// An operator output broke the BP protocol
-    /// (`PipelineTypes::protocol_error`).
-    ProtocolViolation(String),
-    /// The run itself failed, not an operator.
-    Run(PushError),
-    Deadline(tikv_util::deadline::DeadlineError),
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Stream(error) => error.fmt(f),
-            Self::Deadline(error) => error.fmt(f),
-            Self::Operator(error) => error.fmt(f),
-            Self::Expression(error) => error.fmt(f),
-            Self::Ordering(error) => error.fmt(f),
-            Self::ProtocolViolation(message) => {
-                write!(f, "operator protocol violation: {message}")
-            }
-            Self::Run(error) => error.fmt(f),
-        }
-    }
-}
-
-impl From<arrow_schema::ArrowError> for Error {
-    fn from(error: arrow_schema::ArrowError) -> Self {
-        Self::Stream(error)
-    }
-}
-
-impl From<ProgramError> for Error {
-    fn from(error: ProgramError) -> Self {
-        Self::Expression(error)
-    }
-}
-
-impl From<PushError> for Error {
-    fn from(error: PushError) -> Self {
-        Self::Run(error)
-    }
-}
-
-impl From<OrderingError> for Error {
-    fn from(error: OrderingError) -> Self {
-        Self::Ordering(error)
-    }
-}
-
-impl From<AggregateError> for Error {
-    fn from(error: AggregateError) -> Self {
-        Self::Operator(error)
-    }
-}
-
-pub(crate) struct Types;
-impl PipelineTypes for Types {
-    type Batch = Batch;
-    type Error = Error;
-    type Context = ();
-
-    fn protocol_error(message: &str) -> Option<Error> {
-        Some(Error::ProtocolViolation(message.to_owned()))
-    }
-}
+use crate::tiforth_run::{RunError, diagnostic};
 
 pub(super) fn bind(
     input: SchemaRef,
@@ -104,7 +28,7 @@ pub(super) fn bind(
     mode: CountMode,
     time_zone: CivilTimeZone,
     tasks: NonZeroUsize,
-) -> Result<HashAgg, Error> {
+) -> Result<HashAgg, RunError> {
     let field = [LogicalField {
         id: 0,
         name: "key",

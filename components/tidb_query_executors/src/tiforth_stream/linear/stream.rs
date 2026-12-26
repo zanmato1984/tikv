@@ -3,7 +3,7 @@
 //! The executor of a fragment without a breaker: each scan page gives the
 //! host one batch.
 use super::*;
-use crate::{tiforth_count::failure, tiforth_projection::output_columns};
+use crate::{tiforth_projection::output_columns, tiforth_run::failure};
 
 pub(crate) struct Stream<Src> {
     #[cfg(any(test, feature = "testexport"))]

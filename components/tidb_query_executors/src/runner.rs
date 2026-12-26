@@ -70,7 +70,8 @@ use routes::{Engine, Routes};
 pub use crate::tiforth_memory::OperatorQuota;
 use crate::{
     interface::ArrowOutput,
-    tiforth_count::{AggregateKind, CountHead, CountPlan},
+    tiforth_count::{CountHead, CountPlan},
+    tiforth_grouped::AggregateKind,
     tiforth_memory::OperatorMemory,
     tiforth_projection::resolved::Binding,
     tiforth_stream::linear::Builder,
@@ -437,7 +438,7 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
     let budget = std::cell::OnceCell::new();
     let request_budget = || {
         budget
-            .get_or_init(|| crate::tiforth_count::Budget::new(deadline))
+            .get_or_init(|| crate::tiforth_budget::Budget::new(deadline))
             .clone()
     };
     #[cfg(any(test, feature = "testexport"))]

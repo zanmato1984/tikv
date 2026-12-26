@@ -39,6 +39,7 @@ mod simple_aggr_executor;
 mod slow_hash_aggr_executor;
 mod stream_aggr_executor;
 mod table_scan_executor;
+mod tiforth_budget;
 #[cfg(test)]
 mod tiforth_construction_test;
 mod tiforth_count;
@@ -47,11 +48,13 @@ pub mod tiforth_count_test;
 mod tiforth_direct;
 // Every column declaration maps through this one module.
 mod tiforth_field;
+mod tiforth_grouped;
 mod tiforth_memory;
 mod tiforth_projection;
 #[cfg(feature = "testexport")]
 pub mod tiforth_projection_test;
 mod tiforth_resolved;
+mod tiforth_run;
 mod tiforth_scan;
 mod tiforth_stream;
 mod tiforth_wire;

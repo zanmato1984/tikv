@@ -2,7 +2,7 @@
 
 //! A TiForth fragment run by the thread that polls its request. It asks for
 //! a scan page by returning, so it parks nothing and wakes nobody.
-use broken_pipeline::SharedPipeOp;
+use broken_pipeline::{PipelineTypes, SharedPipeOp};
 use tidb_query_common::{Result, error::Error};
 use tiforth_functions::aggregate::DistinctCountError;
 use tiforth_memory::HostMemory;
@@ -10,13 +10,87 @@ use tiforth_operator::{
     Batch,
     aggregate::AggregateError,
     batch_rows::{Page, materialize},
+    expression_program::ProgramError,
+    ordering::OrderingError,
 };
-use tiforth_pipeline::push::{Breaker, PushRun, Turn};
+use tiforth_pipeline::push::{Breaker, PushError, PushRun, Turn};
 
-use super::{
-    Budget, diagnostic,
-    product::{Error as RunError, Types},
-};
+use crate::tiforth_budget::Budget;
+
+pub(crate) fn diagnostic(error: impl std::fmt::Display) -> Error {
+    other_err!("TiForth grouped COUNT: {}", error)
+}
+
+#[derive(Debug)]
+pub(crate) enum RunError {
+    Stream(arrow_schema::ArrowError),
+    Operator(AggregateError),
+    Expression(ProgramError),
+    Ordering(OrderingError),
+    /// An operator output broke the BP protocol
+    /// (`PipelineTypes::protocol_error`).
+    ProtocolViolation(String),
+    /// The run itself failed, not an operator.
+    Run(PushError),
+    Deadline(tikv_util::deadline::DeadlineError),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stream(error) => error.fmt(f),
+            Self::Deadline(error) => error.fmt(f),
+            Self::Operator(error) => error.fmt(f),
+            Self::Expression(error) => error.fmt(f),
+            Self::Ordering(error) => error.fmt(f),
+            Self::ProtocolViolation(message) => {
+                write!(f, "operator protocol violation: {message}")
+            }
+            Self::Run(error) => error.fmt(f),
+        }
+    }
+}
+
+impl From<arrow_schema::ArrowError> for RunError {
+    fn from(error: arrow_schema::ArrowError) -> Self {
+        Self::Stream(error)
+    }
+}
+
+impl From<ProgramError> for RunError {
+    fn from(error: ProgramError) -> Self {
+        Self::Expression(error)
+    }
+}
+
+impl From<PushError> for RunError {
+    fn from(error: PushError) -> Self {
+        Self::Run(error)
+    }
+}
+
+impl From<OrderingError> for RunError {
+    fn from(error: OrderingError) -> Self {
+        Self::Ordering(error)
+    }
+}
+
+impl From<AggregateError> for RunError {
+    fn from(error: AggregateError) -> Self {
+        Self::Operator(error)
+    }
+}
+
+pub(crate) struct Types;
+impl PipelineTypes for Types {
+    type Batch = Batch;
+    type Error = RunError;
+    type Context = ();
+
+    fn protocol_error(message: &str) -> Option<RunError> {
+        Some(RunError::ProtocolViolation(message.to_owned()))
+    }
+}
 
 pub(crate) enum Step {
     /// The run needs the next scan page, or the end of the scan.
