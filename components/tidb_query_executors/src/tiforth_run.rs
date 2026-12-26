@@ -15,7 +15,7 @@ use tiforth_operator::{
 };
 use tiforth_pipeline::push::{Breaker, PushError, PushRun, Turn};
 
-use crate::tiforth_budget::Budget;
+use crate::{tiforth_budget::Budget, tiforth_resolved::expression_failure};
 
 pub(crate) fn diagnostic(error: impl std::fmt::Display) -> Error {
     other_err!("TiForth blocking executor: {}", error)
@@ -156,12 +156,9 @@ impl Run {
 /// The coprocessor error of a run that failed. The condition or the host
 /// error behind it, if there is one, takes its place.
 pub(crate) fn failure(error: RunError) -> Error {
-    let expression = |error| {
-        crate::tiforth_projection::diagnostic(crate::tiforth_resolved::projection_failure(error))
-    };
     match error {
-        RunError::Stream(error) => expression(error),
-        RunError::Expression(error) => expression(error.into()),
+        RunError::Stream(error) => expression_failure(error),
+        RunError::Expression(error) => expression_failure(error.into()),
         RunError::Deadline(error) => error.into(),
         RunError::Ordering(error) => other_err!("TiForth TopN: {}", error),
         // Go's text and code: the client reads an out of range SUM_INT.

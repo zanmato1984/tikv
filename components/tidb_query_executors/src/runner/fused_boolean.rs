@@ -197,16 +197,10 @@ fn a_boolean_slot_is_cast_only_where_a_call_reads_it() {
 }
 
 #[test]
-fn an_unsigned_read_of_a_boolean_slot_stays_native() {
-    // The cast keeps the read's declaration, BIGINT UNSIGNED, and TiForth's
-    // `CastIntAsInt` binds only a signed result, so host binding refuses it
-    // (`compatible_result`): the fragment ends at the lower Projection, whose
-    // root writes the BOOLEAN as 0/1, and the reading Projection runs native.
-    // Listed as a native fallback in #refine:#195; once the catalog selects
-    // the unsigned int-to-int cast, flip this to assert that both stages
-    // open in TiForth.
-    // TiDB types comparison and logic results as signed BIGINT, so a plan
-    // rarely reads one as unsigned.
+fn an_unsigned_read_of_a_boolean_slot_is_cast_to_unsigned() {
+    // The cast keeps the read's declaration, BIGINT UNSIGNED. TiDB types
+    // comparison and logic results as signed BIGINT, so a plan rarely reads
+    // one as unsigned.
     let (_, scan, lower) = negated();
     let signed = vec![field(FieldTypeTp::LongLong, 1, 0)];
     let mut unsigned = column(0, &signed);
@@ -227,12 +221,22 @@ fn an_unsigned_read_of_a_boolean_slot_stays_native() {
         panic!("two Projections")
     };
     let (lower, upper) = (lower.trace.lock().unwrap(), upper.trace.lock().unwrap());
-    assert!(upper.catalog_decline.is_some(), "{upper:?}");
+    assert_eq!(upper.catalog_decline, None);
     assert_eq!(lower.opens, ["projection"], "{lower:?}");
-    assert!(upper.opens.is_empty(), "{upper:?}");
-    assert_eq!((lower.native, upper.native), (0, 1));
-    let mut calls = upper.resolved_arguments.iter().map(|(call, _)| *call);
-    assert!(calls.all(|call| call != ScalarFuncSig::LtInt), "{upper:?}");
+    assert_eq!(upper.opens, ["projection"], "{upper:?}");
+    assert_eq!((lower.native, upper.native), (0, 0));
+    let (calls, casts) = split_casts(&upper.resolved_arguments);
+    assert_eq!(
+        casts,
+        vec![(ScalarFuncSig::CastIntAsInt, vec!["Boolean".to_owned()])]
+    );
+    assert_eq!(
+        calls,
+        vec![(
+            ScalarFuncSig::LtInt,
+            vec!["UInt64".to_owned(), "UInt64".to_owned()]
+        )]
+    );
 }
 
 #[test]

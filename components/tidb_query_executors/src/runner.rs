@@ -419,25 +419,20 @@ fn build_executor_tree<S: Storage + 'static, F: KvFormat>(
 
         use crate::tiforth_resolved::{needs_time_zone, request_zone, settings_in_zone};
         // Validate flags even if the zone will prevent binding. Only a plan
-        // that cannot observe the time zone can use the default below.
+        // that cannot observe the time zone keeps UTC, and only for a zone
+        // TiForth does not have.
         let mut settings = settings_in_zone(&config, CivilTimeZone::UTC)
             .map_err(|reason| tidb_query_common::error::EvaluateError::Other(reason.to_string()))?;
-        if executor_descriptors.iter().any(needs_time_zone) {
-            match request_zone(&config, dag_zone) {
-                Ok(zone) => {
-                    settings.time_zone = zone;
-                    Some(settings)
-                }
-                Err(decline) => {
-                    return Err(tidb_query_common::error::EvaluateError::Other(
-                        decline.to_string(),
-                    )
-                    .into());
-                }
+        match request_zone(&config, dag_zone) {
+            Ok(zone) => settings.time_zone = zone,
+            Err(decline) if executor_descriptors.iter().any(needs_time_zone) => {
+                return Err(
+                    tidb_query_common::error::EvaluateError::Other(decline.to_string()).into(),
+                );
             }
-        } else {
-            Some(settings)
+            Err(_) => {}
         }
+        Some(settings)
     } else {
         None
     };

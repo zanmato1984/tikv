@@ -7,6 +7,7 @@ use std::{
 };
 
 use arrow_schema::ArrowError;
+use tidb_query_common::error::{Error, EvaluateError};
 use tidb_query_datatype::expr::EvalConfig;
 use tiforth_functions::{
     cast::CivilTimeZone,
@@ -14,42 +15,21 @@ use tiforth_functions::{
     statement::{StatementContext, StatementInstant, StatementSettings},
 };
 use tiforth_host_binding::{
-    ConstantKind, Decline, HostBinding, NodeKind, ScalarSig, WireDagSettings,
-    settings_from_dag_in_zone,
+    ConstantKind, Decline, HostBinding, NodeKind, ScalarSig, WireDagSettings, settings_from_dag,
 };
 use tiforth_operator::expression_program::ProgramError;
 use tipb::{Expr, ExprType};
 
-/// Calls whose failures TiKV cannot render (#refine:#76, #refine:#88).
-/// JSON_UNQUOTE reports 3140 through `render`, which does not know it, and
-/// returns `InvalidJsonUnicode` for a lone surrogate escape; both reached the
-/// client as a TiForth kernel error instead of a JSON error. Decline until
-/// both are rendered.
-fn unrenderable(sig: ScalarSig) -> Option<&'static str> {
-    match sig {
-        ScalarSig::JSON_UNQUOTE_SIG => Some("JsonUnquoteSig"),
-        _ => None,
-    }
-}
+use crate::tiforth_projection::diagnostic;
+
+/// MySQL's ER_UNKNOWN_ERROR, the code of a Go error that has none.
+const ERR_UNKNOWN: i32 = 1105;
 
 /// TiKV's process-wide binding: the standard catalog and the declarations
 /// TiKV's data path carries.
 pub(crate) fn host_binding() -> &'static HostBinding {
     static BINDING: OnceLock<HostBinding> = OnceLock::new();
     BINDING.get_or_init(|| HostBinding::new(crate::tiforth_field::TIKV_CARRIERS))
-}
-
-/// The first call under `expr`, operands first, whose failures TiKV cannot
-/// render ([`unrenderable`]). It is checked before the shared tree walk binds
-/// the expression.
-pub(crate) fn unrenderable_call(expr: &Expr) -> Option<&'static str> {
-    if let Some(found) = expr.get_children().iter().find_map(unrenderable_call) {
-        return Some(found);
-    }
-    if expr.get_tp() != ExprType::ScalarFunc {
-        return None;
-    }
-    unrenderable(scalar_sig(expr))
 }
 
 fn scalar_sig(expr: &Expr) -> ScalarSig {
@@ -104,29 +84,28 @@ pub(crate) fn request_zone(
     }
 }
 
-/// The request's statement settings in a zone `request_zone` resolved. The
-/// clock is TiKV's own, read once: a request carries none, and Go reads the
-/// node's clock where a value needs the current date (`Duration.ConvertToYear`,
-/// pkg/types/time.go).
+/// The request's statement settings in a zone `request_zone` resolved. This
+/// reads the node's clock, which NOW() returns: a request carries none and
+/// makes its settings once.
 pub(crate) fn settings_in_zone(
     config: &EvalConfig,
     zone: CivilTimeZone,
 ) -> Result<StatementSettings, Decline> {
-    let dag = WireDagSettings {
-        flags: config.request_flags,
-        sql_mode: config.request_sql_mode,
-        time_zone_name: "",
-        time_zone_offset: 0,
-        local_time_zone: None,
-        div_precision_increment: Some(u32::from(config.div_precision_increment)),
-        max_allowed_packet: config.max_allowed_packet,
-    };
-    let mut settings = settings_from_dag_in_zone(&dag, zone)?;
-    settings.now = SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
-        .and_then(|now| StatementInstant::from_unix(now.as_secs() as i64, now.subsec_nanos()));
-    Ok(settings)
+        .and_then(|now| {
+            StatementInstant::from_unix(i64::try_from(now.as_secs()).ok()?, now.subsec_nanos())
+        })
+        .ok_or(Decline::Statement("request clock"))?;
+    settings_from_dag(&WireDagSettings {
+        flags: config.request_flags,
+        sql_mode: config.request_sql_mode,
+        div_precision_increment: Some(u32::from(config.div_precision_increment)),
+        max_allowed_packet: config.max_allowed_packet,
+        time_zone: zone,
+        now,
+    })
 }
 
 /// The request's statement settings and, once a binder first needs it, the
@@ -222,7 +201,7 @@ pub(crate) fn record_decline(id: &str, decline: &Decline) {
     record_reason(id, || decline_message(decline));
 }
 
-pub(crate) fn record_reason(_id: &str, _message: impl FnOnce() -> String) {
+fn record_reason(_id: &str, _message: impl FnOnce() -> String) {
     #[cfg(feature = "testexport")]
     if let Some(observer) = crate::tiforth_projection_test::lookup(_id) {
         observer.lock().unwrap().catalog_decline = Some(_message());
@@ -238,39 +217,57 @@ fn decline_message(decline: &Decline) -> String {
     }
 }
 
-/// Both Projection adapters expose a compute diagnostic for a failed
-/// expression. Preserve its text at the TiKV boundary (including quota
-/// refusals) without treating a native or Arrow failure as a program error.
-pub(crate) fn projection_failure(error: ArrowError) -> ArrowError {
+/// The request's error for an expression that failed: Go's text for an error
+/// a row raised without a MySQL code, and a diagnostic otherwise (quota
+/// refusals included). A native or Arrow failure keeps its own text.
+pub(crate) fn expression_failure(error: ArrowError) -> Error {
     let ArrowError::ExternalError(cause) = &error else {
-        return error;
+        return diagnostic(error);
     };
-    match cause.downcast_ref::<ProgramError>() {
-        Some(ProgramError::MissingInput) => {
-            ArrowError::ComputeError("projection needs input".into())
+    let Some(program) = cause.downcast_ref::<ProgramError>() else {
+        return diagnostic(error);
+    };
+    match (program, program.client_text()) {
+        (_, Some(msg)) => EvaluateError::Custom {
+            code: ERR_UNKNOWN,
+            msg,
         }
-        Some(program) => ArrowError::ComputeError(format!("expression projection: {program:?}")),
-        None => error,
+        .into(),
+        (ProgramError::MissingInput, None) => diagnostic("projection needs input"),
+        (program, None) => diagnostic(format!("expression projection: {program:?}")),
     }
 }
 
 #[test]
-fn projection_quota_denial_keeps_its_diagnostic_without_relabeling_native_errors() {
-    use tidb_query_common::error::{Error, EvaluateError};
+fn an_expression_failure_keeps_its_diagnostic() {
+    use tidb_query_common::error::ErrorInner;
     use tiforth_expression::ExecutionError;
+    use tiforth_functions::scalar::KernelError;
     use tiforth_memory::MemoryError;
 
-    let denial = ProgramError::Execution(ExecutionError::Memory(MemoryError::Denied));
+    let shown = |error: ArrowError| {
+        let ErrorInner::Evaluate(error) = *expression_failure(error).0 else {
+            panic!("expected an evaluation error");
+        };
+        (error.code(), error.to_string())
+    };
+    let program = |error| shown(ProgramError::Execution(error).into());
+    let (code, text) = program(ExecutionError::Memory(MemoryError::Denied));
+    assert_eq!(code, 10000);
+    assert!(
+        text.ends_with("expression projection: Execution(Memory(Denied))"),
+        "{text}"
+    );
     assert_eq!(
-        projection_failure(denial.into()).to_string(),
-        "Compute error: expression projection: Execution(Memory(Denied))"
+        program(ExecutionError::Kernel(KernelError::InvalidJsonUnicode {
+            active: 0,
+            escape: *b"d800",
+        })),
+        (1105, "Invalid unicode: d800".to_owned())
     );
     let native = Error::from(EvaluateError::DeadlineExceeded);
-    let other = projection_failure(ArrowError::ExternalError(Box::new(native)));
-    let ArrowError::ExternalError(cause) = other else {
-        panic!("expected the native error");
-    };
-    assert!(cause.is::<Error>());
+    let (_, text) = shown(ArrowError::ExternalError(Box::new(native)));
+    assert!(!text.contains("expression projection"), "{text}");
 }
 
 #[cfg(test)]
@@ -422,6 +419,20 @@ mod tiforth_time_zone {
                 CivilTimeZone::Local
             );
         }
+    }
+
+    #[test]
+    fn the_clock_is_the_nodes_when_a_request_makes_its_settings() {
+        let node = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        };
+        let before = node();
+        let now = statement_settings(&EvalConfig::default()).unwrap().now;
+        let read = now.unix_seconds() as u128 * 1_000_000_000 + u128::from(now.subsec_nanos());
+        assert!((before..=node()).contains(&read));
     }
 
     #[test]

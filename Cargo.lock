@@ -8567,7 +8567,6 @@ dependencies = [
  "tidb_query_common",
  "tidb_query_datatype",
  "tidb_query_expr",
- "tiforth-collation",
  "tiforth-expression",
  "tiforth-functions",
  "tiforth-host-binding",

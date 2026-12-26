@@ -19,7 +19,6 @@ broken-pipeline-schedule = { git = "https://github.com/zanmato1984/broken-pipeli
 tiforth-operator = { path = "../../../tiforth/crates/tiforth-operator" }
 tiforth-functions = { path = "../../../tiforth/crates/tiforth-functions" }
 tiforth-pipeline = { path = "../../../tiforth/crates/tiforth-pipeline" }
-tiforth-collation = { path = "../../../tiforth/crates/tiforth-collation" }
 tiforth-expression = { path = "../../../tiforth/crates/tiforth-expression" }
 tiforth-types = { path = "../../../tiforth/crates/tiforth-types" }
 tiforth-memory = { path = "../../../tiforth/crates/tiforth-memory" }
