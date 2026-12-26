@@ -19,18 +19,23 @@ use arrow_array::{
 };
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer, i256};
 use arrow_schema::DataType;
+use codec::number::NumberCodec;
 use tidb_query_common::{Result, error::Error};
 use tidb_query_datatype::{
     FieldTypeAccessor, FieldTypeTp,
     codec::{
         self as datatype_codec,
         data_type::Real,
+        datum::JSON_FLAG,
         datum_codec::{
             DatumPayloadDecoder, decode_bytes_datum, decode_date_time_datum, decode_decimal_datum,
             decode_duration_datum, decode_int_datum, decode_json_datum, decode_real_datum,
             decode_vector_float32_datum,
         },
-        mysql::{Decimal, Duration, JsonDecoder, VectorFloat32Decoder, VectorFloat32Encoder},
+        mysql::{
+            Decimal, Duration, VectorFloat32Decoder, VectorFloat32Encoder,
+            json::{JsonRef, JsonType},
+        },
     },
     expr::EvalContext,
 };
@@ -45,7 +50,7 @@ use super::{
 
 /// A decoded column, before the page is split into Arrow pages.
 pub(super) enum Pending {
-    /// Covers at least the published rows; each Arrow page is a slice.
+    /// Each Arrow page is a slice.
     Fixed(ArrayRef),
     /// Built per Arrow page, whose offsets must fit i32.
     Var(VarColumn),
@@ -93,8 +98,7 @@ fn unstaged(native: &FieldType) -> Error {
 }
 
 /// Decode `limit` staged rows of a column, of which row k is the staged row
-/// `at(k)`. A decode error at row k is returned beside the column, which then
-/// holds valid rows before k. `Err` is an admission refusal.
+/// `at(k)`.
 pub(super) fn column(
     decoder: &Decoder,
     native: &FieldType,
@@ -103,29 +107,27 @@ pub(super) fn column(
     at: impl Fn(usize) -> usize,
     ctx: &mut EvalContext,
     memory: &HostMemory,
-) -> Result<(Pending, Option<(usize, Error)>)> {
-    match &decoder.kind {
+) -> Result<Pending> {
+    Ok(match &decoder.kind {
         Kind::Int { storage, range } => tiforth_types::with_integer_storage!(*storage, T => {
-            ints::<T>(native, staged, limit, at, *range, memory)
+            ints::<T>(native, staged, limit, at, *range, memory)?
         }),
         Kind::F32 => {
-            let fixed = fixed::<f32>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
+            let (values, nulls) = fixed::<f32>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
                 Ok(real(native, staged.source(at(row)))?.map(|value| value.into_inner() as f32))
             })?;
-            let array = Float32Array::new(fixed.values, fixed.nulls);
-            Ok((Pending::Fixed(Arc::new(array)), fixed.failed))
+            Pending::Fixed(Arc::new(Float32Array::new(values, nulls)))
         }
         Kind::F64 => {
-            let fixed = fixed::<f64>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
+            let (values, nulls) = fixed::<f64>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
                 Ok(real(native, staged.source(at(row)))?.map(Real::into_inner))
             })?;
-            let array = Float64Array::new(fixed.values, fixed.nulls);
-            Ok((Pending::Fixed(Arc::new(array)), fixed.failed))
+            Pending::Fixed(Arc::new(Float64Array::new(values, nulls)))
         }
-        Kind::Words => words(native, staged, limit, at, memory),
+        Kind::Words => words(native, staged, limit, at, memory)?,
         Kind::Decimal128 { precision, scale } => {
             let (precision, scale) = (*precision, *scale);
-            let fixed = fixed::<i128>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
+            let (values, nulls) = fixed::<i128>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
                 let Some(value) = decimal(native, staged.source(at(row)))? else {
                     return Ok(None);
                 };
@@ -133,14 +135,14 @@ pub(super) fn column(
                     crate::tiforth_projection::coefficient(&value, precision, scale as u8)?;
                 coefficient.to_i128().map(Some).ok_or_else(decimal_error)
             })?;
-            let array = PrimitiveArray::<Decimal128Type>::new(fixed.values, fixed.nulls)
+            let array = PrimitiveArray::<Decimal128Type>::new(values, nulls)
                 .with_precision_and_scale(precision, scale)
                 .map_err(scan_diagnostic)?;
-            Ok((Pending::Fixed(Arc::new(array)), fixed.failed))
+            Pending::Fixed(Arc::new(array))
         }
         Kind::Decimal256 { precision, scale } => {
             let (precision, scale) = (*precision, *scale);
-            let fixed = fixed::<i256>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
+            let (values, nulls) = fixed::<i256>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
                 let Some(value) = decimal(native, staged.source(at(row)))? else {
                     return Ok(None);
                 };
@@ -150,16 +152,16 @@ pub(super) fn column(
                     scale as u8,
                 )?))
             })?;
-            let array = PrimitiveArray::<Decimal256Type>::new(fixed.values, fixed.nulls)
+            let array = PrimitiveArray::<Decimal256Type>::new(values, nulls)
                 .with_precision_and_scale(precision, scale)
                 .map_err(scan_diagnostic)?;
-            Ok((Pending::Fixed(Arc::new(array)), fixed.failed))
+            Pending::Fixed(Arc::new(array))
         }
         Kind::Civil { fields } => {
             let mut status = ScalarLayout::<u8>::try_new(limit, 0)
                 .and_then(|layout| layout.try_allocate(memory, CIVIL_STATUS))
                 .map_err(memory_error)?;
-            let fixed = fixed::<u64>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
+            let (values, nulls) = fixed::<u64>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
                 let time = match staged.source(at(row)) {
                     Source::Word(word) => {
                         // Native writes UINT_FLAG and the packed word, then
@@ -181,16 +183,16 @@ pub(super) fn column(
             let array = StructArray::new(
                 fields.clone(),
                 vec![
-                    Arc::new(UInt64Array::new(fixed.values, None)) as ArrayRef,
+                    Arc::new(UInt64Array::new(values, None)) as ArrayRef,
                     Arc::new(UInt8Array::new(status.freeze(), None)),
                 ],
-                fixed.nulls,
+                nulls,
             );
-            Ok((Pending::Fixed(Arc::new(array)), fixed.failed))
+            Pending::Fixed(Arc::new(array))
         }
         Kind::Duration => {
             let fsp = native.as_accessor().decimal() as i8;
-            let fixed = fixed::<i64>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
+            let (values, nulls) = fixed::<i64>(limit, FIXED_VALUES, VALIDITY, memory, |row| {
                 let duration = match staged.source(at(row)) {
                     Source::Word(nanos) => {
                         // Native writes DURATION_FLAG and the nanoseconds,
@@ -208,34 +210,19 @@ pub(super) fn column(
                 };
                 Ok(duration.map(|duration| duration.to_nanos()))
             })?;
-            let array = DurationNanosecondArray::new(fixed.values, fixed.nulls);
-            Ok((Pending::Fixed(Arc::new(array)), fixed.failed))
+            Pending::Fixed(Arc::new(DurationNanosecondArray::new(values, nulls)))
         }
-        Kind::Bytes => Ok(variable(
-            VarKind::Bytes,
-            DataType::Binary,
-            native,
-            staged,
-            limit,
-            at,
-        )),
-        Kind::Json => Ok(variable(
-            VarKind::Json,
-            DataType::Binary,
-            native,
-            staged,
-            limit,
-            at,
-        )),
-        Kind::Vector { item } => Ok(variable(
+        Kind::Bytes => variable(VarKind::Bytes, DataType::Binary, native, staged, limit, at)?,
+        Kind::Json => variable(VarKind::Json, DataType::Binary, native, staged, limit, at)?,
+        Kind::Vector { item } => variable(
             VarKind::Vector,
             DataType::List(item.clone()),
             native,
             staged,
             limit,
             at,
-        )),
-    }
+        )?,
+    })
 }
 
 fn scan_diagnostic(error: impl std::fmt::Display) -> Error {
@@ -248,15 +235,8 @@ fn decimal_error() -> Error {
     )
 }
 
-/// The rows of a fixed-width column.
-struct Fixed<T: arrow_buffer::ArrowNativeType> {
-    values: ScalarBuffer<T>,
-    nulls: Option<NullBuffer>,
-    failed: Option<(usize, Error)>,
-}
-
 /// Marks rows `0..valid` valid in a fresh bitmap.
-pub(super) fn set_prefix(bitmap: &mut [u8], valid: usize) {
+pub(crate) fn set_prefix(bitmap: &mut [u8], valid: usize) {
     let (prefix, tail) = bitmap.split_at_mut(valid / 8);
     prefix.fill(0xff);
     if !valid.is_multiple_of(8) {
@@ -264,48 +244,51 @@ pub(super) fn set_prefix(bitmap: &mut [u8], valid: usize) {
     }
 }
 
-/// Decode `limit` rows into one admitted buffer of `T`. The validity bitmap
-/// is admitted at the first NULL. A stored NULL under a NOT NULL declaration
-/// keeps its bit; the stage that reads it relaxes its field.
+/// Run `store` on each of `limit` rows. It writes the row's value and returns
+/// false for a NULL. The validity bitmap is admitted at the first NULL. A
+/// stored NULL under a NOT NULL declaration keeps its bit; the stage that
+/// reads it relaxes its field.
+fn store_rows(
+    limit: usize,
+    valid_site: SiteId,
+    memory: &HostMemory,
+    mut store: impl FnMut(usize) -> Result<bool>,
+) -> Result<Option<NullBuffer>> {
+    let mut validity: Option<AdmittedBitmap> = None;
+    for row in 0..limit {
+        if store(row)? {
+            if let Some(map) = &mut validity {
+                map.as_mut_bytes()[row / 8] |= 1 << (row % 8);
+            }
+        } else if validity.is_none() {
+            let map = BitmapLayout::try_new(limit, 0)
+                .and_then(|layout| layout.try_allocate(memory, valid_site))
+                .map_err(memory_error)?;
+            set_prefix(validity.insert(map).as_mut_bytes(), row);
+        }
+    }
+    Ok(validity.map(|map| NullBuffer::new(map.freeze())))
+}
+
+/// Decode `limit` rows into one admitted buffer of `T`.
 fn fixed<T: arrow_buffer::ArrowNativeType>(
     limit: usize,
     site: SiteId,
     valid_site: SiteId,
     memory: &HostMemory,
     mut value: impl FnMut(usize) -> Result<Option<T>>,
-) -> Result<Fixed<T>> {
+) -> Result<(ScalarBuffer<T>, Option<NullBuffer>)> {
     let mut values = ScalarLayout::<T>::try_new(limit, 0)
         .and_then(|layout| layout.try_allocate(memory, site))
         .map_err(memory_error)?;
-    let mut validity: Option<AdmittedBitmap> = None;
-    let mut failed = None;
-    for row in 0..limit {
-        match value(row) {
-            Ok(Some(value)) => {
-                values.as_mut_slice()[row] = value;
-                if let Some(map) = &mut validity {
-                    map.as_mut_bytes()[row / 8] |= 1 << (row % 8);
-                }
-            }
-            Ok(None) => {
-                if validity.is_none() {
-                    let map = BitmapLayout::try_new(limit, 0)
-                        .and_then(|layout| layout.try_allocate(memory, valid_site))
-                        .map_err(memory_error)?;
-                    set_prefix(validity.insert(map).as_mut_bytes(), row);
-                }
-            }
-            Err(error) => {
-                failed = Some((row, error));
-                break;
-            }
+    let nulls = store_rows(limit, valid_site, memory, |row| {
+        let value = value(row)?;
+        if let Some(value) = value {
+            values.as_mut_slice()[row] = value;
         }
-    }
-    Ok(Fixed {
-        values: values.freeze(),
-        nulls: validity.map(|map| NullBuffer::new(map.freeze())),
-        failed,
-    })
+        Ok(value.is_some())
+    })?;
+    Ok((values.freeze(), nulls))
 }
 
 fn ints<T: IntegerWord>(
@@ -315,12 +298,12 @@ fn ints<T: IntegerWord>(
     at: impl Fn(usize) -> usize,
     range: Option<IntRange>,
     memory: &HostMemory,
-) -> Result<(Pending, Option<(usize, Error)>)> {
-    let fixed = fixed::<T::Native>(limit, INT_VALUES, INT_VALIDITY, memory, |row| {
+) -> Result<Pending> {
+    let (values, nulls) = fixed::<T::Native>(limit, INT_VALUES, INT_VALIDITY, memory, |row| {
         let word = match staged.source(at(row)) {
             // `write_v2_as_datum` and `decode_int_datum` in one step: the
             // word, sign-extended or reinterpreted as the declaration's
-            // signedness reads its payload (`decode_v2_int_word`).
+            // signedness reads its payload.
             Source::Word(word) => Some(word),
             Source::Datum(datum) => decode_int_datum(datum)?,
             Source::Null => None,
@@ -333,8 +316,8 @@ fn ints<T: IntegerWord>(
             (word, _) => Ok(word.map(T::store)),
         }
     })?;
-    let array = PrimitiveArray::<T>::new(fixed.values, fixed.nulls);
-    Ok((Pending::Fixed(Arc::new(array)), fixed.failed))
+    let array = PrimitiveArray::<T>::new(values, nulls);
+    Ok(Pending::Fixed(Arc::new(array)))
 }
 
 fn real(native: &FieldType, source: Source<'_>) -> Result<Option<Real>> {
@@ -375,45 +358,22 @@ fn words(
     limit: usize,
     at: impl Fn(usize) -> usize,
     memory: &HostMemory,
-) -> Result<(Pending, Option<(usize, Error)>)> {
+) -> Result<Pending> {
     const WIDTH: usize = DecimalIntermediate::WIDTH;
     let mut values = ScalarLayout::<u8>::try_new(limit * WIDTH, 0)
         .and_then(|layout| layout.try_allocate(memory, FIXED_VALUES))
         .map_err(memory_error)?;
-    let mut validity: Option<AdmittedBitmap> = None;
-    let mut failed = None;
-    for row in 0..limit {
-        let value = decimal(native, staged.source(at(row))).and_then(|value| {
-            value
-                .map(|value| crate::tiforth_projection::working_decimal(&value))
-                .transpose()
-        });
-        match value {
-            Ok(Some(value)) => {
-                values.as_mut_bytes()[row * WIDTH..(row + 1) * WIDTH]
-                    .copy_from_slice(&value.encode());
-                if let Some(map) = &mut validity {
-                    map.as_mut_bytes()[row / 8] |= 1 << (row % 8);
-                }
-            }
-            Ok(None) => {
-                if validity.is_none() {
-                    let map = BitmapLayout::try_new(limit, 0)
-                        .and_then(|layout| layout.try_allocate(memory, VALIDITY))
-                        .map_err(memory_error)?;
-                    set_prefix(validity.insert(map).as_mut_bytes(), row);
-                }
-            }
-            Err(error) => {
-                failed = Some((row, error));
-                break;
-            }
-        }
-    }
-    let nulls = validity.map(|map| NullBuffer::new(map.freeze()));
+    let nulls = store_rows(limit, VALIDITY, memory, |row| {
+        let Some(value) = decimal(native, staged.source(at(row)))? else {
+            return Ok(false);
+        };
+        let value = crate::tiforth_projection::working_decimal(&value)?;
+        values.as_mut_bytes()[row * WIDTH..(row + 1) * WIDTH].copy_from_slice(&value.encode());
+        Ok(true)
+    })?;
     let array = FixedSizeBinaryArray::try_new(WIDTH as i32, values.freeze().into_inner(), nulls)
         .map_err(scan_diagnostic)?;
-    Ok((Pending::Fixed(Arc::new(array)), failed))
+    Ok(Pending::Fixed(Arc::new(array)))
 }
 
 fn variable(
@@ -423,27 +383,19 @@ fn variable(
     staged: &Staged,
     limit: usize,
     at: impl Fn(usize) -> usize,
-) -> (Pending, Option<(usize, Error)>) {
+) -> Result<Pending> {
     let mut cells = Vec::with_capacity(limit);
-    let mut failed = None;
     let mut scratch = Vec::new();
     for row in 0..limit {
         let source = staged.source(at(row));
         let (start, _) = staged.span(at(row));
-        match cell(kind, native, source, start, &mut scratch) {
-            Ok(cell) => cells.push(cell),
-            Err(error) => {
-                failed = Some((row, error));
-                break;
-            }
-        }
+        cells.push(cell(kind, native, source, start, &mut scratch)?);
     }
-    let column = VarColumn {
+    Ok(Pending::Var(VarColumn {
         kind,
         data_type,
         cells,
-    };
-    (Pending::Var(column), failed)
+    }))
 }
 
 fn check_dimension(lanes: usize) -> Result<()> {
@@ -453,6 +405,41 @@ fn check_dimension(lanes: usize) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Take the BinaryJSON value `reader` starts with. `None` when its frame is
+/// broken or cut short; native's `read_json` panics on some of those.
+pub(crate) fn read_json<'a>(reader: &mut &'a [u8]) -> Option<JsonRef<'a>> {
+    let bytes = *reader;
+    let (&code, value) = bytes.split_first()?;
+    let code = JsonType::try_from(code).ok()?;
+    // The bytes that follow a length prefix at `at`.
+    let prefixed = |at: usize| {
+        let (len, prefix) = NumberCodec::try_decode_var_u64(value.get(at..)?).ok()?;
+        usize::try_from(len).ok()?.checked_add(at + prefix)
+    };
+    let len = match code {
+        // An element count, then the size of the whole value.
+        JsonType::Object | JsonType::Array => NumberCodec::decode_u32_le(value.get(4..8)?) as usize,
+        JsonType::String => prefixed(0)?,
+        // The MySQL type comes before the length.
+        JsonType::Opaque => prefixed(1)?,
+        JsonType::Literal => 1,
+        JsonType::I64
+        | JsonType::U64
+        | JsonType::Double
+        | JsonType::Date
+        | JsonType::Datetime
+        | JsonType::Timestamp => 8,
+        JsonType::Time => 12,
+    };
+    let body = value.get(..len)?;
+    *reader = &value[len..];
+    Some(JsonRef::new(code, body))
+}
+
+fn broken_json() -> datatype_codec::Error {
+    datatype_codec::Error::InvalidDataType("Failed to decode datum payload as json".to_owned())
 }
 
 /// Where the bytes of one variable-width cell are. `start` is the cell's
@@ -481,29 +468,26 @@ fn cell(
         // bytes after the frame are not part of it.
         (VarKind::Json, Source::V2(payload)) => {
             let mut reader = payload;
-            let (code, len) = reader
-                .read_json_ref()
-                .map(|json| (json.get_type() as u8, json.value().len()))
-                .map_err(|_| {
-                    datatype_codec::Error::InvalidDataType(
-                        "Failed to decode datum payload as json".to_owned(),
-                    )
-                })?;
+            let json = read_json(&mut reader).ok_or_else(broken_json)?;
             VarCell::Staged {
-                code: Some(code),
+                code: Some(json.get_type() as u8),
                 start: start + 1,
-                end: start + 1 + len,
+                end: start + 1 + json.value().len(),
             }
         }
-        (VarKind::Json, Source::Datum(datum)) => match decode_json_datum(datum)? {
-            Some(json) => {
-                let json = json.as_ref();
+        (VarKind::Json, Source::Datum(datum)) => match datum.split_first() {
+            Some((&JSON_FLAG, mut payload)) => {
+                let json = read_json(&mut payload).ok_or_else(broken_json)?;
                 let mut cell = Vec::with_capacity(1 + json.value().len());
                 cell.push(json.get_type() as u8);
                 cell.extend_from_slice(json.value());
                 VarCell::Owned(cell)
             }
-            None => VarCell::Null,
+            // NULL, or the error of a datum of another type.
+            _ => {
+                decode_json_datum(datum)?;
+                VarCell::Null
+            }
         },
         // A u32 lane count, then the lanes.
         (VarKind::Vector, Source::V2(payload)) => {

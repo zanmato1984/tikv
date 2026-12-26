@@ -195,7 +195,6 @@ fn tiforth_sql_storage_requests() {
             for (arm, enabled) in [("off", false), ("on", true)] {
                 let config = Config {
                     end_point_enable_tiforth: enabled,
-                    end_point_tiforth_task_count: tiforth_test_task_count(),
                     ..Config::default()
                 };
                 let endpoint = Endpoint::<RocksEngine>::new(
@@ -278,9 +277,7 @@ fn stage_observations(
                 .filter_map(|(_, level, _, _, message, _)| (level == "Warning").then_some(message))
                 .collect::<Vec<_>>(),
             "selection_fragments":trace.selection_fragments, "pipe_inputs":trace.pipe_inputs,
-            "continuations":trace.continuations, "resumes":trace.resumes,
-            "core_rejection":trace.core_rejection.as_ref()
-                .map(|(code,state,text)| json!({"code":code,"sqlstate":state,"message":text})),
+            "continuations":trace.continuations,
         }));
     }
     stages

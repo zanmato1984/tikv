@@ -325,7 +325,6 @@ fn pages(
         TiforthOptions {
             quota: quota.map(Into::into),
             capture,
-            ..TiforthOptions::default()
         },
     )
 }
@@ -382,7 +381,6 @@ fn run_pages(
             TiforthOptions {
                 quota: options.quota.clone(),
                 capture: options.capture.clone(),
-                task_count: options.task_count,
             },
         );
         let outcome = runner.and_then(|mut runner| block_on(runner.handle_request()));

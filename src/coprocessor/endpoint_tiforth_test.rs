@@ -104,7 +104,6 @@ fn tiforth_resolved_calls_through_endpoint() {
             }
             let config = Config {
                 end_point_enable_tiforth: enabled,
-                end_point_tiforth_task_count: tiforth_test_task_count(),
                 ..Config::default()
             };
             let sql = spec["sql_case"].as_str().unwrap_or(id);
@@ -250,17 +249,12 @@ fn tiforth_resolved_calls_through_endpoint() {
             });
             if let Some(witness) = witness {
                 let trace = witness.trace.lock().unwrap();
-                assert_eq!(
-                    trace.count_bind_attempts,
-                    usize::from(enabled),
-                    "{id}/{mode}"
-                );
-                assert_eq!(trace.count_native, usize::from(!enabled), "{id}/{mode}");
+                assert_eq!(trace.native, usize::from(!enabled), "{id}/{mode}");
                 assert_eq!(
                     trace
                         .opens
                         .iter()
-                        .filter(|name| *name == "grouped_count")
+                        .filter(|name| *name == "hash_agg")
                         .count(),
                     usize::from(enabled),
                     "{id}/{mode}"

@@ -59,7 +59,6 @@ fn compare(
         range,
         budget,
         TiforthOptions {
-            task_count: NonZeroUsize::new(2).unwrap(),
             quota: Some(Arc::new(MemoryQuota::new(64 << 20)).into()),
             capture: Some(capture.clone()),
         },
@@ -115,15 +114,13 @@ fn compare(
     pages
 }
 
+/// A request runs on one task here, so the test asks the Builder for two:
+/// both must run the pipes one bind made.
 #[test]
 fn two_tasks_share_the_bound_scan_pipeline() {
     let id = "streaming-table";
     let fields = fields();
-    let entries = table_entries(&fields);
     let keep = call(ScalarFuncSig::LtInt, column(5, &fields), literal(0));
-    let expected = (0..ROWS)
-        .filter(|i| matches!(value(*i, 5), Datum::I64(n) if n < 0))
-        .count() as u64;
     let request = chain(
         id,
         scan(&fields),
@@ -132,34 +129,88 @@ fn two_tasks_share_the_bound_scan_pipeline() {
         HANDLE,
         EncodeType::TypeChunk,
     );
+    let nodes = request.get_executors();
     let selection = observe(id);
-    let projection = observe(&format!("{id}-projection"));
+    let projection = observe(nodes[2].get_executor_id());
     let probe = crate::tiforth_stream::probe::Watch::default();
     selection.trace.lock().unwrap().stream = Some(probe.clone());
-    let pages = compare(
-        id,
-        &request,
-        &entries,
-        table_range(),
-        Budget::default(),
-        expected,
-    );
-    assert_eq!(pages.len(), 1);
-    assert_eq!(pages[0].summaries[0], (4, ROWS as u64));
-    assert_eq!(pages[0].summaries[1..], [(4, expected); 3]);
+
+    let config = Arc::new(EvalConfig::default());
+    let source = build_executors::<_, ApiV1>(
+        nodes[..1].to_vec(),
+        &[],
+        FixtureStorage::from(table_entries(&fields)),
+        StubAccessor::none(),
+        vec![table_range()],
+        config.clone(),
+        false,
+        TiforthOptions::default(),
+    )
+    .unwrap();
+    let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+    let statement = crate::tiforth_resolved::RequestStatement::new(settings);
+    let quota = Arc::new(MemoryQuota::new(64 << 20));
+    let memory = OperatorMemory::from(quota.clone());
+    let two = NonZeroUsize::new(2).unwrap();
+    let mut builder = Builder::new(source.schema(), config, memory.host(), two);
+    let bound = builder
+        .selection(1, id, nodes[1].get_selection(), &statement)
+        .unwrap();
+    assert!(matches!(bound, Binding::Bound(())));
+    let bound = builder
+        .projection(
+            2,
+            nodes[2].get_executor_id(),
+            nodes[2].get_projection(),
+            &statement,
+        )
+        .unwrap();
+    assert!(matches!(bound, Binding::Bound(())));
+    builder.limit(3, "", nodes[3].get_limit().get_limit(), false);
+    let mut stream = builder
+        .finish(source, None, &Routes::new(true, None))
+        .unwrap();
+
+    let mut ctx = EvalContext::default();
+    let mut bytes = Vec::new();
+    // The four pages hold 80, 80, 80 and 60 scanned rows.
+    for last in [false, false, false, true] {
+        let batch = block_on(stream.next_batch(80));
+        assert_eq!(batch.is_drained.unwrap().stop(), last);
+        batch
+            .physical_columns
+            .encode(
+                &batch.logical_rows,
+                &[0, 1],
+                stream.schema(),
+                &mut bytes,
+                &mut ctx,
+            )
+            .unwrap();
+    }
+    let expected: Vec<_> = (0..ROWS)
+        .filter(|&i| matches!(value(i, 5), Datum::I64(n) if n < 0))
+        .flat_map(|i| {
+            let below = handle(i) + 1 < 128;
+            [Datum::I64(handle(i)), Datum::I64(i64::from(below))]
+        })
+        .collect();
+    assert_eq!(prefix_chunks(&[bytes]), expected);
+    drop(stream);
+    assert_eq!(quota.in_use(), 0);
+
     let trace = selection.trace.lock().unwrap();
     let tasks: Vec<_> = trace.input_layouts.iter().map(|(task, _)| *task).collect();
     let observed = probe.lock().unwrap();
-    assert_eq!(
-        projection.trace.lock().unwrap().resolved_calls,
-        [ScalarFuncSig::PlusInt, ScalarFuncSig::LtInt],
-    );
+    let projection = projection.trace.lock().unwrap();
+    let calls = projection.resolved_arguments.iter().map(|(call, _)| *call);
+    assert!(calls.eq([ScalarFuncSig::PlusInt, ScalarFuncSig::LtInt]));
     assert_eq!(trace.selection_fragments.len(), 1);
     assert_eq!(trace.selection_fragments[0].0, 2);
     assert_eq!(
         trace.selection_fragments[0].1,
         ["selection and projection", "limit"],
-        "the table DAG must share one compiled pipeline",
+        "the stages must share one compiled pipeline",
     );
     assert_eq!(tasks, [0, 1, 0, 1]);
     for name in ["selection and projection", "limit"] {
@@ -410,7 +461,6 @@ fn next_batch_delivers_the_rows_before_a_predicate_error() {
             TiforthOptions {
                 quota: Some(quota.clone().into()),
                 capture: Some(capture.clone()),
-                task_count: NonZeroUsize::new(2).unwrap(),
             },
         )
         .unwrap();
@@ -471,7 +521,6 @@ fn limit_can_settle_only_an_error_after_the_rows_it_needs() {
             TiforthOptions {
                 quota: Some(Arc::new(MemoryQuota::new(64 << 20)).into()),
                 capture: Some(capture.clone()),
-                task_count: NonZeroUsize::new(2).unwrap(),
             },
         );
         let routes = capture.take();
@@ -518,7 +567,6 @@ fn an_empty_scan_still_closes_the_open_pipeline() {
         TiforthOptions {
             quota: Some(Arc::new(MemoryQuota::new(64 << 20)).into()),
             capture: Some(capture.clone()),
-            ..Default::default()
         },
     );
     assert_eq!(result.len(), 1);

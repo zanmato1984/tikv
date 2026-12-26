@@ -200,14 +200,14 @@ fn integer_sum_avg_arguments_declare_decimal_65_0_from_the_native_rewrite() {
     let columns = [bigint().build()];
     let config = Arc::new(EvalConfig::default());
     let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
-    let (expressions, _, declared) =
-        descriptor(AggregateKind::Scalar, "", &aggregation, &columns, &settings)
+    let quota = OperatorMemory::from(Arc::new(MemoryQuota::new(1 << 20)));
+    let mut builder = Builder::new(&columns, config.clone(), quota.host(), NonZeroUsize::MIN);
+    let (expressions, _, (declared, _)) =
+        descriptor(AggregateKind::Scalar, "", &aggregation, &builder, &settings)
             .unwrap()
             .into_option()
             .expect("native subtotal declarations");
-    let quota = OperatorMemory::from(Arc::new(MemoryQuota::new(1 << 20)));
     let statement = crate::tiforth_resolved::RequestStatement::new(settings);
-    let mut builder = Builder::new(&columns, config.clone(), quota.host(), NonZeroUsize::MIN);
     let bound = builder
         .bind(&expressions.arguments, &statement, "", Role::Input)
         .unwrap()

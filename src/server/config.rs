@@ -224,11 +224,6 @@ pub struct Config {
     /// Use TiForth for eligible DAG operators by default.
     #[online_config(skip)]
     pub end_point_enable_tiforth: bool,
-    /// Number of TiForth tasks one coprocessor request compiles its
-    /// pipelines with. All tasks are polled inline in the request's own
-    /// future; a paged request always uses one task.
-    #[online_config(skip)]
-    pub end_point_tiforth_task_count: usize,
     #[serde(alias = "snap-max-write-bytes-per-sec")]
     pub snap_io_max_bytes_per_sec: ReadableSize,
     pub snap_max_total_size: ReadableSize,
@@ -363,7 +358,6 @@ impl Default for Config {
             end_point_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
             end_point_tiforth_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
             end_point_enable_tiforth: true,
-            end_point_tiforth_task_count: 1,
             snap_io_max_bytes_per_sec: ReadableSize(DEFAULT_SNAP_MAX_BYTES_PER_SEC),
             snap_max_total_size: ReadableSize(0),
             snap_min_ingest_size: ReadableSize::mb(2),
@@ -441,15 +435,6 @@ impl Config {
             return Err(box_err!(
                 "advertise-status-addr has already been used: {:?}",
                 self.advertise_addr
-            ));
-        }
-        if !(1..=tidb_query_executors::runner::MAX_TIFORTH_TASKS)
-            .contains(&self.end_point_tiforth_task_count)
-        {
-            return Err(box_err!(
-                "end-point-tiforth-task-count must be between 1 and {}, got {}",
-                tidb_query_executors::runner::MAX_TIFORTH_TASKS,
-                self.end_point_tiforth_task_count
             ));
         }
         let non_zero_entries = vec![
@@ -733,23 +718,10 @@ mod tests {
         invalid_cfg.validate().unwrap_err();
 
         assert!(cfg.end_point_enable_tiforth);
-        assert_eq!(cfg.end_point_tiforth_task_count, 1);
         assert_eq!(
             cfg.end_point_tiforth_memory_quota,
             *DEFAULT_ENDPOINT_MEMORY_QUOTA
         );
-        for count in [1, 4, tidb_query_executors::runner::MAX_TIFORTH_TASKS] {
-            let mut valid_cfg = cfg.clone();
-            valid_cfg.end_point_tiforth_task_count = count;
-            valid_cfg.validate().unwrap();
-            assert_eq!(valid_cfg.end_point_tiforth_task_count, count);
-        }
-        for count in [0, tidb_query_executors::runner::MAX_TIFORTH_TASKS + 1] {
-            let mut invalid_cfg = cfg.clone();
-            invalid_cfg.end_point_tiforth_task_count = count;
-            let error = invalid_cfg.validate().unwrap_err().to_string();
-            assert!(error.contains("end-point-tiforth-task-count"), "{error}");
-        }
 
         let mut invalid_cfg = cfg.clone();
         invalid_cfg.grpc_memory_pool_quota = ReadableSize::mb(0);

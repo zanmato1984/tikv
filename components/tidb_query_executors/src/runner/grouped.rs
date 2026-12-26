@@ -82,24 +82,11 @@ fn submit_page(
     keys: Option<u64>,
     enabled: bool,
 ) -> (PageResult, Vec<Value>) {
-    submit_tasks(request, store, range, page, keys, enabled, 4)
-}
-
-fn submit_tasks(
-    request: &DagRequest,
-    store: &FixtureStorage,
-    range: &KeyRange,
-    page: Option<u64>,
-    keys: Option<u64>,
-    enabled: bool,
-    tasks: usize,
-) -> (PageResult, Vec<Value>) {
     let capture = RouteCapture::new("group:1".into(), "dag".into());
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let opts = TiforthOptions {
         quota: enabled.then(|| quota.clone().into()),
         capture: Some(capture.clone()),
-        task_count: NonZeroUsize::new(tasks).unwrap(),
     };
     let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
         request.clone(),
@@ -822,6 +809,61 @@ fn grouping_computed_keys_preserves_native_runs() {
     }
 }
 
+/// Native executors ignore a descriptor's `child`, which Go sets for TiFlash
+/// only, and a Selection without conditions forwards its rows. TiForth does
+/// the same and keeps every stage.
+#[test]
+fn child_descriptors_and_empty_selections_change_nothing() {
+    let fields = [field(FieldTypeTp::LongLong, 20, 0)];
+    let mut filter = selection(vec![]);
+    filter.mut_selection().set_child(scan(&fields));
+    let mut plus = call(PlusInt, column(0, &fields), literal(1));
+    plus.set_field_type(fields[0].clone());
+    let mut next = project(vec![plus]);
+    next.mut_projection().set_child(filter.clone());
+    let mut total =
+        grouped(&fields, &[0], vec![count(column(0, &fields))]).get_executors()[1].clone();
+    total.mut_aggregation().set_child(next.clone());
+    let input: Vec<_> = [1, 1, 2].into_iter().map(|v| vec![Datum::I64(v)]).collect();
+    for (stages, expected, summaries) in [
+        (vec![filter.clone()], json!([[1], [1], [2]]), vec![3, 3]),
+        (
+            vec![next.clone(), filter.clone()],
+            json!([[2], [2], [3]]),
+            vec![3, 3, 3],
+        ),
+        (
+            vec![filter.clone(), next, total, filter],
+            json!([[1, 3], [2, 2]]),
+            vec![3, 3, 3, 2, 2],
+        ),
+    ] {
+        let width = expected[0].as_array().unwrap().len();
+        let executors = std::iter::once(scan(&fields)).chain(stages).collect();
+        let mut req = dag(executors, (0..width as u32).collect());
+        req.set_flags(482);
+        let (store, range) = fixture_storage(&req, &input);
+        for enabled in [false, true] {
+            let (result, routes) = submit_page(&req, &store, &range, None, None, enabled);
+            let (reply, next) = result.unwrap();
+            assert!(next.is_none() && !reply.has_error());
+            let mut rows = decode(&reply, width);
+            rows.sort_by_cached_key(Value::to_string);
+            assert_eq!(json!(rows), expected, "{routes:?}");
+            let produced: Vec<_> = reply
+                .get_execution_summaries()
+                .iter()
+                .map(|s| s.get_num_produced_rows())
+                .collect();
+            assert_eq!(produced, summaries, "{routes:?}");
+            let engine = if enabled { "tiforth" } else { "native" };
+            for route in &routes[1..] {
+                assert_eq!(route["engine"], engine, "{routes:?}");
+            }
+        }
+    }
+}
+
 /// A run can cross a physical range boundary, including on a reverse scan.
 /// The second projected value is the key. Repeating it must preserve both
 /// output positions. A computed nullable argument reuses the value column.
@@ -872,7 +914,6 @@ fn ordered_projection_preserves_runs_across_reverse_ranges() {
                 TiforthOptions {
                     quota: enabled.then(|| quota.clone().into()),
                     capture: Some(capture.clone()),
-                    task_count: NonZeroUsize::new(4).unwrap(),
                 },
             )
             .unwrap();
@@ -1187,27 +1228,25 @@ fn adjacent_sinks_share_one_result_channel_chain() {
         );
         req.set_flags(482);
         let (store, range) = fixture_storage(&req, &rows);
-        for tasks in [1, 4] {
-            let (result, routes) = submit_tasks(&req, &store, &range, None, None, true, tasks);
-            let (reply, next) = result.unwrap();
-            assert!(next.is_none());
-            assert!(!reply.has_error(), "{:?}", reply.get_error());
-            assert_eq!(reply.get_warning_count(), 0);
-            assert_eq!(decode(&reply, width as usize), expected, "{routes:?}");
-            assert_eq!(routes.len(), summaries.len() + 1);
-            let root = format!("dag/{}", summaries.len());
-            for (slot, route) in routes.iter().enumerate().skip(1) {
-                assert_eq!(route["engine"], "tiforth", "{routes:?}");
-                assert_eq!(route["plan_id"], format!("dag/{slot}"));
-                assert_eq!(route.get("folded_into").unwrap_or(&route["plan_id"]), &root);
-            }
-            let counts: Vec<_> = reply
-                .get_execution_summaries()
-                .iter()
-                .skip(1)
-                .map(|s| s.get_num_produced_rows())
-                .collect();
-            assert_eq!(counts, summaries, "{routes:?}");
+        let (result, routes) = submit_page(&req, &store, &range, None, None, true);
+        let (reply, next) = result.unwrap();
+        assert!(next.is_none());
+        assert!(!reply.has_error(), "{:?}", reply.get_error());
+        assert_eq!(reply.get_warning_count(), 0);
+        assert_eq!(decode(&reply, width as usize), expected, "{routes:?}");
+        assert_eq!(routes.len(), summaries.len() + 1);
+        let root = format!("dag/{}", summaries.len());
+        for (slot, route) in routes.iter().enumerate().skip(1) {
+            assert_eq!(route["engine"], "tiforth", "{routes:?}");
+            assert_eq!(route["plan_id"], format!("dag/{slot}"));
+            assert_eq!(route.get("folded_into").unwrap_or(&route["plan_id"]), &root);
         }
+        let counts: Vec<_> = reply
+            .get_execution_summaries()
+            .iter()
+            .skip(1)
+            .map(|s| s.get_num_produced_rows())
+            .collect();
+        assert_eq!(counts, summaries, "{routes:?}");
     }
 }

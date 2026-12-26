@@ -41,7 +41,6 @@ pub(super) fn pull(
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
         quota: enabled.then(|| quota.clone().into()),
-        task_count: crate::runner::harness_task_count(),
         ..TiforthOptions::default()
     };
     let mut runner = try_fixture_ranges(request.clone(), store, ranges, options).unwrap();
@@ -106,7 +105,7 @@ pub(super) fn pull(
                 "message":message,"args_hex":args.iter().map(|a|json_datum(&Datum::Bytes(a.clone()))).collect::<Vec<_>>() })));
         }
         json!({"id":exec.get_executor_id(), "type":format!("{:?}",exec.get_tp()),"native":t.native,"opens":t.opens,
-               "pages":t.pages,"finishes":t.finishes,"source_pages":t.source_pages,"count_key_rows":t.count_key_rows})
+               "pages":t.pages,"finishes":t.finishes,"source_pages":t.source_pages})
     }).collect();
     conditions.sort_unstable_by_key(|(sequence, _)| *sequence);
     let conditions: Vec<_> = conditions

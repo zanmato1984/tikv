@@ -142,7 +142,6 @@ impl<S: Storage, F: KvFormat, D: ArrowSink> BatchTableScanExecutor<S, F, D> {
             primary_column_ids,
             is_column_filled,
             sink,
-            legacy_scratch: Vec::new(),
         };
         let wrapper = ScanExecutor::new(ScanExecutorOptions {
             executor_name: ExecutorName::batch_table_scan,
@@ -183,9 +182,9 @@ impl<S: Storage, F: KvFormat, D: ArrowSink> BatchExecutor for BatchTableScanExec
 
     #[inline]
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
-        let mut result = self.0.next_batch(scan_rows).await;
-        let imp = self.0.imp_mut();
-        crate::tiforth_scan::publish_page(&mut imp.sink, &mut imp.context, &mut result);
+        let result = self.0.next_batch(scan_rows).await;
+        let sink = &mut self.0.imp_mut().sink;
+        sink.publish(result.physical_columns.rows_len());
         result
     }
 
@@ -251,9 +250,6 @@ struct TableScanExecutorImpl<D: ArrowSink = NoSink> {
 
     /// The columns a TiForth chain reads as Arrow (`tiforth_scan`).
     sink: D,
-
-    /// A legacy BIGINT datum rewritten before a claimed column decodes it.
-    legacy_scratch: Vec<u8>,
 }
 
 impl<D: ArrowSink> TableScanExecutorImpl<D> {
@@ -286,34 +282,8 @@ impl<D: ArrowSink> TableScanExecutorImpl<D> {
             if let Some(index) = some_index {
                 let index = *index;
                 if !self.is_column_filled[index] {
-                    let field = &self.schema[index];
-                    let legacy = field.as_accessor().tp()
-                        == tidb_query_datatype::FieldTypeTp::LongLong
-                        && matches!(
-                            val[0],
-                            datum::COMPACT_BYTES_FLAG | datum::BYTES_FLAG | datum::FLOAT_FLAG
-                        );
                     if self.sink.claims(index) {
-                        if legacy {
-                            use row::v2::V1CompatibleEncoder;
-                            let mut scratch = std::mem::take(&mut self.legacy_scratch);
-                            scratch.clear();
-                            let written = scratch.write_legacy_bigint_datum(val, field);
-                            let pushed = match written {
-                                Ok(()) => self.sink.push_datum(index, &scratch),
-                                Err(e) => Err(e.into()),
-                            };
-                            self.legacy_scratch = scratch;
-                            pushed?;
-                        } else {
-                            self.sink.push_datum(index, val)?;
-                        }
-                    } else if legacy {
-                        use row::v2::V1CompatibleEncoder;
-                        columns[index]
-                            .mut_raw()
-                            .begin_concat_extend()
-                            .write_legacy_bigint_datum(val, field)?;
+                        self.sink.push_v1(index, val)?;
                     } else {
                         columns[index].mut_raw().push(val);
                     }
@@ -2069,170 +2039,5 @@ mod tests {
                 ..Default::default()
             },
         ])
-    }
-
-    /// An old v1 row can hold a bytes or float datum in a column that is now
-    /// BIGINT. Go reads it through its row v2 BIGINT word: the first eight
-    /// bytes of the string, little endian, or the bytes of `EncodeFloat`.
-    /// The expected values are Go's: the TiDB 455ad14a wire capture of these
-    /// cells in TiForth tests/host-parity/host-tests/go_sql/
-    /// wire-row-reference.json.gz (bare scans of
-    /// controls/ordered_filtered_bytes and controls/ordered_competing_cells,
-    /// asserted in go_sql/test_wire_reference.py).
-    fn legacy_bigint_scan() -> (Vec<ColumnInfo>, FixtureStorage, Vec<KeyRange>, Vec<i64>) {
-        const TABLE_ID: i64 = 9;
-        let columns_info = vec![
-            {
-                let mut ci = ColumnInfo::default();
-                ci.as_mut_accessor().set_tp(FieldTypeTp::LongLong);
-                ci.set_pk_handle(true);
-                ci.set_column_id(1);
-                ci
-            },
-            {
-                let mut ci = ColumnInfo::default();
-                ci.as_mut_accessor().set_tp(FieldTypeTp::LongLong);
-                ci.set_column_id(2);
-                ci
-            },
-        ];
-        let mut ctx = EvalContext::default();
-        let stored = [
-            (
-                Datum::Bytes(b"not an integer".to_vec()),
-                7575175936672558958,
-            ),
-            (Datum::F64(1.5), 63679),
-            (
-                Datum::Bytes(b"earlier row, later column".to_vec()),
-                2338042660024115557,
-            ),
-        ];
-        let mut kv = vec![];
-        let mut expected = vec![];
-        for (row_id, (datum, go)) in stored.into_iter().enumerate() {
-            let key = table::encode_row_key(TABLE_ID, row_id as i64);
-            let value = table::encode_row(&mut ctx, vec![datum], &[2]).unwrap();
-            kv.push((key, value));
-            expected.push(go);
-        }
-        let mut range = KeyRange::default();
-        range.set_start(table::encode_row_key(TABLE_ID, i64::MIN));
-        range.set_end(table::encode_row_key(TABLE_ID, i64::MAX));
-        (
-            columns_info,
-            FixtureStorage::from(kv),
-            vec![range],
-            expected,
-        )
-    }
-
-    #[test]
-    fn native_reads_a_legacy_bigint_datum_as_go() {
-        let (columns_info, store, ranges, expected) = legacy_bigint_scan();
-        let mut executor = BatchTableScanExecutor::<_, ApiV1>::new(
-            store,
-            Arc::new(EvalConfig::default()),
-            columns_info,
-            ranges,
-            vec![],
-            false,
-            false,
-            vec![],
-        )
-        .unwrap();
-        let mut result = block_on(executor.next_batch(10));
-        assert!(result.is_drained.unwrap().stop());
-        assert_eq!(result.physical_columns.rows_len(), expected.len());
-        let column = &mut result.physical_columns[1];
-        assert!(column.is_raw());
-        column
-            .ensure_all_decoded_for_test(&mut EvalContext::default(), &FieldTypeTp::LongLong.into())
-            .unwrap();
-        let read: Vec<_> = expected.iter().map(|v| Some(*v)).collect();
-        assert_eq!(column.decoded().to_int_vec(), read.as_slice());
-    }
-
-    /// Claims slot 1 and keeps each datum the scan stages for it.
-    #[derive(Default)]
-    struct StagedDatums(Vec<Vec<u8>>);
-
-    impl ArrowSink for StagedDatums {
-        fn claims(&self, slot: usize) -> bool {
-            slot == 1
-        }
-
-        fn begin_page(&mut self, _: usize) {}
-
-        fn push_v2(&mut self, _: usize, _: &[u8]) -> Result<()> {
-            unreachable!("the rows are v1")
-        }
-
-        fn push_datum(&mut self, _: usize, datum: &[u8]) -> Result<()> {
-            self.0.push(datum.to_vec());
-            Ok(())
-        }
-
-        fn push_default(&mut self, _: usize, _: &[u8]) -> Result<()> {
-            unreachable!("no column is missing")
-        }
-
-        fn push_null(&mut self, _: usize) -> Result<()> {
-            unreachable!("no column is NULL")
-        }
-
-        fn push_int(&mut self, _: usize, _: i64) -> Result<()> {
-            unreachable!("the handle is not claimed")
-        }
-
-        fn last_datum(&self, _: usize) -> Option<&[u8]> {
-            None
-        }
-
-        fn restore_last(&mut self, _: usize, _: &[u8]) -> Result<()> {
-            unreachable!("not an index scan")
-        }
-
-        fn fill_placeholders(&self, columns: &mut LazyBatchColumnVec, rows: usize) {
-            columns[1] = tidb_query_datatype::codec::batch::LazyBatchColumn::External(rows);
-        }
-
-        fn publish(
-            &mut self,
-            _: usize,
-            _: &mut EvalContext,
-        ) -> Option<(usize, tidb_query_common::error::Error)> {
-            None
-        }
-    }
-
-    #[test]
-    fn claimed_column_stages_a_legacy_bigint_datum_as_go() {
-        let (columns_info, store, ranges, expected) = legacy_bigint_scan();
-        let mut executor = BatchTableScanExecutor::<_, ApiV1, _>::new_with_sink(
-            store,
-            Arc::new(EvalConfig::default()),
-            columns_info,
-            ranges,
-            vec![],
-            false,
-            false,
-            vec![],
-            StagedDatums::default(),
-        )
-        .unwrap();
-        let result = block_on(executor.next_batch(10));
-        assert!(result.is_drained.unwrap().stop());
-        assert_eq!(result.physical_columns.rows_len(), expected.len());
-        let staged: Vec<_> = executor
-            .0
-            .imp_mut()
-            .sink
-            .0
-            .iter()
-            .map(|d| datum::decode(&mut d.as_slice()).unwrap())
-            .collect();
-        let read: Vec<_> = expected.iter().map(|v| vec![Datum::I64(*v)]).collect();
-        assert_eq!(staged, read);
     }
 }

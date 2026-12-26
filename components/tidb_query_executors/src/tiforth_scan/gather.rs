@@ -17,7 +17,7 @@ use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, TimeUnit};
 use tidb_query_common::Result;
 use tiforth_memory::{BitmapLayout, HostMemory, ScalarLayout, SiteId};
-use tiforth_types::{IntegerStorage, IntegerWord};
+use tiforth_types::IntegerStorage;
 
 use super::memory_error;
 
@@ -32,9 +32,7 @@ fn diagnostic(error: impl std::fmt::Display) -> tidb_query_common::error::Error 
 }
 
 /// Rows `rows` (physical rows of the scan page) of a decoded column whose
-/// Arrow pages start at the given rows, as `data_type`. An integer column
-/// converts to the reader's integer storage (a COUNT key reads its 64-bit
-/// word); any other column must already have the reader's type.
+/// Arrow pages start at the given rows. `data_type` is the column's type.
 pub(crate) fn gather(
     parts: &[(usize, &ArrayRef)],
     rows: &[usize],
@@ -62,21 +60,17 @@ pub(crate) fn gather(
         .collect::<Result<Vec<_>>>()?;
     let arrays: Vec<&dyn Array> = parts.iter().map(|&(_, array)| array.as_ref()).collect();
 
-    if let Some(target) = IntegerStorage::from_data_type(data_type) {
-        let source = IntegerStorage::from_data_type(first.data_type())
-            .ok_or_else(|| diagnostic(format!("{:?} is not an integer", first.data_type())))?;
-        return tiforth_types::with_integer_storage!(source, S => {
-            tiforth_types::with_integer_storage!(target, T => {
-                integers::<S, T>(&arrays, &positions, memory)
-            })
-        });
-    }
     if first.data_type() != data_type {
         return Err(diagnostic(format!(
             "{:?} read as {:?}",
             first.data_type(),
             data_type
         )));
+    }
+    if let Some(storage) = IntegerStorage::from_data_type(data_type) {
+        return tiforth_types::with_integer_storage!(storage, T => {
+            primitives::<T>(&arrays, &positions, memory)
+        });
     }
     match data_type {
         DataType::Float32 => primitives::<Float32Type>(&arrays, &positions, memory),
@@ -155,28 +149,6 @@ fn validity(
         }
     }
     Ok(Some(NullBuffer::new(map.freeze())))
-}
-
-fn integers<S: IntegerWord, T: IntegerWord>(
-    arrays: &[&dyn Array],
-    positions: &[(usize, usize)],
-    memory: &HostMemory,
-) -> Result<ArrayRef> {
-    let sources = arrays
-        .iter()
-        .map(|array| downcast::<PrimitiveArray<S>>(*array))
-        .collect::<Result<Vec<_>>>()?;
-    let mut values = ScalarLayout::<T::Native>::try_new(positions.len(), 0)
-        .and_then(|layout| layout.try_allocate(memory, GATHER))
-        .map_err(memory_error)?;
-    for (dest, &(part, row)) in values.as_mut_slice().iter_mut().zip(positions) {
-        // A NULL slot holds a stored zero; its word is never read.
-        *dest = T::store(S::word(sources[part].values()[row]));
-    }
-    Ok(Arc::new(PrimitiveArray::<T>::new(
-        values.freeze(),
-        validity(arrays, positions, memory)?,
-    )))
 }
 
 /// The values of the gathered rows; a NULL slot keeps what Arrow holds.

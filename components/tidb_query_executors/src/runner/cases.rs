@@ -27,8 +27,7 @@ pub(super) fn trace_detail(t: &Trace) -> Value {
     json!({"selection_fragments": t.selection_fragments, "ordered_inputs": t.ordered_inputs})
 }
 
-// An arithmetic parent over a delegated child: the resolved-expression binder
-// delegates it too (the relational revision kept it native before #52).
+// An arithmetic parent over a delegated child is delegated too.
 fn assert_delegated_computed_parent(pair: &Value, child_operator: &str) {
     let id = &pair["id"];
     let off = &pair["off"];
@@ -44,7 +43,7 @@ fn assert_delegated_computed_parent(pair: &Value, child_operator: &str) {
         assert_eq!(result["route"], parent, "{id}/{mode}: arithmetic parent");
         assert_eq!(
             result["witness"]["bind_attempts"],
-            // The catalog binder declines; the resolved binder binds.
+            // One for the call and one for the stage.
             if enabled { 2 } else { 0 },
             "{id}/{mode}: binds of the arithmetic parent"
         );
@@ -488,7 +487,6 @@ fn physical_bare_scan(
     let parsed = bytes(request.write_to_bytes().unwrap());
     let options = TiforthOptions {
         quota: enabled.then(|| quota.clone().into()),
-        task_count: crate::runner::harness_task_count(),
         ..TiforthOptions::default()
     };
     let mut runner = fixture_runner(request, (store, range.clone()), options);
@@ -867,59 +865,10 @@ fn original_integer_projections() {
     fs::write(path, serde_json::to_vec(&pairs).unwrap()).unwrap();
 }
 
-/// A paged request runs its TiForth pipelines on one task whatever
-/// `server.end-point-tiforth-task-count` says; an unpaged one uses them all.
-#[test]
-fn paged_request_runs_one_task() {
-    let fs = vec![
-        field(FieldTypeTp::LongLong, 20, 0),
-        field(FieldTypeTp::LongLong, 20, 0),
-    ];
-    let rows: Vec<_> = (0..100)
-        .map(|i| vec![Datum::I64(i), Datum::I64(50)])
-        .collect();
-    let quota = Arc::new(MemoryQuota::new(64 << 20));
-    for (paging_size, tasks, survivors) in [(None, 4, 50), (Some(64), 1, 50)] {
-        let id = format!("paged-task-count/{}", paging_size.is_some());
-        let mut filter = selection(vec![call(LtInt, column(0, &fs), column(1, &fs))]);
-        filter.set_executor_id(id.clone());
-        let request = dag(vec![scan(&fs), filter], vec![0]);
-        let watch = observe(&id);
-        let (store, range) = fixture_storage(&request, &rows);
-        let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
-            request,
-            vec![range],
-            store,
-            StubAccessor::none(),
-            Deadline::from_now(Duration::from_secs(300)),
-            1024,
-            false,
-            paging_size,
-            None,
-            None,
-            Arc::new(QuotaLimiter::default()),
-            TiforthOptions {
-                quota: Some(quota.clone().into()),
-                task_count: NonZeroUsize::new(4).unwrap(),
-                ..TiforthOptions::default()
-            },
-        )
-        .unwrap();
-        let (response, _) = block_on(runner.handle_request()).unwrap();
-        let trace = watch.trace.lock().unwrap();
-        let compiled: Vec<_> = trace.selection_fragments.iter().map(|f| f.0).collect();
-        assert_eq!(compiled, [tasks], "{id}");
-        assert_eq!(decode(&response, 1).len(), survivors, "{id}");
-        drop(trace);
-        drop(runner);
-        assert_eq!(quota.in_use(), 0);
-    }
-}
-
 /// Each call of the runner's batch routine reads one source page on the
-/// TiForth route, as natively, at one and at four tasks; so the runner checks
-/// the request deadline before every page and an expired deadline stops the
-/// route with native's error, before it reads another page.
+/// TiForth route, as natively; so the runner checks the request deadline
+/// before every page and an expired deadline stops the route with native's
+/// error, before it reads another page.
 #[test]
 fn deadline_is_checked_before_every_source_page() {
     let fs = vec![
@@ -932,8 +881,8 @@ fn deadline_is_checked_before_every_source_page() {
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     for shape in ["selection", "selection-projection"] {
         let mut reference = None;
-        for (tasks, enabled) in [(1, false), (1, true), (4, true)] {
-            let id = format!("deadline-per-page/{shape}/{tasks}/{enabled}");
+        for enabled in [false, true] {
+            let id = format!("deadline-per-page/{shape}/{enabled}");
             let mut filter = selection(vec![call(LtInt, column(0, &fs), column(1, &fs))]);
             filter.set_executor_id(id.clone());
             let mut nodes = vec![scan(&fs), filter];
@@ -959,7 +908,6 @@ fn deadline_is_checked_before_every_source_page() {
                 Arc::new(QuotaLimiter::default()),
                 TiforthOptions {
                     quota: enabled.then(|| quota.clone().into()),
-                    task_count: NonZeroUsize::new(tasks).unwrap(),
                     ..TiforthOptions::default()
                 },
             )
@@ -1032,13 +980,10 @@ fn projection_imports_only_referenced_columns() {
         .map(|i| (0..4).map(|c| Datum::I64(i * 4 + c)).collect())
         .collect();
     let quota = Arc::new(MemoryQuota::new(64 << 20));
-    let expected = [
-        (vec![(1, 3)], vec![1, 3]),
-        (vec![(0, 1), (2, 3)], vec![0, 1, 2, 3]),
-    ];
     let mut bytes = vec![];
-    for (pairs, read) in expected {
-        let id = format!("projection-referenced/{}", read.len());
+    for pairs in [vec![(1, 3)], vec![(0, 1), (2, 3)]] {
+        let read = pairs.len() * 2;
+        let id = format!("projection-referenced/{read}");
         let exprs = pairs
             .iter()
             .map(|&(a, b)| call(LtInt, column(a, &fs), column(b, &fs)))
@@ -1062,7 +1007,6 @@ fn projection_imports_only_referenced_columns() {
             Arc::new(QuotaLimiter::default()),
             TiforthOptions {
                 quota: Some(quota.clone().into()),
-                task_count: crate::runner::harness_task_count(),
                 ..TiforthOptions::default()
             },
         )
@@ -1083,14 +1027,11 @@ fn projection_imports_only_referenced_columns() {
         assert_eq!(records, 32, "{id}");
         let trace = watch.trace.lock().unwrap();
         assert_eq!(trace.opens, ["projection"], "{id}");
-        // Column `c` of the first row holds `c`.
-        let first_row: Vec<_> = read.iter().map(|&c| Some(c)).collect();
         let (schema, page_rows, page_bytes) = trace.projection_input.clone().expect("first page");
-        assert_eq!(schema.fields().len(), read.len(), "{id}");
+        assert_eq!(schema.fields().len(), read, "{id}");
         assert_eq!(page_rows, 32, "{id}");
         // 32 BIGINT values per imported column, no validity bitmap.
-        assert_eq!(page_bytes, read.len() * 32 * 8, "{id}");
-        assert_eq!(trace.projection_values, first_row, "{id}");
+        assert_eq!(page_bytes, read * 32 * 8, "{id}");
         bytes.push(page_bytes);
         drop(trace);
         drop(runner);

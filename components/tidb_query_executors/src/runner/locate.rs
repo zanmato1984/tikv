@@ -20,19 +20,6 @@ use tipb::{
 };
 
 use super::*;
-use crate::tiforth_projection_test::Trace;
-
-pub(super) fn trace_detail(trace: &Trace) -> Value {
-    // Bound function addresses are process-local. Preserve distinctness and page
-    // coverage without publishing addresses in the report.
-    let calls: Vec<_> = trace
-        .locate_calls
-        .iter()
-        .map(|(name, _, slots, rows)| json!({"signature": name, "slots": slots, "rows": rows}))
-        .collect();
-    json!({"locate_binds": trace.locate_binds, "calls": calls,
-           "distinct_bindings": trace.locate_calls.iter().map(|c|c.1).collect::<std::collections::HashSet<_>>().len()})
-}
 
 fn scan_fields(request: &DagRequest) -> Vec<FieldType> {
     request.get_executors()[0]
@@ -58,7 +45,7 @@ fn bound_call(call: &Expr) -> Value {
             assert!(argument.get_children().is_empty());
             let mut argument_value = match argument.get_tp() {
                 ExprType::ColumnRef => {
-                    json!({"slot": crate::tiforth_bigint::column_offset(argument).unwrap()})
+                    json!({"slot": crate::tiforth_field::column_offset(argument).unwrap()})
                 }
                 ExprType::String | ExprType::Bytes => {
                     json!({"literal_hex": json_datum(&Datum::Bytes(argument.get_val().to_vec()))})
@@ -118,7 +105,7 @@ fn storage_projection(name: &str, wire: &[u8], rows: &Value, selected: bool) -> 
         dag: request,
         input,
         selected,
-        detail: trace_detail,
+        detail: |_| Value::Null,
     }
     .pair();
     assert_eq!(pair["off"]["fields"], json!(encoder));
@@ -236,8 +223,8 @@ fn character_projections() -> Vec<Value> {
     .collect()
 }
 
-fn binary_case(label: &str, input: &Value, dual: bool) -> Case {
-    let mut request = from_wire(if dual {
+fn binary_case(label: &str, input: &Value, overloads: bool) -> Case {
+    let mut request = from_wire(if overloads {
         "locate/tikv-overloads/projection.pb"
     } else {
         "locate/tikv/projection.pb"
@@ -245,7 +232,7 @@ fn binary_case(label: &str, input: &Value, dual: bool) -> Case {
     let fields = scan_fields(&request);
     assert_eq!(fields.len(), 3);
     let reverse = input["reverse_arguments"] == true;
-    if !dual {
+    if !overloads {
         let expr = &mut request.mut_executors()[1].mut_projection().mut_exprs()[0];
         assert_eq!(expr.get_sig(), ScalarFuncSig::Locate2Args);
         assert_eq!(expr.get_children()[0].get_tp(), ExprType::Bytes);
@@ -263,7 +250,7 @@ fn binary_case(label: &str, input: &Value, dual: bool) -> Case {
         dag: request,
         input: input_rows(&input["rows"], &fields),
         selected: true,
-        detail: trace_detail,
+        detail: |_| Value::Null,
     }
 }
 
@@ -275,7 +262,7 @@ pub(super) fn run() -> Vec<Value> {
     .unwrap();
     assert_eq!(boundaries["rows"].as_array().unwrap().len(), 28);
     let mut cases = Vec::new();
-    for (label, input, dual) in [
+    for (label, input, overloads) in [
         ("binary_literal", canonical.clone(), false),
         (
             "binary_null_zero",
@@ -290,7 +277,7 @@ pub(super) fn run() -> Vec<Value> {
         ("binary_overloads", canonical, true),
         ("binary_boundaries", boundaries, true),
     ] {
-        let case = binary_case(label, &input, dual);
+        let case = binary_case(label, &input, overloads);
         let mut result = case.pair();
         if matches!(
             label,
@@ -300,19 +287,6 @@ pub(super) fn run() -> Vec<Value> {
         }
         if label == "binary_boundaries" {
             resources::split(&case, &mut result);
-        }
-        if dual {
-            let trace = &result["on"]["witness"]["adapter"];
-            assert_eq!(trace["locate_binds"], 2);
-            assert_eq!(trace["distinct_bindings"], 2);
-            for pair in trace["calls"].as_array().unwrap().chunks(2) {
-                assert_eq!(pair.len(), 2);
-                assert_eq!(pair[0]["signature"], "Locate2Args");
-                assert_eq!(pair[1]["signature"], "Locate3Args");
-                assert_eq!(pair[0]["slots"], json!([0, 1]));
-                assert_eq!(pair[1]["slots"], json!([0, 1, 2]));
-                assert_eq!(pair[0]["rows"], pair[1]["rows"]);
-            }
         }
         cases.push(result);
     }

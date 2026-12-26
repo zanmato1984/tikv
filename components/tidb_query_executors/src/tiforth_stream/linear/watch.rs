@@ -2,9 +2,6 @@
 
 //! What tests observe of a running fragment. The stages run one after
 //! another on the thread that polls the request.
-#[cfg(test)]
-use arrow_array::{cast::AsArray, types::Int64Type};
-
 use super::*;
 use crate::tiforth_projection_test::Observer;
 
@@ -17,9 +14,8 @@ pub(crate) enum Role {
     },
     Projection,
     Limit,
-    /// The input parts of a grouped aggregate.
-    Keys,
-    Arguments,
+    /// A part of a grouped aggregate's input.
+    Grouped,
 }
 
 pub(crate) struct Watch {
@@ -83,9 +79,7 @@ impl Watch {
                 trace.source_pages.push((rows, last, Vec::new()));
                 trace.pipe_inputs += usize::from(*role != Role::Limit);
             }
-            Role::Keys => trace.grouped_inputs.push(("keys", rows)),
-            Role::Arguments => trace.grouped_inputs.push(("arguments", rows)),
-            Role::Condition { .. } | Role::Projection => {}
+            Role::Condition { .. } | Role::Projection | Role::Grouped => {}
         }
     }
 
@@ -115,22 +109,22 @@ impl Watch {
         let Some((observer, role)) = self.running() else {
             return;
         };
-        let schema = || observed_schema(&Arc::new(Schema::new(fields.to_vec())), columns);
+        // A stored NULL relaxes a NOT NULL field.
+        let schema = || {
+            let relaxed = fields.iter().zip(columns).map(|(field, column)| {
+                if column.null_count() == 0 || field.is_nullable() {
+                    field.clone()
+                } else {
+                    Arc::new(field.as_ref().clone().with_nullable(true))
+                }
+            });
+            Arc::new(Schema::new(relaxed.collect::<Vec<_>>()))
+        };
         let mut trace = observer.lock().unwrap();
-        #[cfg(test)]
-        trace
-            .stage_inputs
-            .push(columns.iter().map(Arc::downgrade).collect());
         match role {
             Role::Condition { first: true, .. } => {
                 let task = self.task.load(Ordering::Relaxed);
                 trace.input_layouts.push((task, schema()));
-                #[cfg(test)]
-                if let RecordBatchRows::Gather(visits) = batch.rows() {
-                    trace
-                        .gathers
-                        .push((batch.page().num_rows(), visits.values().to_vec()));
-                }
             }
             Role::Projection if trace.projection_input.is_none() => {
                 let bytes = columns
@@ -138,13 +132,6 @@ impl Watch {
                     .map(|column| column.get_buffer_memory_size())
                     .sum();
                 trace.projection_input = Some((schema(), batch.len(), bytes));
-                #[cfg(test)]
-                {
-                    trace.projection_values = columns
-                        .iter()
-                        .filter_map(|column| column.as_primitive_opt::<Int64Type>()?.iter().next())
-                        .collect();
-                }
             }
             _ => {}
         }

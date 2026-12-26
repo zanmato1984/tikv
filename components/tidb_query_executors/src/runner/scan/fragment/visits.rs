@@ -141,9 +141,6 @@ impl Case {
         let filter_trace = watch.trace.lock().unwrap();
         let output_trace = output.trace.lock().unwrap();
         assert_eq!(filter_trace.child_demands, [128]);
-        if !self.add {
-            assert_eq!(filter_trace.gathers, [(2, vec![1, 0, 1])]);
-        }
         assert_eq!(result.warnings.warning_cnt, 0);
         // At a native cut the child has already reported its own error.
         // Inside BP the satisfied Limit prevents that report altogether.
@@ -300,7 +297,7 @@ fn first_use_spans_all_arrow_parts_before_exposing_any_survivors() {
                 let mut stream = builder
                     .finish(source, Some(&mut chain), &Routes::new(true, None))
                     .unwrap();
-                chain.replace(Vec::new(), false).unwrap();
+                chain.replace(Vec::new()).unwrap();
                 chain.finish(&fields, None);
                 let mut sink = handle
                     .sink(memory.host(), Some(capture.clone()))
@@ -319,10 +316,7 @@ fn first_use_spans_all_arrow_parts_before_exposing_any_survivors() {
                         sink.push_int(1, 1).unwrap();
                     }
                 }
-                assert!(
-                    sink.publish(5, &mut EvalContext::new(config.clone()))
-                        .is_none()
-                );
+                sink.publish(5);
                 let out = block_on(stream.next_batch(32));
                 if bad_kept {
                     assert!(out.logical_rows.is_empty());
@@ -414,7 +408,7 @@ fn receipt_follows_survivors_across_scan_parts() {
             let mut stream = builder
                 .finish(source, Some(&mut chain), &Routes::new(true, None))
                 .unwrap();
-            chain.replace(Vec::new(), false).unwrap();
+            chain.replace(Vec::new()).unwrap();
             chain.finish(&fields, None);
             let mut sink = handle.sink(memory.host(), None).with_part_limit(4);
             sink.begin_page(5);
@@ -426,7 +420,7 @@ fn receipt_follows_survivors_across_scan_parts() {
                     sink.push_int(1, i).unwrap();
                 }
             }
-            assert!(sink.publish(5, &mut EvalContext::new(config)).is_none());
+            sink.publish(5);
             let output = block_on(stream.next_batch(32));
             if limit == 3 {
                 assert_eq!(output.is_drained.unwrap(), BatchExecIsDrain::Drain);

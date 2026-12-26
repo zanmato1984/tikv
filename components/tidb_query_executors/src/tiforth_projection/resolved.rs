@@ -24,7 +24,7 @@ use tidb_query_datatype::{
         datum_codec::decode_int_datum,
         mysql::{
             Decimal, DecimalDecoder, Duration, MAX_FSP, Time, TimeType, VectorFloat32Decoder,
-            check_fsp, json::JsonDecoder,
+            check_fsp,
         },
     },
     expr::{Error as CodecError, EvalConfig, EvalContext, EvalWarnings},
@@ -37,8 +37,10 @@ use tiforth_functions::{
     cast::IntegerCondition,
     scalar::{ConditionLevel, KernelError, RegistryError, Scalar, SessionCapabilities},
 };
+#[cfg(all(test, feature = "testexport"))]
+use tiforth_host_binding::NodeBinding;
 use tiforth_host_binding::{
-    CallMetadata, ConstantValue, Decline, HostTree, NodeBinding, NodeKind, TreeError, WireField,
+    CallMetadata, ConstantValue, Decline, HostTree, NodeKind, TreeError, WireField,
 };
 use tiforth_memory::{BitmapLayout, HostMemory, ScalarLayout, SiteId};
 use tiforth_types::{
@@ -52,11 +54,12 @@ use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
 
 use super::{binary::BinaryInput, column_values, diagnostic};
 use crate::{
-    tiforth_field::{TIKV_CARRIERS, wire},
+    tiforth_field::{TIKV_CARRIERS, column_offset, wire},
     tiforth_resolved::{
-        LocalBindError, RequestStatement, attempt, binding_error, decline_catalog_call,
-        host_binding, node_kind, record_decline, record_reason, unrenderable_call,
+        RequestStatement, attempt, host_binding, node_kind, record_decline, record_reason,
+        unrenderable_call,
     },
+    tiforth_scan::set_prefix,
 };
 
 /// Apply the shared wire field rules to a declaration this reader decodes.
@@ -84,13 +87,7 @@ fn input_field<'a>(expr: &'a Expr, native: &'a [FieldType]) -> &'a FieldType {
     if expr.get_tp() != ExprType::ColumnRef {
         return hint;
     }
-    let Some(field) = expr
-        .get_val()
-        .read_i64()
-        .ok()
-        .and_then(|slot| usize::try_from(slot).ok())
-        .and_then(|slot| native.get(slot))
-    else {
+    let Some(field) = column_offset(expr).and_then(|slot| native.get(slot)) else {
         // referenced() reports malformed offsets and out-of-range slots.
         return hint;
     };
@@ -131,15 +128,6 @@ fn result_type(f: &FieldType) -> Result<SqlType> {
     field_metadata(f, FieldPurpose::Result)?
         .sql_type()
         .map_err(diagnostic)
-}
-
-/// A scalar function produces its values; a column or literal supplies them.
-fn declared_type(expr: &Expr, native: &[FieldType]) -> Result<SqlType> {
-    if expr.get_tp() == ExprType::ScalarFunc {
-        result_type(expr.get_field_type())
-    } else {
-        field_type(input_field(expr, native))
-    }
 }
 
 #[cfg(test)]
@@ -610,7 +598,7 @@ fn lower(
     let statement = lowering.scope.statement.settings();
     if let Some(sig) = unrenderable_call(expr) {
         attempt(id);
-        decline_catalog_call(id, &LocalBindError::Unrenderable(sig));
+        record_reason(id, || format!("TiKV cannot render the failures of {sig}"));
         return Err(LowerError::CatalogDeclined("K14".into()));
     }
     let mut tree = Resolved {
@@ -720,14 +708,12 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
         record_decline(self.lowering.scope.id, decline);
     }
 
-    fn on_bound(&mut self, _node: &'a Expr, bound: &NodeBinding) -> Result<()> {
-        #[cfg(all(test, feature = "testexport"))]
+    #[cfg(all(test, feature = "testexport"))]
+    fn on_bound(&mut self, node: &'a Expr, bound: &NodeBinding) -> Result<()> {
         if let Some(observer) = crate::tiforth_projection_test::lookup(self.lowering.scope.id) {
-            let mut trace = observer.lock().unwrap();
-            trace.resolved_calls.push(_node.get_sig());
             let arguments = bound.call.argument_types().iter();
-            trace.resolved_arguments.push((
-                _node.get_sig(),
+            observer.lock().unwrap().resolved_arguments.push((
+                node.get_sig(),
                 arguments
                     .map(|argument| match argument.sql_type.kind {
                         SqlKind::Signed {
@@ -740,13 +726,6 @@ impl<'a, 'schema: 'a> HostTree for Resolved<'a, 'schema> {
                         kind => format!("{kind:?}"),
                     })
                     .collect(),
-            ));
-        }
-        // A call that would wait for session services stays an error.
-        if bound.call.requirements().may_suspend() {
-            return Err(binding_error(
-                self.lowering.scope.id,
-                LocalBindError::RequiresWait,
             ));
         }
         Ok(())
@@ -765,10 +744,8 @@ fn leaf(
     let mut v = expr.get_val();
     match expr.get_tp() {
         ExprType::ColumnRef => {
-            let slot = usize::try_from(v.read_i64().map_err(|e| diagnostic(format!("{e:?}")))?)
-                .map_err(|e| diagnostic(format!("{e:?}")))?;
-            let slot = scope
-                .physical(slot)
+            let slot = column_offset(expr)
+                .and_then(|slot| scope.physical(slot))
                 .and_then(|slot| position(columns, slot, ty))
                 .ok_or_else(|| diagnostic("unknown resolved column slot"))?;
             BoundExpression::column(slot, input).map_err(|e| diagnostic(format!("{e:?}")))
@@ -810,7 +787,8 @@ fn leaf(
         }
         ExprType::MysqlJson => {
             let encoded = v;
-            v.read_json_ref().map_err(diagnostic)?;
+            crate::tiforth_scan::read_json(&mut v)
+                .ok_or_else(|| diagnostic("malformed JSON literal"))?;
             // The native compiler consumes a single value from the wire payload.
             let value = &encoded[..encoded.len() - v.len()];
             BoundExpression::owned_json_literal(ty, value.to_vec())
@@ -1213,9 +1191,7 @@ impl SourceColumns {
                 let mut map = BitmapLayout::try_new(rows.len(), 0)
                     .and_then(|l| l.try_allocate(memory, VALID))
                     .map_err(|e| diagnostic(format!("{e:?}")))?;
-                for earlier in 0..index {
-                    map.as_mut_bytes()[earlier / 8] |= 1 << (earlier % 8);
-                }
+                set_prefix(map.as_mut_bytes(), index);
                 validity = Some(map);
             }
         }
@@ -1288,11 +1264,7 @@ fn integer_input<T: IntegerWord>(
             let mut map = BitmapLayout::try_new(rows.len(), 0)
                 .and_then(|l| l.try_allocate(memory, VALID))
                 .map_err(|e| diagnostic(format!("{e:?}")))?;
-            let (prefix, tail) = map.as_mut_bytes().split_at_mut(index / 8);
-            prefix.fill(0xff);
-            if index % 8 != 0 {
-                tail[0] = (1u8 << (index % 8)) - 1;
-            }
+            set_prefix(map.as_mut_bytes(), index);
             validity = Some(map);
         }
     }
@@ -1308,8 +1280,7 @@ fn referenced(
     columns: &mut SmallVec<[(usize, SqlType); 4]>,
 ) -> Result<()> {
     if expr.get_tp() == ExprType::ColumnRef {
-        let slot =
-            usize::try_from(expr.get_val().read_i64().map_err(diagnostic)?).map_err(diagnostic)?;
+        let slot = column_offset(expr).ok_or_else(|| diagnostic("invalid input column offset"))?;
         let declared = (slot, field_type(input_field(expr, native))?);
         if !columns.contains(&declared) {
             columns.push(declared);
@@ -1452,36 +1423,6 @@ impl InputColumns {
         Ok(())
     }
 
-    /// The columns of a stage that binds no expression: `exprs` name them,
-    /// and each of `operands` is one. Returns where the operands are.
-    pub(crate) fn operands(
-        &mut self,
-        exprs: &[Expr],
-        operands: &[Expr],
-        scope: &Scope<'_>,
-    ) -> Result<Vec<usize>> {
-        let before = self.len();
-        let result = exprs
-            .iter()
-            .try_for_each(|expr| self.reference(expr, scope))
-            .and_then(|()| {
-                let operand = |expr| {
-                    let mut column = SmallVec::new();
-                    referenced(expr, scope.native, &mut column)?;
-                    let (slot, declared) = column[0];
-                    scope
-                        .physical(slot)
-                        .and_then(|slot| position(&self.columns, slot, declared))
-                        .ok_or_else(|| diagnostic("unknown source slot"))
-                };
-                operands.iter().map(operand).collect()
-            });
-        if result.is_err() {
-            self.truncate(before);
-        }
-        result
-    }
-
     /// Bind the expressions of one stage. Every refusal runs in its order,
     /// and a refusal leaves the columns as they were.
     pub(crate) fn bind(
@@ -1526,18 +1467,8 @@ impl InputColumns {
         };
         let bound = exprs
             .iter()
-            .map(|expr| -> LowerResult<_> {
+            .map(|expr| {
                 let predicate = role == Role::Predicate;
-                // Native TiKV separates scalar JSON truth from vector JSON
-                // truth. The common predicate has only one truth contract.
-                if predicate && matches!(declared_type(expr, scope.native)?.kind, SqlKind::Json(_))
-                {
-                    attempt(scope.id);
-                    return Err(diagnostic(
-                        "bare JSON predicates have distinct native scalar and vector truth rules",
-                    )
-                    .into());
-                }
                 lower(expr, schema, &self.columns, predicate, &mut lowering)
             })
             .collect::<LowerResult<Vec<_>>>();
@@ -1578,10 +1509,8 @@ pub(crate) fn projection_fields(
         .iter()
         .map(|e| {
             if e.get_tp() == ExprType::ColumnRef {
-                let slot = e.get_val().read_i64().map_err(diagnostic)?;
-                let index = usize::try_from(slot).map_err(diagnostic)?;
-                return native
-                    .get(index)
+                return column_offset(e)
+                    .and_then(|slot| native.get(slot))
                     .cloned()
                     .ok_or_else(|| diagnostic("unknown native output slot"));
             }
@@ -1670,11 +1599,7 @@ fn needs_native_values(
                 .is_ok_and(|decimal| go_decimal_constant(decimal, expr).is_none());
         }
         if expr.get_tp() == ExprType::ColumnRef {
-            return expr
-                .get_val()
-                .read_i64()
-                .ok()
-                .and_then(|slot| usize::try_from(slot).ok())
+            return column_offset(expr)
                 .and_then(|slot| native.get(slot))
                 .is_some_and(invalid_temporal_precision);
         }
@@ -1713,8 +1638,8 @@ fn invalid_temporal_precision(f: &FieldType) -> bool {
 /// `bound`, when the slot's FieldType declares `declared`. `Ok(None)`: as
 /// declared. `Ok(Some(BOOLEAN))`: a BOOLEAN result in a BIGINT slot, read as
 /// BOOLEAN. An Int64 word under a BIGINT UNSIGNED declaration is
-/// reinterpreted as read (`tiforth_stream::linear::result::column`). Every
-/// other difference is a bind error.
+/// reinterpreted as read (`column` in `tiforth_stream/linear/pipes.rs`).
+/// Every other difference is a bind error.
 fn upstream_import(
     slot: usize,
     declared: (SqlType, bool),
@@ -1754,13 +1679,7 @@ fn upstream_import(
 /// An input of a breaker (`inputs`) is an argument itself.
 fn cast_boolean_arguments<'e>(exprs: &'e [Expr], slots: &[usize], inputs: bool) -> Cow<'e, [Expr]> {
     fn reads(expr: &Expr, slots: &[usize]) -> bool {
-        expr.get_tp() == ExprType::ColumnRef
-            && expr
-                .get_val()
-                .read_i64()
-                .ok()
-                .and_then(|slot| usize::try_from(slot).ok())
-                .is_some_and(|slot| slots.contains(&slot))
+        column_offset(expr).is_some_and(|slot| slots.contains(&slot))
     }
     fn cast(column: &Expr) -> Expr {
         let mut cast = Expr::default();
@@ -2116,8 +2035,8 @@ mod render_codes {
 
     /// Known gaps, not translated: JSON_UNQUOTE's 3140 (json_unquote.rs:217)
     /// has no decoder, and a host-supplied external call diagnostic
-    /// (session.rs:24) cannot occur here because bind_call rejects a call
-    /// that may suspend. A request whose JSON_UNQUOTE reports 3140 fails with
+    /// (session.rs:24) cannot occur here because the coprocessor offers no
+    /// session service. A request whose JSON_UNQUOTE reports 3140 fails with
     /// TypeMismatch until the bind-time check by code declines it.
     #[test]
     fn known_gaps_stay_visible() {
@@ -2131,5 +2050,89 @@ mod render_codes {
             ))
             .is_none()
         );
+    }
+}
+
+/// The integer pages a segment reads from TiKV's columns.
+#[cfg(test)]
+mod integer_inputs {
+    use arrow_array::{Array, Int32Array, Int64Array, UInt32Array};
+    use tidb_query_datatype::codec::datum::{Datum, DatumEncoder};
+    use tikv_util::memory::MemoryQuota;
+
+    use super::*;
+
+    fn input(
+        mut column: LazyBatchColumn,
+        rows: &[usize],
+        field: &Field,
+        memory: &HostMemory,
+    ) -> ArrayRef {
+        let native = match field.data_type() {
+            DataType::Int64 => FieldTypeTp::LongLong,
+            _ => FieldTypeTp::Long,
+        };
+        let mut reader = SourceColumns::new([native.into()].into(), Arc::default());
+        reader
+            .array(0, field, &mut column, rows, memory, None)
+            .unwrap()
+    }
+
+    #[test]
+    fn pages_materialize_the_bitmap_at_the_first_null() {
+        let rows: Vec<_> = (0..17).collect();
+        let quota = Arc::new(MemoryQuota::new(4096));
+        let memory = crate::tiforth_memory::host_memory(quota.clone());
+        for nullable in [true, false] {
+            let field = Field::new("value", DataType::Int64, nullable);
+            for first in [None, Some(0), Some(1), Some(7), Some(8), Some(16)] {
+                let expected: Vec<_> = rows
+                    .iter()
+                    .map(|&i| (Some(i) != first).then_some(i as i64))
+                    .collect();
+                let column = LazyBatchColumn::Decoded(VectorValue::Int(expected.clone().into()));
+                let page = input(column, &rows, &field, &memory);
+                let array = page.as_any().downcast_ref::<Int64Array>().unwrap();
+                assert_eq!(array.iter().collect::<Vec<_>>(), expected);
+                assert_eq!(array.nulls().is_some(), first.is_some());
+                drop(page);
+                assert_eq!(quota.in_use(), 0);
+            }
+        }
+    }
+
+    // A narrower declaration is imported at its own width: a raw column is
+    // decoded straight into it, a decoded one is narrowed.
+    #[test]
+    fn narrow_declarations_import_at_their_width() {
+        let rows = [2, 0, 1];
+        let words = [Some(-8_388_608), None, Some(8_388_607)];
+        let quota = Arc::new(MemoryQuota::new(4096));
+        let memory = crate::tiforth_memory::host_memory(quota.clone());
+        let mut raw = LazyBatchColumn::raw_with_capacity(words.len());
+        let mut ctx = EvalContext::default();
+        for word in words {
+            let datum = word.map_or(Datum::Null, Datum::I64);
+            let mut encoded = Vec::new();
+            encoded.write_datum(&mut ctx, &[datum], false).unwrap();
+            raw.mut_raw().push(&encoded);
+        }
+        let decoded = LazyBatchColumn::Decoded(VectorValue::Int(words.to_vec().into()));
+        let expected = [Some(8_388_607), Some(-8_388_608), None];
+        let field = Field::new("start", DataType::Int32, true);
+        for column in [raw, decoded] {
+            let page = input(column, &rows, &field, &memory);
+            let array = page.as_any().downcast_ref::<Int32Array>().unwrap();
+            assert_eq!(array.iter().collect::<Vec<_>>(), expected);
+            drop(page);
+            assert_eq!(quota.in_use(), 0);
+        }
+        // An unsigned declaration keeps the low bits of TiKV's word.
+        let unsigned =
+            LazyBatchColumn::Decoded(VectorValue::Int(vec![Some(u32::MAX as i64)].into()));
+        let field = Field::new("value", DataType::UInt32, false);
+        let page = input(unsigned, &[0], &field, &memory);
+        let array = page.as_any().downcast_ref::<UInt32Array>().unwrap();
+        assert_eq!(array.value(0), u32::MAX);
     }
 }

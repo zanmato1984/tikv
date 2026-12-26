@@ -50,7 +50,6 @@ fn rejected_join(case: &Case, request: &DagRequest, enabled: bool) -> Value {
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
         quota: enabled.then(|| quota.clone().into()),
-        task_count: crate::runner::harness_task_count(),
         ..TiforthOptions::default()
     };
     let active = options.quota.is_some();
@@ -119,7 +118,6 @@ fn clustered_scan(original: &Value, enabled: bool) -> Value {
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
         quota: enabled.then(|| quota.clone().into()),
-        task_count: crate::runner::harness_task_count(),
         ..TiforthOptions::default()
     };
     let active = options.quota.is_some();

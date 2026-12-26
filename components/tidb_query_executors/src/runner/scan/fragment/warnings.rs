@@ -80,7 +80,6 @@ fn limit_keeps_warnings_from_the_evaluated_batch_and_caps_only_details() {
                     TiforthOptions {
                         quota: Some(quota.clone().into()),
                         capture: Some(capture.clone()),
-                        task_count: NonZeroUsize::new(1).unwrap(),
                     },
                 )
                 .unwrap();

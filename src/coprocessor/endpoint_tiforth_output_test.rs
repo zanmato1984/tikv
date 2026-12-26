@@ -250,7 +250,6 @@ fn tiforth_projection_outputs_through_endpoint() {
             let endpoint = Endpoint::<RocksEngine>::new(
                 &Config {
                     end_point_enable_tiforth: enabled,
-                    end_point_tiforth_task_count: tiforth_test_task_count(),
                     end_point_memory_quota: ReadableSize(64 << 20),
                     ..Config::default()
                 },
@@ -396,11 +395,6 @@ fn tiforth_projection_outputs_through_endpoint() {
             } else {
                 assert!(receipts.is_empty(), "{label}: {receipts:?}");
             }
-            assert_eq!(
-                trace.aliases,
-                usize::from(routed && aliased),
-                "{label}: {trace:?}"
-            );
             if routed {
                 assert_eq!(trace.opens, ["projection"], "{label}: {trace:?}");
             } else {

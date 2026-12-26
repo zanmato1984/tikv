@@ -159,12 +159,6 @@ fn read(id: &str, spec: &Value) -> Value {
             ("projection", &projection, &survivors),
         ] {
             let execution = run_dag(request, data.clone(), enabled);
-            if execution["route"] == "tiforth_unsupported" {
-                // No BP page or allocation exists when the shared signature
-                // binder rejects the expression.
-                stages[name] = json!({"execution":execution, "resources":{}});
-                continue;
-            }
             let mut resource = json!({});
             let quota = Arc::new(MemoryQuota::new(64 << 20));
             for (label, after) in [

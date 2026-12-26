@@ -27,8 +27,6 @@ struct Watch {
     denial: Mutex<Option<DeniedAllocation>>,
     /// Granted allocations per site.
     grants: Mutex<Vec<(SiteId, usize)>>,
-    #[cfg(test)]
-    eof: Mutex<bool>,
 }
 
 static WATCHES: Mutex<Vec<Weak<Watch>>> = Mutex::new(Vec::new());
@@ -47,8 +45,6 @@ pub fn observe_first_page(quota: &Arc<MemoryQuota>) -> Observation {
         sender: Mutex::new(Some(sender)),
         denial: Mutex::new(None),
         grants: Mutex::new(Vec::new()),
-        #[cfg(test)]
-        eof: Mutex::new(false),
     });
     WATCHES.lock().unwrap().push(Arc::downgrade(&watch));
     WATCHING.fetch_add(1, Ordering::Relaxed);
@@ -56,11 +52,6 @@ pub fn observe_first_page(quota: &Arc<MemoryQuota>) -> Observation {
 }
 
 impl Observation {
-    #[cfg(test)]
-    pub fn observed_eof(&self) -> bool {
-        *self.watch.eof.lock().unwrap()
-    }
-
     pub fn denial(&self) -> Option<DeniedAllocation> {
         *self.watch.denial.lock().unwrap()
     }
@@ -111,15 +102,6 @@ pub(super) fn capture(quota: &Arc<MemoryQuota>, counts: &Int64Array) {
         }
         true
     });
-}
-
-#[cfg(test)]
-pub fn record_eof(quota: &Arc<MemoryQuota>) {
-    for watch in WATCHES.lock().unwrap().iter().filter_map(Weak::upgrade) {
-        if Arc::ptr_eq(quota, &watch.quota) {
-            *watch.eof.lock().unwrap() = true;
-        }
-    }
 }
 
 pub(super) fn capture_grant(quota: &Arc<MemoryQuota>, site: SiteId) {

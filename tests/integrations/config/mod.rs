@@ -123,7 +123,6 @@ fn test_serde_custom_tikv_config() {
         end_point_request_max_handle_duration: Some(ReadableDuration::secs(12)),
         end_point_max_concurrency: 10,
         end_point_enable_tiforth: false,
-        end_point_tiforth_task_count: 4,
         end_point_tiforth_memory_quota: ReadableSize::mb(320),
         end_point_max_bg_concurrency: Some(3),
         end_point_perf_level: PerfLevel::EnableTime,

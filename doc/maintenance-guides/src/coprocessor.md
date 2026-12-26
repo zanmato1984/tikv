@@ -27,10 +27,8 @@ It is a read-heavy hot path and directly impacts query latency.
 The endpoint uses TiForth by default for eligible DAG operators, including
 nested operators. To compare with native execution, set
 `server.end-point-enable-tiforth = false` before constructing the endpoint.
-This switch replaces the independent COUNT, Selection and Projection settings.
 Scans and index lookup remain host operations. TiForth stages share the
 endpoint's operator memory quota, independent of request admission.
-`server.end-point-tiforth-task-count` controls parallelism independently.
 
 When a non-partitioned TopN has a limit larger than this page's row
 budget, the DAG builder keeps only the summary wrapper in both arms.
@@ -63,31 +61,17 @@ An unsupported output keeps the entire projection native.
 
 When the shared scalar catalog declines a bound call, the adapter hands the
 unchanged Selection or Projection descriptor to TiKV's native executor. A
-failure after execution begins follows the normal error path. The LOCATE
-adapter delivers warnings from a warning-only scan, Selection and Projection
+failure after execution begins follows the normal error path. A chain
+delivers warnings from a warning-only scan, Selection and Projection
 as batches, with Selection before Projection for each row. Reads with possible
 terminal errors keep their delivery boundary.
 
-For grouped `TypeAggregation`, the runner checks `CountPlan::one_word`
-in `tiforth_resolved_count.rs`. An unpaged linear table scan with a single
-signed integer or YEAR key can use the dedicated path when one COUNT
-subtotal suffices. The general path in `tiforth_grouped.rs` handles other
-supported shapes, including multiple keys, grouping without aggregate
-calls, COUNT DISTINCT and paged execution. It projects grouping keys
-first, charges grouped work after the keys succeed, then projects any
-remaining arguments. Repeated references to one input column reuse a
-slot. A declined input retains its binding reason in the native executor's
-route record. The prepared plan is for ungrouped or ordered stream
-aggregation.
-
-For the dedicated grouped COUNT path, `run_to` in
-`tiforth_product_hash_agg.rs` opens the sink and prepares the input
-pipeline before requesting the first batch. Only lane zero waits for
-that initial batch when the CPU group matches the input lanes and has
-no continuation. Resume with the current waker and run every task in
-the group after the first delivery. An empty batch that leaves the scan
-open keeps the same lane. Check cancellation, quota refunds and upstream
-errors in `tiforth_count.rs` when changing this sequence.
+`tiforth_grouped.rs` binds every aggregation, including multiple keys,
+grouping without aggregate calls, COUNT DISTINCT and paged execution. A
+grouped `TypeAggregation` projects its grouping keys first, charges grouped
+work after the keys succeed, then projects any remaining arguments.
+Repeated references to one input column reuse a slot. A declined input
+retains its binding reason in the native executor's route record.
 
 For a grouped AVG over raw rows, preserve the coprocessor's two output
 fields in order, unsigned count followed by sum. This applies to Partial1,
@@ -95,7 +79,7 @@ Complete and an omitted mode. Using one final average would shift every
 subsequent output offset, including the grouping keys. See
 `AggrFnDefinitionParserAvg` and Go mockcopr's `GetPartialResult`.
 
-With paging or a scan key budget, the general path checks progress after
+With paging or a scan key budget, the HashAgg checks progress after
 the sink consumes each whole scan batch. It closes the page at the group
 or key limit, drains every group in that page, and hands the runner one
 batch and the child's scan boundary. Dropping a suffix of the results
@@ -125,9 +109,8 @@ original message because `ClassTiKV` has no registration for 8001.
 TiKV does not retry the request or reopen the native executor.
 These DAGs do not install a spill service.
 
-In `tikv_coprocessor_executor_count` the type
-`batch_tiforth_count` counts the dedicated path and
-`batch_tiforth_hash_agg` counts general grouped plans.
+In `tikv_coprocessor_executor_count` the type `batch_tiforth_hash_agg`
+counts the grouped plans TiForth runs.
 
 ### Batched unary result merging
 

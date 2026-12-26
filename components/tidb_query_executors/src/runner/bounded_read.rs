@@ -149,7 +149,6 @@ fn execute(
     let quota = Arc::new(MemoryQuota::new(64 << 20));
     let options = TiforthOptions {
         quota: enabled.then(|| quota.clone().into()),
-        task_count: crate::runner::harness_task_count(),
         ..TiforthOptions::default()
     };
     let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
@@ -241,7 +240,7 @@ fn original_sparse_table() {
         }
         cases.push(case);
     }
-    let report = json!({"host":"tikv","profile":"resolved-bounded-profiles-v2","sql_cases":data["sql_cases"],"sql_tails":data["sql_tails"],"probes":cases});
+    let report = json!({"host":"tikv","sql_cases":data["sql_cases"],"sql_tails":data["sql_tails"],"probes":cases});
     fs::write(
         std::env::var("TIFORTH_BOUNDED_READ_REPORT").unwrap(),
         serde_json::to_vec(&report).unwrap(),

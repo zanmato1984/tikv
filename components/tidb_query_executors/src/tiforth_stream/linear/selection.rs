@@ -10,9 +10,7 @@ use tipb::ScalarFuncSig;
 use tipb_helper::ExprDefBuilder as Expr;
 
 use super::*;
-use crate::{
-    BatchSelectionExecutor, tiforth_bigint::integer_type, util::mock_executor::MockExecutor,
-};
+use crate::{BatchSelectionExecutor, util::mock_executor::MockExecutor};
 
 fn select(
     desc: &Selection,
@@ -1161,44 +1159,6 @@ fn parked_tasks_resume_with_their_own_page_validity() {
     }
 }
 
-/// TiForth #expression:#17 S2: CASE WHEN, IF, IFNULL and COALESCE bind by
-/// ID with the planned result type. The native fallback check accepts them.
-#[test]
-fn special_forms_pass_the_native_integer_call_check() {
-    let ty = FieldTypeTp::LongLong;
-    let call = |sig, children: Vec<Expr>| {
-        children
-            .into_iter()
-            .fold(Expr::scalar_func(sig, ty), |call, child| {
-                call.push_child(child)
-            })
-            .build()
-    };
-    let column = |slot| Expr::column_ref(slot, ty);
-    for expr in [
-        call(ScalarFuncSig::IfInt, vec![column(0), column(1), column(2)]),
-        // CASE without ELSE; TiForth supplies the NULL ELSE.
-        call(ScalarFuncSig::CaseWhenInt, vec![column(0), column(1)]),
-        call(
-            ScalarFuncSig::IfNullInt,
-            vec![column(1), Expr::constant_int(7)],
-        ),
-        call(
-            ScalarFuncSig::CoalesceInt,
-            vec![column(1), column(2), column(0)],
-        ),
-    ] {
-        let statement =
-            crate::tiforth_resolved::statement_settings(&EvalConfig::default()).unwrap();
-        let result =
-            crate::tiforth_bigint::check_integer_call(&expr, "special-form-check", &statement)
-                .unwrap()
-                .expect("an integer call");
-        let (declared, _) = integer_type(expr.get_field_type()).unwrap();
-        assert_eq!(result.sql_type, declared, "{:?}", expr.get_sig());
-    }
-}
-
 /// Bind IFNULL and COALESCE as truth expressions through the catalog.
 #[test]
 fn value_returning_special_forms_bind_under_sql_truth() {
@@ -1237,19 +1197,6 @@ fn value_returning_special_forms_bind_under_sql_truth() {
             block_on(native.next_batch(32)).logical_rows
         );
         assert_eq!(batch.is_drained.unwrap(), BatchExecIsDrain::Drain);
-        let statement =
-            crate::tiforth_resolved::statement_settings(&EvalConfig::default()).unwrap();
-        for expr in desc.get_conditions() {
-            assert!(
-                crate::tiforth_bigint::check_integer_call(
-                    expr,
-                    "special-form-condition",
-                    &statement
-                )
-                .unwrap()
-                .is_some()
-            );
-        }
     }
 }
 

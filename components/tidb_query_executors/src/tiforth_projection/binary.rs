@@ -1,13 +1,12 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Binary strings: the declarations LOCATE binds bytewise, and the columns
-//! TiKV decodes.
+//! The string columns TiKV decodes.
 use std::sync::Arc;
 
 use arrow_array::ArrayRef;
 use tidb_query_common::Result;
 use tidb_query_datatype::{
-    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
+    FieldTypeAccessor, FieldTypeFlag,
     codec::{
         batch::LazyBatchColumn,
         data_type::{LogicalRows, VectorValue},
@@ -15,33 +14,9 @@ use tidb_query_datatype::{
     expr::EvalContext,
 };
 use tiforth_memory::HostMemory;
-use tiforth_types::{ByteSemantics, SqlKind, SqlType, mysql::FieldPurpose};
 use tipb::FieldType;
 
 use super::{column_values::read_binary, diagnostic};
-
-/// The shared entry's SQL type of an admitted binary declaration and the byte
-/// semantics LOCATE binds with.
-pub(super) fn binary_field(field: &FieldType) -> Option<(SqlType, ByteSemantics)> {
-    let accessor = field.as_accessor();
-    if field.get_array()
-        || accessor.tp() != FieldTypeTp::VarString
-        || !accessor.flag().contains(FieldTypeFlag::BINARY)
-        || !matches!(field.get_charset(), "" | "binary")
-    {
-        return None;
-    }
-    // Both versions of the binary collation search the original byte
-    // sequence, including invalid UTF-8.
-    if !matches!(field.get_collate(), 63 | -63) {
-        return None;
-    }
-    let ty = crate::tiforth_field::sql_type(field, FieldPurpose::InputColumn).ok()?;
-    let SqlKind::Binary(semantics) = ty.kind else {
-        return None;
-    };
-    Some((ty, semantics))
-}
 
 pub(super) struct BinaryInput<'a> {
     field: &'a FieldType,
@@ -83,6 +58,7 @@ impl<'a> BinaryInput<'a> {
 #[cfg(test)]
 mod tests {
     use arrow_array::{Array, BinaryArray};
+    use tidb_query_datatype::FieldTypeTp;
     use tiforth_memory::ScalarLayout;
     use tikv_util::memory::MemoryQuota;
 
@@ -94,10 +70,6 @@ mod tests {
         ty.set_tp(FieldTypeTp::VarString as i32);
         ty.set_collate(63);
         ty.set_flag(FieldTypeFlag::BINARY.bits());
-        assert!(binary_field(&ty).is_some());
-        let mut text = ty.clone();
-        text.set_collate(46);
-        assert!(binary_field(&text).is_none());
         let mut input = BinaryInput {
             field: &ty,
             ctx: EvalContext::default(),

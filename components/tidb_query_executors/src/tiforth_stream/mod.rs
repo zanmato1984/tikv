@@ -6,8 +6,6 @@
 //! source page order.
 pub(crate) mod linear;
 #[cfg(all(test, feature = "testexport"))]
-mod locate;
-#[cfg(all(test, feature = "testexport"))]
 pub(crate) mod probe;
 use std::{
     num::NonZeroUsize,
@@ -23,11 +21,7 @@ use tiforth_pipeline::{
     types::Batch,
 };
 
-use crate::tiforth_count::product::{Error as RunError, Types};
-
-/// The most tasks a fragment compiles with
-/// (`server.end-point-tiforth-task-count`).
-pub(crate) const MAX_TASKS: usize = 16;
+use crate::tiforth_run::{RunError, Types};
 
 #[cfg(all(test, feature = "testexport"))]
 type Output = Result<OpOutput<Batch>, RunError>;

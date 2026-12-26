@@ -4,13 +4,11 @@
 //! host binding (`tiforth_host_binding`) reads, and the declarations TiKV's
 //! data path carries. The SQL type of a declaration comes from the shared
 //! wire field rules; each adapter decides which declarations it routes.
+use codec::prelude::NumberDecoder;
 use tidb_query_datatype::FieldTypeTp;
-use tiforth_host_binding::{CarrierSupport, DecimalCarrier, Decline, WireField};
-use tiforth_types::{
-    SqlType,
-    mysql::{FieldPurpose, WireFieldType},
-};
-use tipb::FieldType;
+use tiforth_host_binding::{CarrierSupport, DecimalCarrier, WireField};
+use tiforth_types::mysql::WireFieldType;
+use tipb::{Expr, ExprType, FieldType};
 
 /// The codes TiKV's typed inputs, literal decoders and output writers carry.
 /// ENUM and SET integer views are not carried. DECIMAL crosses as TiKV's
@@ -92,8 +90,13 @@ pub(crate) fn wire(f: &FieldType) -> WireField<'_> {
     }
 }
 
-/// The SQL type of a declaration. `purpose` matters only for FLOAT, DOUBLE
-/// and DECIMAL, whose produced values Go rewrites (see `FieldPurpose`).
-pub(crate) fn sql_type(f: &FieldType, purpose: FieldPurpose) -> Result<SqlType, Decline> {
-    wire(f).sql_type(purpose)
+/// The offset a plain column reference names.
+pub(crate) fn column_offset(expr: &Expr) -> Option<usize> {
+    if expr.get_tp() != ExprType::ColumnRef
+        || !expr.get_children().is_empty()
+        || expr.get_val().len() != 8
+    {
+        return None;
+    }
+    usize::try_from(expr.get_val().read_i64().ok()?).ok()
 }

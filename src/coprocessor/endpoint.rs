@@ -94,7 +94,6 @@ pub struct Endpoint<E: Engine> {
     enable_tiforth: bool,
     #[cfg(feature = "testexport")]
     route_capture: Option<tidb_query_executors::runner::RouteCapture>,
-    tiforth_task_count: std::num::NonZeroUsize,
 
     concurrency_manager: ConcurrencyManager,
 
@@ -253,9 +252,6 @@ impl<E: Engine> Endpoint<E> {
             enable_tiforth: cfg.end_point_enable_tiforth,
             #[cfg(feature = "testexport")]
             route_capture: None,
-            // Config validation keeps the count within 1..=MAX_TIFORTH_TASKS.
-            tiforth_task_count: std::num::NonZeroUsize::new(cfg.end_point_tiforth_task_count)
-                .unwrap_or(std::num::NonZeroUsize::MIN),
             concurrency_manager,
             perf_level: cfg.end_point_perf_level,
             resource_tag_factory,
@@ -383,7 +379,6 @@ impl<E: Engine> Endpoint<E> {
                         .then(|| self.tiforth_memory_quota.clone()),
                     #[cfg(feature = "testexport")]
                     capture: self.route_capture.clone(),
-                    task_count: self.tiforth_task_count,
                 };
                 let quota_limiter = self.quota_limiter.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
@@ -1749,17 +1744,6 @@ mod tests {
         read_pool::{ReadPool, build_yatp_read_pool},
         storage::{FlowStatsReporter, Store, TestEngineBuilder, kv::RocksEngine},
     };
-
-    /// The TiForth task count the host-parity harness replays with
-    /// (`TIFORTH_TIKV_TASK_COUNT`, default 1).
-    #[cfg(feature = "testexport")]
-    fn tiforth_test_task_count() -> usize {
-        std::env::var("TIFORTH_TIKV_TASK_COUNT").map_or(1, |count| {
-            count
-                .parse()
-                .unwrap_or_else(|_| panic!("invalid TIFORTH_TIKV_TASK_COUNT {count:?}"))
-        })
-    }
 
     #[cfg(feature = "testexport")]
     include!("endpoint_tiforth_test.rs");

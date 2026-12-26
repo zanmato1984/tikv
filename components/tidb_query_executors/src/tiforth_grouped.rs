@@ -4,9 +4,22 @@
 //! ranges and continuation. Ordered groups can be delivered during the scan.
 //! Blocking operators finish their input before returning a page.
 
-use arrow_schema::SchemaRef;
+use std::{num::NonZeroUsize, sync::Arc};
+
+#[cfg(test)]
+use arrow_schema::Field;
+use arrow_schema::{DataType, Schema, SchemaRef};
+use async_trait::async_trait;
 use codec::prelude::NumberEncoder;
-use tidb_query_datatype::{FieldTypeTp, builder::FieldTypeBuilder, expr::EvalConfig};
+use tidb_query_common::{Result, metrics::ExecutorName, storage::IntervalRange};
+#[cfg(test)]
+use tidb_query_datatype::codec::{batch::LazyBatchColumn, data_type::VectorValue};
+use tidb_query_datatype::{
+    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
+    builder::FieldTypeBuilder,
+    codec::batch::LazyBatchColumnVec,
+    expr::{EvalConfig, EvalWarnings},
+};
 use tiforth_expression::BoundExpression;
 use tiforth_functions::statement::StatementSettings;
 use tiforth_host_binding::{
@@ -14,6 +27,7 @@ use tiforth_host_binding::{
 };
 use tiforth_operator::{
     aggregate::{AggregateError, AggregateErrorKind},
+    batch_rows::Page,
     hash_agg::{
         HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggProgress, HashAggRoute,
         HashAggShape,
@@ -26,23 +40,23 @@ use tiforth_operator::{
     scalar_agg::{ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
 };
 use tiforth_types::{LogicalField, LogicalSchema, PhysicalLayout};
+#[cfg(test)]
+use tikv_util::memory::MemoryQuota;
 use tikv_util::memory::OwnedAllocated;
-use tipb::{AggFunctionMode, ExecType};
+use tipb::{AggFunctionMode, Aggregation, ExecType, Expr, ExprType, FieldType};
 
-use super::*;
 use crate::{
-    runner::routes::Routes,
+    interface::*,
+    runner::{BATCH_MAX_SIZE, routes::Routes},
+    tiforth_budget::Budget,
     tiforth_direct::DirectColumns,
     tiforth_memory::OperatorMemory,
     tiforth_projection::resolved::{Binding, Role, requires_native_typed_value},
     tiforth_resolved::RequestStatement,
+    tiforth_run::{Run, Step, diagnostic},
     tiforth_stream::linear::{Builder, Charge, Compiled, Stages, field_of},
     tiforth_wire::WriteBack,
 };
-
-fn diagnostic(error: impl std::fmt::Display) -> Error {
-    other_err!("TiForth blocking executor: {}", error)
-}
 
 #[derive(Default)]
 struct Arguments {
@@ -54,7 +68,7 @@ impl Arguments {
     fn add(&mut self, expr: &Expr) -> Result<usize> {
         let next = self.exprs.len();
         if expr.get_tp() == ExprType::ColumnRef {
-            let offset = crate::tiforth_bigint::column_offset(expr)
+            let offset = crate::tiforth_field::column_offset(expr)
                 .ok_or_else(|| diagnostic("invalid input column offset"))?;
             if let Some((_, slot)) = self.columns.iter().find(|(i, _)| *i == offset) {
                 return Ok(*slot);
@@ -66,15 +80,20 @@ impl Arguments {
     }
 }
 
-fn count_field() -> FieldType {
+/// The type native TiKV gives a COUNT.
+pub(crate) fn count_field() -> FieldType {
     FieldTypeBuilder::new()
         .tp(FieldTypeTp::LongLong)
         .flag(FieldTypeFlag::UNSIGNED)
         .build()
 }
 
+fn signed_bigint(field: &FieldType) -> bool {
+    field.as_accessor().tp() == FieldTypeTp::LongLong && !field.as_accessor().is_unsigned()
+}
+
 fn field(expr: &Expr, native: &[FieldType]) -> Result<FieldType> {
-    if let Some(slot) = crate::tiforth_bigint::column_offset(expr) {
+    if let Some(slot) = crate::tiforth_field::column_offset(expr) {
         return native
             .get(slot)
             .cloned()
@@ -183,15 +202,17 @@ struct GroupedInputs {
     arguments: Vec<Expr>,
 }
 
-type Descriptor = (GroupedInputs, HashAggPlan, Vec<FieldType>);
+/// The last part has the output columns and which of them hold a COUNT.
+type Descriptor = (GroupedInputs, HashAggPlan, (Vec<FieldType>, Vec<bool>));
 
 fn descriptor(
     kind: AggregateKind,
     id: &str,
     request: &Aggregation,
-    native: &[FieldType],
+    input: &Builder,
     settings: &StatementSettings,
 ) -> Result<Binding<Descriptor>> {
+    let native = input.schema();
     let mut inputs = Arguments::default();
     let groups = request
         .get_group_by()
@@ -204,6 +225,7 @@ fn descriptor(
     let mut calls = Vec::new();
     let mut outputs = Vec::new();
     let mut fields = Vec::new();
+    let mut counts = Vec::new();
     for def in request.get_agg_func() {
         let mut args = Vec::new();
         for child in def.get_children() {
@@ -243,7 +265,10 @@ fn descriptor(
         let mut result = crate::tiforth_field::wire(def.get_field_type());
         // As in rewrite_exp_for_sum_avg, widen integer values to DECIMAL.
         // Only infer a missing width. Preserve the native output descriptor
-        // as received, including any explicit precision and scale.
+        // as received, including any explicit precision and scale. Go always
+        // sends the width; upstream's test_aggr_avg, test_aggr_sum,
+        // test_index_aggr_avg and test_index_aggr_sum (tests/integrations/
+        // coprocessor/test_select.rs) do not.
         if matches!(def.get_tp(), ExprType::Sum | ExprType::Avg)
             && result.ty.code == FieldTypeTp::NewDecimal as i32
             && !def.get_field_type().has_flen()
@@ -296,6 +321,7 @@ fn descriptor(
                         column: HashAggColumn::PartialCount(index),
                     });
                     fields.push(count_field());
+                    counts.push(false);
                 }
                 calls.push(call);
                 HashAggColumn::Aggregate(index)
@@ -305,13 +331,16 @@ fn descriptor(
             name: String::new(),
             column,
         });
-        fields.push(match def.get_tp() {
-            ExprType::Count => count_field(),
-            ExprType::First | ExprType::Min | ExprType::Max if !def.has_field_type() => {
-                field(&def.get_children()[0], native)?
-            }
-            _ => def.get_field_type().clone(),
+        // Go declares COUNT as signed BIGINT. A stage above has to read it so:
+        // `COUNT(*) + 1` over an unsigned COUNT is unsigned.
+        let count = def.get_tp() == ExprType::Count;
+        let signed = signed_bigint(def.get_field_type());
+        fields.push(if count && !signed {
+            count_field()
+        } else {
+            def.get_field_type().clone()
         });
+        counts.push(count && signed);
     }
     for (index, key) in request.get_group_by().iter().enumerate() {
         outputs.push(HashAggOutput {
@@ -319,6 +348,7 @@ fn descriptor(
             column: HashAggColumn::Group(index),
         });
         fields.push(field(key, native)?);
+        counts.push(input.is_count(key));
     }
     for expr in &mut inputs.exprs {
         working_real_addition(expr);
@@ -334,7 +364,7 @@ fn descriptor(
             calls,
             outputs,
         },
-        fields,
+        (fields, counts),
     )))
 }
 
@@ -486,7 +516,8 @@ impl Builder {
         let part = (bound, charge(ExecutorName::batch_top_n, work, true));
         self.consume(vec![part], input.schema, None);
         let sink = top_n.sink(quota.host());
-        self.sink((slot, ExecType::TypeTopN, id), sink, page, native, head);
+        let fields = (native, self.counts().to_vec());
+        self.sink((slot, ExecType::TypeTopN, id), sink, page, fields, head);
         if limit == 0 {
             self.keeps_nothing();
         }
@@ -504,37 +535,34 @@ impl Builder {
         quota: &OperatorMemory,
         budget: Budget,
     ) -> Result<Binding<()>> {
-        if (request.get_group_by().is_empty() && request.get_agg_func().is_empty())
-            || request.get_streamed()
-            || request.has_child()
-            || !request.get_rpn_group_by().is_empty()
-            || !request.get_rpn_agg_func().is_empty()
-            || request.get_agg_func().iter().any(|def| {
-                !matches!(
-                    def.get_tp(),
-                    ExprType::Count
-                        | ExprType::First
-                        | ExprType::Avg
-                        | ExprType::Sum
-                        | ExprType::SumInt
-                        | ExprType::Min
-                        | ExprType::Max
-                        | ExprType::AggBitAnd
-                        | ExprType::AggBitOr
-                        | ExprType::AggBitXor
-                        | ExprType::VarPop
-                        | ExprType::VarSamp
-                )
-            })
-        {
+        let known = |def: &Expr| {
+            matches!(
+                def.get_tp(),
+                ExprType::Count
+                    | ExprType::First
+                    | ExprType::Avg
+                    | ExprType::Sum
+                    | ExprType::SumInt
+                    | ExprType::Min
+                    | ExprType::Max
+                    | ExprType::AggBitAnd
+                    | ExprType::AggBitOr
+                    | ExprType::AggBitXor
+                    | ExprType::VarPop
+                    | ExprType::VarSamp
+            )
+        };
+        // Native answers an aggregation without keys and calls with no row.
+        // No Go plan sends one, and TiForth has no operator for it.
+        let empty = request.get_group_by().is_empty() && request.get_agg_func().is_empty();
+        if empty || !request.get_agg_func().iter().all(known) {
             return Ok(Binding::Native(kind.reason().into()));
         }
         let settings = statement.settings();
-        let (mut exprs, plan, fields) =
-            match descriptor(kind, id, request, self.schema(), settings)? {
-                Binding::Bound(descriptor) => descriptor,
-                Binding::Native(reason) => return Ok(Binding::Native(reason)),
-            };
+        let (mut exprs, plan, fields) = match descriptor(kind, id, request, self, settings)? {
+            Binding::Bound(descriptor) => descriptor,
+            Binding::Native(reason) => return Ok(Binding::Native(reason)),
+        };
         if kind != AggregateKind::Hash {
             // Decode keys before arguments and evaluate them as one part.
             exprs.keys.append(&mut exprs.arguments);
@@ -773,6 +801,14 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
             }
             tiforth_types::check_declared_at(&self.declared, page, 0..page.num_rows())
                 .map_err(diagnostic)?;
+            #[cfg(feature = "testexport")]
+            if self.stages.emitted().is_none() {
+                let first = page.columns().first().map(|first| first.as_any());
+                let counts = first.and_then(|any| any.downcast_ref::<arrow_array::Int64Array>());
+                if let Some(counts) = counts {
+                    crate::tiforth_count_test::capture(self.head.quota.pool(), counts);
+                }
+            }
         }
         Ok(step)
     }
@@ -824,8 +860,6 @@ impl<Src: BatchExecutor> BlockingExec<Src> {
                 Step::Output(None) => break,
                 Step::Input => return Err(diagnostic("input requested after EOF")),
             };
-            #[cfg(test)]
-            self.head.budget.on_collected_page();
             count = count
                 .checked_add(page.num_rows())
                 .filter(|&n| n <= expected)
@@ -1352,14 +1386,82 @@ fn a_refused_hash_aggregate_leaves_the_fragment_unchanged() {
     assert_eq!(builder.input_tasks(), two);
 }
 
+/// The nodes above an aggregate read its COUNT as Go does, signed, so that
+/// `COUNT(*) + 1` has its declared type. The fragment hands it on unsigned, as
+/// native executors do, also through a TopN and a Projection.
 #[test]
-fn top_n_collection_yields_between_output_pages_without_losing_rows() {
-    use std::{
-        future::{Future, poll_fn},
-        task::Context,
+fn a_count_leaves_the_fragment_with_its_native_type() {
+    use tipb::ScalarFuncSig;
+    use tipb_helper::ExprDefBuilder;
+
+    let bigint = || FieldTypeTp::LongLong;
+    let input: [FieldType; 1] = [bigint().into()];
+    let mut request = Aggregation::default();
+    request
+        .mut_group_by()
+        .push(ExprDefBuilder::column_ref(0, bigint()).build());
+    let mut count = ExprDefBuilder::aggr_func(ExprType::Count, bigint())
+        .push_child(ExprDefBuilder::constant_int(1))
+        .build();
+    count.set_agg_func_mode(AggFunctionMode::Partial1Mode);
+    request.mut_agg_func().push(count);
+    let config = Arc::new(EvalConfig::default());
+    let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+    let statement = RequestStatement::new(settings);
+    let quota = OperatorMemory::from(Arc::new(MemoryQuota::new(1 << 24)));
+    let mut builder = Builder::new(&input, config, quota.host(), NonZeroUsize::MIN);
+    let flags = |builder: &Builder| {
+        let unsigned = |fields: &[FieldType]| -> Vec<_> {
+            let fields = fields.iter();
+            fields.map(|f| f.as_accessor().is_unsigned()).collect()
+        };
+        (unsigned(builder.schema()), unsigned(&builder.handed()))
     };
 
-    use futures::executor::block_on;
+    let node = (1, ExecType::TypeAggregation, "native-count");
+    let kind = AggregateKind::Hash;
+    let bound = builder.aggregate(kind, node, &request, &statement, &quota, Budget::default());
+    assert!(matches!(bound.unwrap(), Binding::Bound(())));
+    assert_eq!(flags(&builder), (vec![false, false], vec![true, false]));
+
+    let mut top_n = tipb::TopN::default();
+    top_n.set_limit(3);
+    let mut by = tipb::ByItem::default();
+    by.set_expr(ExprDefBuilder::column_ref(1, bigint()).build());
+    top_n.mut_order_by().push(by);
+    let bound = builder.top_n(
+        2,
+        "native-count",
+        &top_n,
+        &statement,
+        &quota,
+        Budget::default(),
+    );
+    assert!(matches!(bound.unwrap(), Binding::Bound(())));
+    assert_eq!(flags(&builder), (vec![false, false], vec![true, false]));
+
+    let mut projection = tipb::Projection::default();
+    let sum = ExprDefBuilder::scalar_func(ScalarFuncSig::PlusInt, bigint())
+        .push_child(ExprDefBuilder::column_ref(0, bigint()))
+        .push_child(ExprDefBuilder::constant_int(1));
+    for expr in [
+        ExprDefBuilder::column_ref(1, bigint()).build(),
+        sum.build(),
+        ExprDefBuilder::column_ref(0, bigint()).build(),
+    ] {
+        projection.mut_exprs().push(expr);
+    }
+    let bound = builder.projection(3, "native-count", &projection, &statement);
+    assert!(matches!(bound.unwrap(), Binding::Bound(())));
+    let read = vec![false, false, false];
+    assert_eq!(flags(&builder), (read, vec![false, false, true]));
+}
+
+#[test]
+fn top_n_collects_every_output_page_after_a_yield() {
+    use std::{future::Future, task::Context};
+
+    use futures::{executor::block_on, task::noop_waker_ref};
     use tipb_helper::ExprDefBuilder;
 
     use crate::util::mock_executor::MockExecutor;
@@ -1395,7 +1497,6 @@ fn top_n_collection_yields_between_output_pages_without_losing_rows() {
     let config = Arc::new(EvalConfig::default());
     let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
     let budget = Budget::default();
-    budget.observe_collection();
     let plan = BlockingPlan::bind_top_n(
         &top,
         src.schema(),
@@ -1415,22 +1516,15 @@ fn top_n_collection_yields_between_output_pages_without_losing_rows() {
         assert_eq!(partial.is_drained.unwrap(), BatchExecIsDrain::Remain);
         assert!(partial.logical_rows.is_empty());
     }
+    budget.expire_slice();
     let result = {
         let mut last = std::pin::pin!(exec.next_batch(width));
-        let mut seen = false;
-        block_on(poll_fn(|cx: &mut Context<'_>| {
-            let progress = last.as_mut().poll(cx);
-            if progress.is_pending() && budget.yielding() && budget.collected() == 1 {
-                seen = true;
-            }
-            if progress.is_ready() {
-                assert!(seen, "no time slice boundary after the first packed page");
-            }
-            progress
-        }))
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(last.as_mut().poll(&mut cx).is_pending());
+        assert!(budget.yielding());
+        block_on(last)
     };
     assert_eq!(result.is_drained.unwrap(), BatchExecIsDrain::Drain);
-    assert_eq!(budget.collected(), 3);
     assert_eq!(result.logical_rows.len(), total);
     let values = result.physical_columns[0].decoded().to_int_vec();
     for (i, row) in result.logical_rows.iter().enumerate() {
@@ -1438,6 +1532,447 @@ fn top_n_collection_yields_between_output_pages_without_losing_rows() {
     }
     drop(exec);
     assert_eq!(quota.in_use(), 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        future::Future,
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    use futures::{executor::block_on, task::noop_waker_ref};
+    use tikv_util::deadline::Deadline;
+    use tipb_helper::ExprDefBuilder;
+
+    use super::*;
+    use crate::util::mock_executor::MockExecutor;
+
+    fn key() -> FieldType {
+        FieldTypeBuilder::new()
+            .tp(FieldTypeTp::LongLong)
+            .flag(FieldTypeFlag::NOT_NULL)
+            .build()
+    }
+
+    fn batch(keys: &[i64], rows: &[usize], drained: BatchExecIsDrain) -> BatchExecuteResult {
+        let values = keys.iter().copied().map(Some).collect::<Vec<_>>();
+        BatchExecuteResult {
+            physical_columns: vec![VectorValue::Int(values.into())].into(),
+            logical_rows: rows.to_vec(),
+            warnings: EvalWarnings::default(),
+            is_drained: Ok(drained),
+        }
+    }
+
+    /// `SELECT COUNT(k), k GROUP BY k` over `pages`.
+    fn count(
+        pages: Vec<BatchExecuteResult>,
+        quota: &Arc<MemoryQuota>,
+        tasks: usize,
+        budget: Budget,
+    ) -> BlockingExec<MockExecutor> {
+        let column = || ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong);
+        let mut request = Aggregation::default();
+        request.mut_group_by().push(column().build());
+        request.mut_agg_func().push(
+            ExprDefBuilder::aggr_func(ExprType::Count, FieldTypeTp::LongLong)
+                .push_child(column())
+                .build(),
+        );
+        let src = MockExecutor::new(vec![key()], pages);
+        let config = Arc::new(EvalConfig::default());
+        let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
+        BlockingPlan::bind_aggregate(
+            AggregateKind::Hash,
+            &request,
+            src.schema(),
+            config,
+            &RequestStatement::new(settings),
+            quota.clone().into(),
+            NonZeroUsize::new(tasks).unwrap(),
+            "",
+            budget,
+        )
+        .unwrap()
+        .into_option()
+        .expect("a grouped COUNT binds")
+        .build(src)
+    }
+
+    fn long_count(budget: Budget, quota: &Arc<MemoryQuota>) -> BlockingExec<MockExecutor> {
+        let slots: Vec<_> = (0..1024).collect();
+        let keys: Vec<_> = slots.iter().map(|i| (i % 32) as i64).collect();
+        let pages = (0..128)
+            .map(|i| {
+                let drained = if i == 127 {
+                    BatchExecIsDrain::Drain
+                } else {
+                    BatchExecIsDrain::Remain
+                };
+                batch(&keys, &slots, drained)
+            })
+            .collect();
+        count(pages, quota, 1, budget)
+    }
+
+    /// Drains the executor at one runner demand; returns the (key, count) rows
+    /// and the size of each non-empty result page.
+    fn drain_counts(
+        exec: &mut BlockingExec<MockExecutor>,
+        demand: usize,
+    ) -> (Vec<(i64, i64)>, Vec<usize>) {
+        let mut received = Vec::new();
+        let mut pages = Vec::new();
+        loop {
+            let output = block_on(exec.next_batch(demand));
+            let drained = output.is_drained.unwrap();
+            assert!(output.logical_rows.len() <= BATCH_MAX_SIZE);
+            if !output.logical_rows.is_empty() {
+                pages.push(output.logical_rows.len());
+                let counts = output.physical_columns[0].decoded().to_int_vec();
+                let keys = output.physical_columns[1].decoded().to_int_vec();
+                for i in output.logical_rows {
+                    received.push((keys[i].unwrap(), counts[i].unwrap()));
+                }
+            }
+            if drained == BatchExecIsDrain::Drain {
+                return (received, pages);
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_aggregate_yields_the_only_worker_to_a_short_request() {
+        use std::sync::mpsc;
+        let watchdog = Duration::from_secs(20);
+        let pool = yatp::pool::Builder::new("aggregate-fairness")
+            .max_thread_count(1)
+            .build_future_pool();
+        let (started, ready) = mpsc::channel();
+        let (go, resume) = mpsc::channel();
+        let (sent, results) = mpsc::channel();
+        let large = sent.clone();
+        pool.spawn(async move {
+            let quota = Arc::new(MemoryQuota::new(16 << 20));
+            let budget = Budget::default();
+            let mut exec = long_count(budget.clone(), &quota);
+            assert_eq!(
+                exec.next_batch(32).await.is_drained.unwrap(),
+                BatchExecIsDrain::Remain
+            );
+            assert_eq!(exec.src.results.len(), 127);
+            // Queue the short request only after the large one is running.
+            started.send(()).unwrap();
+            resume.recv_timeout(watchdog).unwrap();
+            budget.expire_slice();
+            let mut counts = Vec::new();
+            loop {
+                let result = exec.next_batch(32).await;
+                if !result.logical_rows.is_empty() {
+                    let values = result.physical_columns[0].decoded().to_int_vec();
+                    counts.extend(result.logical_rows.iter().map(|&i| values[i].unwrap()));
+                }
+                if result.is_drained.unwrap() == BatchExecIsDrain::Drain {
+                    break;
+                }
+            }
+            assert_eq!(counts, vec![4096; 32]);
+            drop(exec);
+            assert_eq!(quota.in_use(), 0);
+            large.send("long").unwrap();
+        });
+        ready.recv_timeout(watchdog).unwrap();
+        pool.spawn(async move {
+            let quota = Arc::new(MemoryQuota::new(1 << 20));
+            let pages = vec![batch(&[9], &[0], BatchExecIsDrain::Drain)];
+            let mut exec = count(pages, &quota, 1, Budget::default());
+            let mut counts = Vec::new();
+            loop {
+                let page = exec.next_batch(1).await;
+                if !page.logical_rows.is_empty() {
+                    counts.extend(page.physical_columns[0].decoded().to_int_vec());
+                }
+                if page.is_drained.unwrap() == BatchExecIsDrain::Drain {
+                    break;
+                }
+            }
+            assert_eq!(counts, [Some(1)]);
+            drop(exec);
+            assert_eq!(quota.in_use(), 0);
+            sent.send("short").unwrap();
+        });
+        go.send(()).unwrap();
+        assert_eq!(results.recv_timeout(watchdog).unwrap(), "short");
+        assert_eq!(results.recv_timeout(watchdog).unwrap(), "long");
+    }
+
+    #[test]
+    fn aggregate_deadline_during_cpu_yield_stops_before_the_next_source_read() {
+        let quota = Arc::new(MemoryQuota::new(16 << 20));
+        let deadline = Deadline::from_now(Duration::from_millis(250));
+        let budget = Budget::new(Some(deadline));
+        let mut exec = long_count(budget.clone(), &quota);
+        let first = block_on(exec.next_batch(32));
+        assert_eq!(first.is_drained.unwrap(), BatchExecIsDrain::Remain);
+        assert_eq!(exec.src.results.len(), 127);
+        budget.expire_slice();
+        {
+            // The slice ends between reading a page and working on it.
+            let mut next = std::pin::pin!(exec.next_batch(32));
+            let mut cx = Context::from_waker(noop_waker_ref());
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            assert!(budget.yielding());
+            std::thread::sleep(deadline.remaining_duration() + Duration::from_millis(5));
+            assert!(deadline.check().is_err());
+            let Poll::Ready(stopped) = next.as_mut().poll(&mut cx) else {
+                panic!("the deadline ends the call");
+            };
+            stopped.is_drained.unwrap_err();
+        }
+        assert_eq!(exec.src.results.len(), 126);
+        drop(exec);
+        assert_eq!(quota.in_use(), 0);
+    }
+
+    #[test]
+    fn draining_a_result_rechecks_the_request_slice() {
+        let keys: Vec<_> = (0..2 * BATCH_MAX_SIZE as i64).collect();
+        let rows: Vec<_> = (0..keys.len()).collect();
+        let quota = Arc::new(MemoryQuota::new(16 << 20));
+        let budget = Budget::default();
+        let pages = vec![batch(&keys, &rows, BatchExecIsDrain::Drain)];
+        let mut exec = count(pages, &quota, 1, budget.clone());
+        // The first call reads the scan.
+        assert!(block_on(exec.next_batch(1)).logical_rows.is_empty());
+        let first = block_on(exec.next_batch(1));
+        assert_eq!(first.logical_rows.len(), BATCH_MAX_SIZE);
+        budget.expire_slice();
+        {
+            let mut next = std::pin::pin!(exec.next_batch(1));
+            let mut cx = Context::from_waker(noop_waker_ref());
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            assert!(budget.yielding());
+            assert_eq!(block_on(next).logical_rows.len(), BATCH_MAX_SIZE);
+        }
+        let end = block_on(exec.next_batch(1));
+        assert_eq!(end.is_drained.unwrap(), BatchExecIsDrain::Drain);
+        drop(exec);
+        assert_eq!(quota.in_use(), 0);
+    }
+
+    #[test]
+    fn a_key_keeps_a_late_physical_null_until_host_receipt() {
+        let mut page = batch(
+            &[5; 12],
+            &(0..12).collect::<Vec<_>>(),
+            BatchExecIsDrain::Drain,
+        );
+        let mut values = vec![Some(5); 12];
+        values[9] = None;
+        page.physical_columns = vec![VectorValue::Int(values.into())].into();
+        let quota = Arc::new(MemoryQuota::new(1024 * 1024));
+        let mut exec = count(vec![page], &quota, 1, Budget::default());
+        assert!(block_on(exec.next_batch(32)).logical_rows.is_empty());
+        let result = block_on(exec.next_batch(32));
+        let error = result.is_drained.unwrap_err().to_string();
+        assert!(error.contains("NullabilityViolation"), "{error}");
+        assert!(result.logical_rows.is_empty());
+        drop(exec);
+        assert_eq!(quota.in_use(), 0);
+    }
+
+    #[test]
+    fn the_run_asks_for_a_page_without_waiting_for_it() {
+        for width in [1, 4] {
+            for cancelled in [true, false] {
+                let pages = vec![
+                    batch(&[3, 9, 9], &[0, 1, 2], BatchExecIsDrain::Remain),
+                    batch(&[3, 9], &[0, 1], BatchExecIsDrain::Drain),
+                ];
+                let quota = Arc::new(MemoryQuota::new(1024 * 1024));
+                let mut exec = count(pages, &quota, width, Budget::default());
+                // Asking again changes nothing, and an empty page that is not
+                // the last one is no page.
+                for _ in 0..2 {
+                    assert!(matches!(
+                        block_on(exec.run().unwrap().next()),
+                        Ok(Step::Input)
+                    ));
+                    assert!(quota.in_use() > 0);
+                    exec.run().unwrap().supply(None, false).unwrap();
+                }
+                if !cancelled {
+                    let (mut rows, _) = drain_counts(&mut exec, 32);
+                    rows.sort_unstable();
+                    assert_eq!(rows, [(3, 2), (9, 3)]);
+                }
+                drop(exec);
+                assert_eq!(quota.in_use(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_page_error_precedes_its_payload_and_releases_the_run() {
+        for width in [1, 4] {
+            let mut input = batch(&[3], &[0], BatchExecIsDrain::Drain);
+            input.is_drained = Err(diagnostic("first page failure"));
+            input.physical_columns = LazyBatchColumnVec::empty();
+            let quota = Arc::new(MemoryQuota::new(1024 * 1024));
+            let mut exec = count(vec![input], &quota, width, Budget::default());
+            let failed = block_on(exec.next_batch(32));
+            assert!(failed.logical_rows.is_empty());
+            let error = failed.is_drained.unwrap_err().to_string();
+            assert!(error.contains("first page failure"), "{error}");
+            drop(exec);
+            assert_eq!(quota.in_use(), 0);
+        }
+    }
+
+    #[test]
+    fn each_call_reads_one_batch_even_an_empty_one() {
+        for width in [1, 4] {
+            let mut pages = Vec::new();
+            for key in 0..=width {
+                pages.push(batch(&[], &[], BatchExecIsDrain::Remain));
+                pages.push(batch(&[key as i64], &[0], BatchExecIsDrain::Remain));
+            }
+            pages.push(batch(&[], &[], BatchExecIsDrain::Drain));
+            let quota = Arc::new(MemoryQuota::new(1024 * 1024));
+            let mut exec = count(pages, &quota, width, Budget::default());
+            for _ in 0..2 * (width + 1) {
+                let before = exec.src.results.len();
+                let output = block_on(exec.next_batch(32));
+                assert_eq!(exec.src.results.len(), before - 1);
+                assert!(output.is_drained.unwrap().is_remain());
+                assert!(output.logical_rows.is_empty());
+            }
+            let (mut rows, _) = drain_counts(&mut exec, 32);
+            rows.sort_unstable();
+            let expected: Vec<_> = (0..=width).map(|k| (k as i64, 1)).collect();
+            assert_eq!(rows, expected);
+            assert_eq!(exec.src.results.len(), 0);
+            drop(exec);
+            assert_eq!(quota.in_use(), 0);
+        }
+    }
+
+    // Native aggregation returns all of its groups in one batch whatever the
+    // runner asks for. TiForth returns pages of up to one runner batch, also
+    // regardless of the demand, without losing or repeating a group.
+    #[test]
+    fn result_pages_ignore_the_runner_demand_up_to_one_batch() {
+        // One full result page and 65 more groups.
+        let keys: Vec<_> = (0..BATCH_MAX_SIZE as i64 + 65).collect();
+        let rows: Vec<_> = (0..keys.len()).collect();
+        for demand in [49, 20, 1] {
+            let pages = vec![batch(&keys, &rows, BatchExecIsDrain::Drain)];
+            let quota = Arc::new(MemoryQuota::new(1024 * 1024));
+            let mut exec = count(pages, &quota, 1, Budget::default());
+            let (mut received, pages) = drain_counts(&mut exec, demand);
+            assert_eq!(pages, [BATCH_MAX_SIZE, 65], "demand {demand}");
+            received.sort_unstable();
+            assert_eq!(received, keys.iter().map(|&k| (k, 1)).collect::<Vec<_>>());
+            drop(exec);
+            assert_eq!(quota.in_use(), 0);
+        }
+    }
+
+    // 513 groups come back as one page, as native returns them; 4096 groups
+    // as four full pages. The source arrives in runner-sized scan batches and
+    // the runner starts by asking for 32 rows.
+    #[test]
+    fn grouped_count_pages_for_513_and_4096_groups() {
+        for (groups, expected) in [(513_usize, vec![513]), (4096, vec![BATCH_MAX_SIZE; 4])] {
+            for tasks in [1, 4] {
+                let keys: Vec<_> = (0..groups as i64).rev().collect();
+                let mut batches = Vec::new();
+                let mut start = 0;
+                let mut size = 32;
+                while start < keys.len() {
+                    let end = (start + size).min(keys.len());
+                    let drained = if end == keys.len() {
+                        BatchExecIsDrain::Drain
+                    } else {
+                        BatchExecIsDrain::Remain
+                    };
+                    let rows: Vec<_> = (0..end - start).collect();
+                    batches.push(batch(&keys[start..end], &rows, drained));
+                    start = end;
+                    size = (size * 2).min(BATCH_MAX_SIZE);
+                }
+                let quota = Arc::new(MemoryQuota::new(4 * 1024 * 1024));
+                let mut exec = count(batches, &quota, tasks, Budget::default());
+                let (mut received, pages) = drain_counts(&mut exec, 32);
+                assert_eq!(pages, expected, "{groups} groups, {tasks} tasks");
+                received.sort_unstable();
+                let mut want: Vec<_> = keys.iter().map(|&k| (k, 1)).collect();
+                want.sort_unstable();
+                assert_eq!(received, want, "{groups} groups, {tasks} tasks");
+                drop(exec);
+                assert_eq!(quota.in_use(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_output_quota_error_follows_its_valid_prefix() {
+        // One full result page, then a second page of 65 groups.
+        let keys: Vec<_> = (0..BATCH_MAX_SIZE as i64 + 65).collect();
+        let rows: Vec<_> = (0..keys.len()).collect();
+        let pages = vec![batch(&keys, &rows, BatchExecIsDrain::Drain)];
+        let quota = Arc::new(MemoryQuota::new(1024 * 1024));
+        let mut exec = count(pages, &quota, 1, Budget::default());
+        assert!(block_on(exec.next_batch(32)).logical_rows.is_empty());
+        let first = block_on(exec.next_batch(32));
+        assert_eq!(first.logical_rows.len(), BATCH_MAX_SIZE);
+        assert!(first.is_drained.as_ref().unwrap().is_remain());
+        // The valid prefix was delivered. The next output page cannot be
+        // admitted, and the request fails after that prefix.
+        quota.set_capacity(quota.in_use());
+        let failed = block_on(exec.next_batch(32));
+        assert!(failed.logical_rows.is_empty());
+        let error = failed.is_drained.unwrap_err().to_string();
+        assert!(error.contains("Denied"), "{error}");
+        drop(first);
+        drop(exec);
+        assert_eq!(quota.in_use(), 0);
+    }
+
+    #[test]
+    fn parked_input_and_unread_output_release_the_quota_on_cancel() {
+        let quota = Arc::new(MemoryQuota::new(1024 * 1024));
+        let pages = vec![
+            batch(&[], &[], BatchExecIsDrain::Remain),
+            batch(&[-5, 8, 9], &[2, 0, 0], BatchExecIsDrain::Remain),
+            batch(&[-5, 8], &[1, 0], BatchExecIsDrain::Drain),
+        ];
+        let mut exec = count(pages, &quota, 1, Budget::default());
+        for _ in 0..2 {
+            let r = block_on(exec.next_batch(1));
+            assert!(r.is_drained.unwrap().is_remain());
+            assert!(r.logical_rows.is_empty());
+        }
+        assert!(quota.in_use() > 0);
+        drop(exec);
+        assert_eq!(quota.in_use(), 0);
+
+        // The second result page stays parked when the request is dropped
+        // after the first page.
+        let keys: Vec<_> = (0..BATCH_MAX_SIZE as i64 + 3).collect();
+        let rows: Vec<_> = (0..keys.len()).collect();
+        let pages = vec![batch(&keys, &rows, BatchExecIsDrain::Drain)];
+        let mut exec = count(pages, &quota, 1, Budget::default());
+        assert!(block_on(exec.next_batch(1)).logical_rows.is_empty());
+        let first = block_on(exec.next_batch(1));
+        assert_eq!(first.logical_rows.len(), BATCH_MAX_SIZE);
+        assert!(first.is_drained.unwrap().is_remain());
+        assert!(quota.in_use() > 0);
+        drop(exec);
+        assert_eq!(quota.in_use(), 0);
+    }
 }
 
 #[cfg(test)]

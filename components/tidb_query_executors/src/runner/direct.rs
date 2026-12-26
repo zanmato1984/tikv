@@ -38,7 +38,6 @@ const DIRECT: SiteId = SiteId::host(0x4b0b);
 const GATHER: SiteId = SiteId::host(0x4b0d);
 const DATUM_VALUES: SiteId = SiteId::host(0x4b02);
 const NARROWED: SiteId = SiteId::host(0x4b0a);
-const COUNT_KEYS: SiteId = SiteId::host(0x4b01);
 const STAGING: SiteId = SiteId::host(0x4b19);
 
 /// The scan columns: the INT handle, five integer widths (signed and
@@ -223,7 +222,6 @@ fn routes_use_summary_slots_and_count_only_successful_opens() {
                 TiforthOptions {
                     quota: enabled.then(|| Arc::new(MemoryQuota::new(64 << 20)).into()),
                     capture: Some(capture.clone()),
-                    ..TiforthOptions::default()
                 },
             )
         };
@@ -303,7 +301,6 @@ fn proto2_defaults_bind_null_and_reject_unspecified_like_native() {
             TiforthOptions {
                 quota: enabled.then(|| Arc::new(MemoryQuota::new(64 << 20)).into()),
                 capture: Some(capture.clone()),
-                ..TiforthOptions::default()
             },
         )
         .and_then(|mut runner| block_on(runner.handle_request()).map(|(response, _)| response))
@@ -487,18 +484,15 @@ fn selection_and_projection_share_decoded_columns() {
     let output = output.trace.lock().unwrap();
     // The filter decodes its column of every page; the Projection the others
     // of a page with survivors.
-    let (pages, kept) = (filter.stage_inputs.len(), output.stage_inputs.len());
+    let pages = filter.input_layouts.len();
+    let survivors = filter.source_pages.iter().map(|(.., survivors)| survivors);
+    let kept = survivors.filter(|rows| !rows.is_empty()).count();
     assert!(0 < kept && kept < pages);
     let columns = plain.grants(DIRECT) / pages;
     assert!(columns > 1);
     assert_eq!(watch.grants(DIRECT), pages + kept * (columns - 1));
-    assert!(filter.stage_inputs.iter().all(|page| page.len() == 1));
-    assert!(
-        output
-            .stage_inputs
-            .iter()
-            .all(|page| page.len() == width - 1)
-    );
+    let (input, ..) = output.projection_input.as_ref().unwrap();
+    assert_eq!(input.fields().len(), width - 1);
     assert_eq!(watch.grants(DATUM_VALUES), 0);
 }
 
@@ -739,16 +733,14 @@ fn tiforth_time_zone_system_node() {
     }
 }
 
-/// A grouped COUNT reads its key as a 64-bit word straight from the row:
-/// a TINYINT key with v2 payloads of one byte.
+/// A grouped COUNT reads its key straight from the row: a TINYINT key with v2
+/// payloads of one byte.
 #[test]
 fn grouped_count_key_from_row_format() {
     let request = grouped_count_request();
     let (rows, watch) = both(request, 2, true);
     assert!(rows.len() > 1);
     assert!(watch.grants(DIRECT) > 0);
-    // The key page is the scan's own buffer.
-    assert_eq!(watch.grants(COUNT_KEYS), 0);
 }
 
 /// A Selection at the root hands the scan's page to the response encoder:

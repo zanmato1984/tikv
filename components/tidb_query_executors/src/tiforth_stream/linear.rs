@@ -28,9 +28,7 @@ use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, FieldRef, Schema, SchemaRef};
 use async_trait::async_trait;
 use broken_pipeline::SharedSinkOp;
-#[cfg(feature = "testexport")]
-pub(crate) use pipes::CountTrace;
-use pipes::{DualPipe, Entry, LimitPipe, ProgramPipe, View};
+use pipes::{Entry, LimitPipe, ProgramPipe, View};
 pub(crate) use source::Charge;
 use source::{Host, Shared, Source, index};
 pub(crate) use stages::Stages;
@@ -65,13 +63,15 @@ use tipb::{ExecType, Expr, ExprType, FieldType, Selection};
 use watch::{Role as Watched, Watch};
 
 use super::*;
+#[cfg(feature = "testexport")]
+use crate::tiforth_projection_test::{Observer, lookup};
 use crate::{
     interface::*,
     runner::routes::Routes,
-    tiforth_count::{BlockingExec, BlockingHead, CountExec, CountHead, host_output_schema},
     tiforth_direct::{DirectChain, DirectColumns, DirectPage},
+    tiforth_grouped::{BlockingExec, BlockingHead, count_field, host_output_schema},
     tiforth_projection::{
-        DualLocate, check_dual_locate, diagnostic, reads_boolean_upstream,
+        diagnostic,
         resolved::{
             Binding, Conditions, InputColumns, Role, Scope, SourceColumns, projection_fields,
             report, requires_native_typed_value,
@@ -79,11 +79,6 @@ use crate::{
     },
     tiforth_resolved::RequestStatement,
     tiforth_wire::WriteBack,
-};
-#[cfg(feature = "testexport")]
-use crate::{
-    tiforth_bigint::observed_schema,
-    tiforth_projection_test::{Observer, lookup},
 };
 
 /// The executors that read one page.
@@ -100,16 +95,6 @@ struct Segment {
 /// What one pipe does. Later executors can extend the last one.
 enum Step {
     Program(Program),
-    Dual {
-        locate: Box<DualLocate>,
-        segment: usize,
-        columns: [usize; 3],
-        output: SchemaRef,
-        stage: usize,
-        entry: Option<usize>,
-        #[cfg(feature = "testexport")]
-        observer: Option<Observer>,
-    },
     Limit {
         limit: Arc<Limit>,
         stage: usize,
@@ -149,7 +134,6 @@ enum Output {
 enum Producer {
     /// Streaming pipes over the scan.
     Scan,
-    Count(Box<CountHead>),
     Blocking(Box<BlockingHead>),
 }
 
@@ -158,6 +142,8 @@ pub(crate) struct Builder {
     /// The columns of the scan, and those the last node hands on.
     native: Arc<[FieldType]>,
     fields: Arc<[FieldType]>,
+    /// Which of `fields` hold a COUNT: see [`Self::handed`].
+    counts: Vec<bool>,
     config: Arc<EvalConfig>,
     memory: HostMemory,
     /// The tasks of the input stage.
@@ -195,6 +181,7 @@ impl Builder {
         let native: Arc<[FieldType]> = fields.into();
         Self {
             fields: native.clone(),
+            counts: vec![false; native.len()],
             native,
             config,
             memory,
@@ -217,26 +204,32 @@ impl Builder {
         }
     }
 
-    /// The fragment of a grouped COUNT that reads its key by itself. Its
-    /// pages are `[key, count]`.
-    pub(crate) fn after_count(
-        slot: usize,
-        count: CountHead,
-        config: Arc<EvalConfig>,
-    ) -> Result<Self> {
-        let memory = count.quota.host();
-        let mut builder = Self::new(&count.plan.schema, config, memory, NonZeroUsize::MIN);
-        // TiKV's COUNT columns are `[count, key]`.
-        let slots = &count.plan.slots;
-        builder.aliases = Some(slots.iter().map(|&slot| usize::from(slot == 0)).collect());
-        let page = count.aggregate.output_schema().clone();
-        builder.producer = Producer::Count(Box::new(count));
-        builder.breaker_node(slot, ExecType::TypeAggregation, "", page);
-        Ok(builder)
-    }
-
+    /// The columns of the last node, as the next one reads them.
     pub(crate) fn schema(&self) -> &[FieldType] {
         &self.fields
+    }
+
+    pub(crate) fn counts(&self) -> &[bool] {
+        &self.counts
+    }
+
+    /// Whether `expr` is a plain column that holds a COUNT.
+    pub(crate) fn is_count(&self, expr: &Expr) -> bool {
+        crate::tiforth_field::column_offset(expr)
+            .is_some_and(|slot| self.counts.get(slot) == Some(&true))
+    }
+
+    /// The columns of the last node, as the fragment hands them on. A COUNT is
+    /// a signed BIGINT to Go and to the nodes of the fragment, but unsigned to
+    /// native executors and in the response of a native request.
+    pub(crate) fn handed(&self) -> Arc<[FieldType]> {
+        if !self.counts.contains(&true) {
+            return self.fields.clone();
+        }
+        let fields = self.fields.iter().zip(&self.counts);
+        fields
+            .map(|(field, &count)| if count { count_field() } else { field.clone() })
+            .collect()
     }
 
     pub(crate) fn config(&self) -> &Arc<EvalConfig> {
@@ -266,14 +259,14 @@ impl Builder {
         segment.input.truncate(mark);
     }
 
-    /// Run `f` with the columns of the segment and what its expressions bind
-    /// against.
-    fn scoped<T>(
+    /// Bind expressions over the page of the last node.
+    pub(crate) fn bind(
         &mut self,
+        exprs: &[Expr],
         statement: &RequestStatement,
         id: &str,
-        f: impl FnOnce(&mut InputColumns, &Scope<'_>) -> Result<T>,
-    ) -> Result<T> {
+        role: Role,
+    ) -> Result<Binding<Vec<BoundExpression>>> {
         let segment = self.segments.last_mut().expect("a segment");
         let page = segment.page.as_ref().filter(|_| segment.projected);
         let scope = Scope {
@@ -284,22 +277,11 @@ impl Builder {
             statement,
             id,
         };
-        let result = f(&mut segment.input, &scope)?;
+        let result = segment.input.bind(exprs, &scope, role)?;
         if self.context.is_none() {
             self.context = Some(statement.context()?);
         }
         Ok(result)
-    }
-
-    /// Bind expressions over the page of the last node.
-    pub(crate) fn bind(
-        &mut self,
-        exprs: &[Expr],
-        statement: &RequestStatement,
-        id: &str,
-        role: Role,
-    ) -> Result<Binding<Vec<BoundExpression>>> {
-        self.scoped(statement, id, |input, scope| input.bind(exprs, scope, role))
     }
 
     /// A new stage. Stage 0 is the scan page.
@@ -358,8 +340,11 @@ impl Builder {
                 + expr.get_children().iter().map(work).sum::<u64>()
         }
         let conditions = desc.get_conditions();
-        if desc.has_child() || !desc.get_rpn_conditions().is_empty() || conditions.is_empty() {
-            return Ok(Binding::Native("K28".into()));
+        if conditions.is_empty() {
+            // As native does, it forwards its rows: it has no pipe.
+            let stage = self.charges.len() - 1;
+            self.node(slot, ExecType::TypeSelection, stage, false, id);
+            return Ok(Binding::Bound(()));
         }
         if requires_native_typed_value(conditions, &self.fields, &self.config) {
             return Ok(Binding::Native("K12".into()));
@@ -413,18 +398,6 @@ impl Builder {
         statement: &RequestStatement,
     ) -> Result<Binding<()>> {
         let exprs = desc.get_exprs();
-        if desc.has_child() || !desc.get_rpn_exprs().is_empty() {
-            return Ok(Binding::Native("K28".into()));
-        }
-        let segment = self.segment();
-        let page = segment.page.as_ref().filter(|_| segment.projected);
-        // LOCATE reads each slot as its FieldType declares it.
-        if !reads_boolean_upstream(exprs, page.map(|page| &page.fields()[..])) {
-            if let Some(locate) = check_dual_locate(desc, &self.fields, statement.settings()) {
-                self.dual(slot, id, desc, locate, statement)?;
-                return Ok(Binding::Bound(()));
-            }
-        }
         if requires_native_typed_value(exprs, &self.fields, &self.config) {
             return Ok(Binding::Native("K12".into()));
         }
@@ -440,6 +413,7 @@ impl Builder {
                 return Ok(Binding::Native(reason));
             }
         };
+        self.counts = exprs.iter().map(|expr| self.is_count(expr)).collect();
         if let Some(offsets) = self.moved(exprs) {
             self.restore(mark);
             self.alias(slot, id, &offsets, fields);
@@ -491,37 +465,6 @@ impl Builder {
         });
     }
 
-    fn dual(
-        &mut self,
-        slot: usize,
-        id: &str,
-        desc: &tipb::Projection,
-        locate: DualLocate,
-        statement: &RequestStatement,
-    ) -> Result<()> {
-        let operands = DualLocate::operands(desc);
-        let columns = self.scoped(statement, id, |input, scope| {
-            input.operands(desc.get_exprs(), operands, scope)
-        })?;
-        let columns = columns.try_into().expect("LOCATE has three operands");
-        let output = locate.output_schema();
-        let fields = locate.outputs.to_vec();
-        let entry = self.uncounted.take();
-        let stage = self.stage(None);
-        self.steps.push(Step::Dual {
-            locate: Box::new(locate),
-            segment: self.segments.len() - 1,
-            columns,
-            output: output.clone(),
-            stage,
-            entry,
-            #[cfg(feature = "testexport")]
-            observer: lookup(id),
-        });
-        self.projected(slot, id, stage, output, fields);
-        Ok(())
-    }
-
     /// The columns `exprs` move, if they are plain columns of the scan or of
     /// a breaker, each read once. A Projection's page has one writer for each
     /// slot, so its columns are not moved.
@@ -536,7 +479,7 @@ impl Builder {
         exprs
             .iter()
             .map(|expr| {
-                let slot = crate::tiforth_bigint::column_offset(expr)?;
+                let slot = crate::tiforth_field::column_offset(expr)?;
                 (!std::mem::replace(seen.get_mut(slot)?, true)).then_some(slot)
             })
             .collect()
@@ -544,10 +487,6 @@ impl Builder {
 
     /// A Projection that only moves columns has no pipe.
     fn alias(&mut self, slot: usize, id: &str, offsets: &[usize], fields: Vec<FieldType>) {
-        #[cfg(feature = "testexport")]
-        if let Some(observer) = lookup(id) {
-            observer.lock().unwrap().aliases += 1;
-        }
         self.fields = fields.into();
         self.aliases = Some(match &self.aliases {
             None => offsets.to_vec(),
@@ -600,12 +539,7 @@ impl Builder {
             let _stage = self.stage(charge);
             #[cfg(feature = "testexport")]
             if let Some(watch) = _grouped.and_then(lookup) {
-                let role = if outputs.is_empty() {
-                    Watched::Keys
-                } else {
-                    Watched::Arguments
-                };
-                self.watched[_stage] = Some((watch, role));
+                self.watched[_stage] = Some((watch, Watched::Grouped));
             }
             outputs.push(part);
         }
@@ -623,11 +557,11 @@ impl Builder {
         (slot, tp, id): (usize, ExecType, &str),
         sink: SharedSinkOp<Types>,
         page: SchemaRef,
-        fields: Vec<FieldType>,
+        (fields, counts): (Vec<FieldType>, Vec<bool>),
         head: BlockingHead,
     ) {
         self.steps.push(Step::Sink(sink));
-        self.breaker((slot, tp, id), page, fields, head);
+        self.breaker((slot, tp, id), page, (fields, counts), head);
     }
 
     /// Like [`Self::sink`], for an ordered aggregate, which hands on a group
@@ -637,30 +571,27 @@ impl Builder {
         (slot, tp, id): (usize, ExecType, &str),
         pipe: SharedPipeOp<Types>,
         page: SchemaRef,
-        fields: Vec<FieldType>,
+        (fields, counts): (Vec<FieldType>, Vec<bool>),
         head: BlockingHead,
     ) {
         self.steps.push(Step::Pipe(pipe));
-        self.breaker((slot, tp, id), page, fields, head);
+        self.breaker((slot, tp, id), page, (fields, counts), head);
     }
 
     fn breaker(
         &mut self,
         (slot, tp, id): (usize, ExecType, &str),
         page: SchemaRef,
-        fields: Vec<FieldType>,
+        (fields, counts): (Vec<FieldType>, Vec<bool>),
         head: BlockingHead,
     ) {
         if self.depth == 0 {
             self.tasks = head.tasks;
             self.producer = Producer::Blocking(Box::new(head));
         }
-        self.breaker_node(slot, tp, id, page.clone());
         self.fields = fields.into();
+        self.counts = counts;
         self.aliases = None;
-    }
-
-    fn breaker_node(&mut self, slot: usize, tp: ExecType, id: &str, page: SchemaRef) {
         let stage = self.stage(None);
         self.node(slot, tp, stage, true, id);
         if self.depth == 0 {
@@ -685,22 +616,18 @@ impl Builder {
         let Some(page) = &self.segment().page else {
             return Ok(None);
         };
+        let fields = self.handed();
         match &self.aliases {
-            None => host_output_schema(page, &self.fields),
-            Some(slots) => host_output_schema(
-                &Arc::new(page.project(slots).map_err(diagnostic)?),
-                &self.fields,
-            ),
+            None => host_output_schema(page, &fields),
+            Some(slots) => {
+                host_output_schema(&Arc::new(page.project(slots).map_err(diagnostic)?), &fields)
+            }
         }
         .map(Some)
     }
 
     /// Build the pipes.
-    fn compile(
-        self,
-        routes: &Routes,
-        #[cfg(feature = "testexport")] mut count: Option<CountTrace>,
-    ) -> Result<Compiled> {
+    fn compile(self, routes: &Routes) -> Result<Compiled> {
         let Self {
             native,
             config,
@@ -756,10 +683,8 @@ impl Builder {
                     )
                 })
         });
-        let mut entry = |stage: Option<usize>| Entry {
+        let entry = |stage: Option<usize>| Entry {
             shared: shared.clone(),
-            #[cfg(feature = "testexport")]
-            count: stage.and_then(|_| count.take()),
             stage,
         };
         let mut breakers = Vec::new();
@@ -769,45 +694,17 @@ impl Builder {
                 Step::Program(program) => {
                     let segment = &segments[program.segment];
                     let schema = &schemas[program.segment];
+                    let entry = entry(program.entry);
                     let tasks = if breakers.is_empty() { tasks.get() } else { 1 };
                     Arc::new(program.build(
                         segment,
                         schema,
                         &shared,
-                        &mut entry,
+                        entry,
                         programs.clone().expect("a program was bound"),
                         &memory,
                         tasks,
                     )?)
-                }
-                Step::Dual {
-                    locate,
-                    segment,
-                    columns,
-                    output,
-                    stage,
-                    entry: from,
-                    #[cfg(feature = "testexport")]
-                    observer,
-                } => {
-                    let input = &segments[segment].input.columns;
-                    let fields = columns.map(|at| schemas[segment].fields()[at].clone());
-                    Arc::new(DualPipe {
-                        projection: locate.build(
-                            output,
-                            memory.clone(),
-                            #[cfg(feature = "testexport")]
-                            observer,
-                        ),
-                        columns,
-                        view: View {
-                            slots: columns.iter().map(|&at| input[at].slot).collect(),
-                            schema: Arc::new(Schema::new(fields.to_vec())),
-                        },
-                        scan: segments[segment].page.is_none(),
-                        stage,
-                        entry: entry(from),
-                    })
                 }
                 Step::Limit {
                     limit,
@@ -865,7 +762,7 @@ impl Builder {
             .columns
             .iter()
             .zip(&input.arrow)
-            .map(|(column, field)| (column.slot, Some(field.clone())))
+            .map(|(column, field)| (column.slot, field.clone()))
             .collect()
     }
 
@@ -881,22 +778,18 @@ impl Builder {
             .and_then(|chain| {
                 let needs = self.direct_needs();
                 if declared.is_some() {
-                    return chain.replace(needs, false);
+                    return chain.replace(needs);
                 }
-                let handle = chain.pass(Some(needs));
+                let handle = chain.pass(needs);
                 if let Some(offsets) = &self.aliases {
                     chain.aliases(offsets);
                 }
                 handle
             })
             .unwrap_or_default();
-        let fields = self.fields.clone();
+        let fields = self.handed();
         let aliases = self.aliases.clone();
-        let compiled = self.compile(
-            routes,
-            #[cfg(feature = "testexport")]
-            None,
-        )?;
+        let compiled = self.compile(routes)?;
         Ok(Stream::new(
             src, compiled, fields, declared, aliases, direct, routes,
         ))
@@ -914,55 +807,14 @@ impl Builder {
         };
         let declared = self.delivered()?.expect("a breaker made the page");
         let direct = chain
-            .and_then(|chain| chain.replace(self.direct_needs(), false))
+            .and_then(|chain| chain.replace(self.direct_needs()))
             .unwrap_or_default();
-        let fields = self.fields.clone();
+        let fields = self.handed();
         let aliases = self.aliases.clone();
-        let compiled = self.compile(
-            routes,
-            #[cfg(feature = "testexport")]
-            None,
-        )?;
+        let compiled = self.compile(routes)?;
         Ok(BlockingExec::new(
             src, *head, compiled, fields, declared, aliases, direct, routes,
         ))
-    }
-
-    /// Run a grouped COUNT over `src`.
-    pub(crate) fn finish_count<Src: BatchExecutor>(
-        mut self,
-        src: Src,
-        chain: Option<&mut DirectChain>,
-        routes: &Routes,
-    ) -> Result<CountExec<Src>> {
-        let Producer::Count(mut head) = std::mem::replace(&mut self.producer, Producer::Scan)
-        else {
-            return Err(diagnostic("a fragment without a COUNT"));
-        };
-        // Its own pages keep both columns, whatever the host reads of them.
-        let declared = if self.segments.len() == 2 {
-            let aliases = self.aliases.as_deref().expect("the slots of a COUNT");
-            head.plan.slots = aliases.iter().map(|&at| usize::from(at == 0)).collect();
-            None
-        } else {
-            head.plan.slots.clear();
-            self.delivered()?
-        };
-        head.plan.schema = self.fields.to_vec();
-        let direct = chain
-            .and_then(|chain| chain.replace(head.plan.direct_needs(), true))
-            .unwrap_or_default();
-        #[cfg(feature = "testexport")]
-        let trace = CountTrace {
-            observer: head.plan.observer.clone(),
-            quota: head.quota.pool().clone(),
-        };
-        let compiled = self.compile(
-            routes,
-            #[cfg(feature = "testexport")]
-            Some(trace),
-        )?;
-        CountExec::new(src, *head, compiled, declared, direct, routes)
     }
 
     pub(crate) fn finish_dag<Src: BatchExecutor + 'static>(
@@ -973,7 +825,6 @@ impl Builder {
     ) -> Result<Box<dyn BatchExecutor<StorageStats = Src::StorageStats>>> {
         Ok(match self.producer {
             Producer::Scan => Box::new(self.finish(src, chain, routes)?),
-            Producer::Count(_) => Box::new(self.finish_count(src, chain, routes)?),
             Producer::Blocking(_) => Box::new(self.finish_blocking(src, chain, routes)?),
         })
     }
@@ -1009,7 +860,7 @@ impl Program {
         segment: &Segment,
         schema: &SchemaRef,
         shared: &Arc<Shared>,
-        entry: &mut impl FnMut(Option<usize>) -> Entry,
+        entry: Entry,
         config: ExpressionConfig,
         memory: &HostMemory,
         tasks: usize,
@@ -1083,7 +934,7 @@ impl Program {
             name,
             view,
             forwards,
-            entry: entry(self.entry),
+            entry,
             #[cfg(feature = "testexport")]
             first: self.first,
             #[cfg(feature = "testexport")]

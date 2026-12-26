@@ -149,7 +149,34 @@ fn tiforth_decimal_json_through_endpoint() {
     let large = json(Json::from_string("x".repeat(2 << 20)).unwrap());
     insert(&mut engine, 72, 1, vec![one.clone(), wide.clone(), large]);
     let near_zero = json(Json::from_f64(1e-12).unwrap());
-    insert(&mut engine, 73, 1, vec![one, wide, near_zero]);
+    insert(&mut engine, 73, 1, vec![one, wide, near_zero.clone()]);
+    // `WHERE j` over a JSON column, and whether Go and native TiKV keep the
+    // row. Go 455ad14a compares the value with the JSON integer 0
+    // (pkg/types/json_binary.go BinaryJSON.IsZero): every kind but a number
+    // differs from it, and a real within 1e-8 equals it. Native TiKV uses
+    // machine epsilon for the real.
+    let conditions = [
+        (signed_zero.clone(), false, false),
+        (unsigned_zero.clone(), false, false),
+        (json(Json::from_f64(-0.0).unwrap()), false, false),
+        (json(Json::from_f64(0.0).unwrap()), false, false),
+        (json(Json::from_string("".into()).unwrap()), true, true),
+        (json(Json::from_string("0".into()).unwrap()), true, true),
+        (json_null.clone(), true, true),
+        (json(Json::from_array(vec![]).unwrap()), true, true),
+        (json(Json::from_object(Default::default()).unwrap()), true, true),
+        (Datum::Null, false, false),
+        (nested.clone(), true, true),
+        (json(Json::from_bool(false).unwrap()), true, true),
+        (json(Json::from_bool(true).unwrap()), true, true),
+        (json(Json::from_i64(-1).unwrap()), true, true),
+        (json(Json::from_f64(0.5).unwrap()), true, true),
+        (near_zero, false, true),
+    ];
+    for (index, (value, ..)) in conditions.iter().enumerate() {
+        let values = vec![zero.clone(), Datum::Null, value.clone()];
+        insert(&mut engine, 74, index as i64 + 1, values);
+    }
 
     let read_pool = ReadPool::from(build_read_pool_for_test(
         &CoprReadPoolConfig::default_for_test(),
@@ -214,7 +241,6 @@ fn tiforth_decimal_json_through_endpoint() {
         Endpoint::<RocksEngine>::new(
             &Config {
                 end_point_enable_tiforth: enabled,
-                end_point_tiforth_task_count: tiforth_test_task_count(),
                 end_point_tiforth_memory_quota: ReadableSize(quota),
                 ..Config::default()
             },
@@ -301,8 +327,6 @@ fn tiforth_decimal_json_through_endpoint() {
             assert!(trace.opens.is_empty());
         }
         assert_eq!(trace.native, usize::from(!enabled));
-        assert_eq!(trace.count_native, usize::from(!enabled));
-        assert_eq!(trace.count_bind_attempts, 0);
         println!(
             "decimal-sum-avg enabled={enabled} opens={:?} native={} finishes={} groups={} wire={}",
             trace.opens,
@@ -483,34 +507,50 @@ fn tiforth_decimal_json_through_endpoint() {
         }
     }
 
-    let bare = dag(71, Some(slot(3, &fields[3])), None);
-    let copr = endpoint(true, 64 << 20);
-    let refusal = block_on(copr.parse_and_handle_unary_request(request(71, &bare), None));
-    let error_message = |outer: &coppb::Response| {
-        if !outer.get_other_error().is_empty() {
-            return outer.get_other_error().to_owned();
+    let mut bare = dag(74, Some(slot(3, &fields[3])), None);
+    bare.set_output_offsets(vec![0]);
+    for enabled in [false, true] {
+        let stages = native_selections::observe_with_projection(bare.get_executors());
+        let copr = endpoint(enabled, 64 << 20);
+        let kept: Vec<_> = conditions
+            .iter()
+            .zip(1..)
+            .filter(|((_, go, native), _)| if enabled { *go } else { *native })
+            .map(|(_, id)| Datum::I64(id))
+            .collect();
+        assert_eq!(
+            row_bytes(&response(&copr, request(74, &bare))),
+            encode_key(&mut EvalContext::default(), &kept).unwrap(),
+            "JSON condition/{enabled}"
+        );
+        for (_, stage) in &stages.stages {
+            let stage = stage.trace.lock().unwrap();
+            assert_eq!(stage.native, usize::from(!enabled), "{stage:?}");
+            assert_eq!(stage.opens.len(), usize::from(enabled), "{stage:?}");
         }
+        assert_eq!(copr.settled_memory_quota_in_use_for_test(), 0);
+    }
+
+    let refused = |endpoint: &Endpoint<RocksEngine>, request| {
+        let outer = block_on(endpoint.parse_and_handle_unary_request(request, None));
+        assert!(!outer.has_region_error() && outer.get_other_error().is_empty());
         let inner: SelectResponse = protobuf::parse_from_bytes(outer.get_data()).unwrap();
-        inner.get_error().get_msg().to_owned()
+        assert_eq!(inner.get_error().get_code(), 8001);
+        assert_eq!(
+            inner.get_error().get_msg(),
+            "TiForth operator memory exceeded server.end-point-tiforth-memory-quota"
+        );
     };
-    assert!(
-        error_message(&refusal)
-            .contains("bare JSON predicates have distinct native scalar and vector truth rules"),
-        "{refusal:?}"
-    );
-    assert_eq!(copr.settled_memory_quota_in_use_for_test(), 0);
+    // An aggregate takes memory as it binds, before the request reads a row.
+    let observer = observe("decimal-sum-avg-native");
+    let tiny = endpoint(true, 1);
+    refused(&tiny, request(71, &aggregate));
+    assert!(observer.trace.lock().unwrap().opens.is_empty());
+    assert_eq!(tiny.settled_memory_quota_in_use_for_test(), 0);
 
     let quota = endpoint(true, 1 << 20);
     let watch = observe_first_page(quota.tiforth_memory_quota_for_test());
-    let large = dag(72, None, None);
-    let error = block_on(quota.parse_and_handle_unary_request(request(72, &large), None));
-    assert!(!error.has_region_error() && error.get_other_error().is_empty());
-    let inner: SelectResponse = protobuf::parse_from_bytes(error.get_data()).unwrap();
-    assert_eq!(inner.get_error().get_code(), 8001);
-    assert_eq!(
-        inner.get_error().get_msg(),
-        "TiForth operator memory exceeded server.end-point-tiforth-memory-quota"
-    );
+    refused(&quota, request(72, &dag(72, None, None)));
     // The scan stages each page's stored values (STAGING) before it imports
     // the variable-width column into Arrow, so the page's staging is denied.
     let denial = watch.denial().expect("denial at the host page staging");
@@ -737,7 +777,6 @@ fn tiforth_working_decimal_across_endpoint_projections() {
         Endpoint::<RocksEngine>::new(
             &Config {
                 end_point_enable_tiforth: enabled,
-                end_point_tiforth_task_count: tiforth_test_task_count(),
                 ..Config::default()
             },
             pool.handle(),
@@ -1451,7 +1490,6 @@ fn tiforth_type_representatives_through_endpoint() {
             let endpoint = Endpoint::<RocksEngine>::new(
                 &Config {
                     end_point_enable_tiforth: enabled,
-                    end_point_tiforth_task_count: tiforth_test_task_count(),
                     end_point_memory_quota: ReadableSize(64 << 20),
                     ..Config::default()
                 },
