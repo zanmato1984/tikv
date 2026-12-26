@@ -142,7 +142,7 @@ impl Watch {
         if let Some((observer, Role::Projection)) = self.at(stage) {
             let mut trace = observer.lock().unwrap();
             let last = trace.source_terminal;
-            trace.observe_projection(output.page(), output.len(), last);
+            trace.observe_projection(output.page().dense_part(), output.len(), last);
         }
     }
 }

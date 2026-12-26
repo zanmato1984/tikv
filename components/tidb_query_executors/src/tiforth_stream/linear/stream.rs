@@ -65,7 +65,7 @@ impl<Src: BatchExecutor> Stream<Src> {
             rows.extend(source.positions(batch.rows()));
             return Ok(());
         };
-        let page = batch.page();
+        let page = batch.page().dense_part();
         let delivered = (0..batch.len()).map(|at| index(batch.rows(), at));
         tiforth_types::check_declared_at(declared, page, delivered)
             .map_err(|e| diagnostic(format!("{e:?}")))?;

@@ -107,6 +107,7 @@ mod tests {
             let page = input.ok_or_else(|| invalid("missing page"))?;
             let first = page
                 .page()
+                .dense_part()
                 .column(0)
                 .as_any()
                 .downcast_ref::<Int64Array>()
@@ -142,6 +143,7 @@ mod tests {
             .iter()
             .map(|p| {
                 p.page()
+                    .dense_part()
                     .column(0)
                     .as_any()
                     .downcast_ref::<Int64Array>()
@@ -211,7 +213,7 @@ mod tests {
                 let output = pipe.feed(Some(Batch::input(input.clone())), last);
                 assert_eq!(output.pages.len(), 1);
                 let rows = &output.pages[0];
-                assert!(Arc::ptr_eq(&input, rows.page()));
+                assert!(Arc::ptr_eq(&input, rows.page().dense_part()));
                 assert!(matches!(rows.origin(), Origin::Input));
                 assert_eq!(rows.len(), count.min(2) as usize);
                 if count > 2 {
