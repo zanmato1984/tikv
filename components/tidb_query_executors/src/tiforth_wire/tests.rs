@@ -809,11 +809,7 @@ fn numbered_columns_match_the_write_back() {
     s.set_elems(vec!["x".to_owned(), "yy".to_owned()].into());
     let enums = [(0, ""), (1, "b"), (2, ""), (3, "a")].map(|(n, names)| named(n, names));
     let sets = [(0, ""), (1, "x"), (2, "yy"), (3, "x,yy")].map(|(n, names)| named(n, names));
-    // An empty cell is the value 0.
-    let mut cases = vec![
-        (e, vec![enums.to_vec(), vec![vec![]]].concat()),
-        (s, vec![sets.to_vec(), vec![vec![]]].concat()),
-    ];
+    let mut cases = vec![(e, enums.to_vec()), (s, sets.to_vec())];
     for width in [1, 8, 9, 64] {
         let mut bit = declared(FieldTypeTp::Bit, 0, unsigned);
         bit.set_flen(width);

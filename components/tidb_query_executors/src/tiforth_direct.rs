@@ -26,6 +26,7 @@ use tiforth_memory::HostMemory;
 #[cfg(any(test, feature = "testexport"))]
 use crate::runner::RouteCapture;
 use crate::{
+    tiforth_projection::numbered::Numbered,
     tiforth_scan::{ScanSink, ScanTarget, Staged},
     tiforth_wire::{ArrowOutput, ArrowPage, StoredCells, WriteBack},
 };
@@ -517,7 +518,12 @@ impl DirectChain {
                 }
                 continue;
             };
-            if needs.all(|(_, other)| same_layout(other, field)) {
+            // The encoder is one more reader: of the value of an ENUM or a SET,
+            // not of its number.
+            let number = field.data_type().is_integer() && Numbered::of(native).is_some();
+            if needs.all(|(_, other)| same_layout(other, field))
+                && !(number && outputs.contains(&slot))
+            {
                 targets[slot] = ScanTarget::decode(native, field.clone());
             }
         }

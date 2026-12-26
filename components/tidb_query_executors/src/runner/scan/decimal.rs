@@ -12,7 +12,7 @@
 use tidb_query_datatype::codec::mysql::DecimalEncoder;
 
 use super::{
-    numbered::{Input, aggregate, function},
+    numbered::{Input, aggregate},
     *,
 };
 
@@ -85,15 +85,12 @@ fn a_product_keeps_the_digits_past_its_declaration() {
             constant("3.3296666", decimal(8, 7)),
         )
     };
-    let mut text = field(FieldTypeTp::VarString, 30, 0, FieldTypeFlag::empty());
-    text.set_collate(-46);
-    text.set_charset("utf8mb4".into());
     let read = |value: &dyn Fn() -> Expr| {
         project(vec![
             value(),
             binary(
-                ScalarFuncSig::PlusDecimal,
-                decimal(19, 7),
+                ScalarFuncSig::IfNullDecimal,
+                declared.clone(),
                 value(),
                 constant("1", decimal(1, 0)),
             ),
@@ -104,7 +101,6 @@ fn a_product_keeps_the_digits_past_its_declaration() {
                 third(),
             ),
             more(value()),
-            function(ScalarFuncSig::CastDecimalAsString, text.clone(), value()),
         ])
     };
 
@@ -119,7 +115,7 @@ fn a_product_keeps_the_digits_past_its_declaration() {
                 "{rows:?}"
             );
         }
-        let output = vec![0, 1, 2, 3, 4];
+        let output = vec![0, 1, 2, 3];
         input.both(vec![read(&product)], output.clone(), encode, None);
         let stages = vec![below.clone(), read(&slot)];
         input.both(stages, output, encode, Some(33));

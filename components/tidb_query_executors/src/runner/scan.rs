@@ -317,7 +317,8 @@ struct Page {
 }
 
 /// Every page of `request` over `entries`, resuming after each page's
-/// scanned range until the scan is drained.
+/// scanned range until the scan is drained or nothing of the range is left
+/// (Go `handleCopPagingResult`).
 fn pages(
     request: &DagRequest,
     entries: &[(Vec<u8>, Vec<u8>)],
@@ -439,6 +440,9 @@ fn run_pages(
         } else {
             assert!(scanned.upper_exclusive.as_slice() > range.get_start());
             range.set_start(scanned.upper_exclusive);
+        }
+        if range.get_start() >= range.get_end() {
+            return pages;
         }
     }
 }
