@@ -37,7 +37,8 @@ use tiforth_functions::{
 #[cfg(all(test, feature = "testexport"))]
 use tiforth_host_binding::NodeBinding;
 use tiforth_host_binding::{
-    CallMetadata, Constant, ConstantValue, Decline, HostTree, NodeKind, TreeError, WireField,
+    CallMetadata, Constant, ConstantValue, Decline, HostTree, NodeKind, ScalarSig, TreeError,
+    WireField,
 };
 use tiforth_memory::{BitmapLayout, HostMemory, ScalarLayout, SiteId};
 use tiforth_types::{
@@ -46,7 +47,9 @@ use tiforth_types::{
     statement::RenderedCondition,
 };
 use tikv_util::buffer_vec::BufferVec;
-use tipb::{Expr, ExprType, FieldType, Projection, ScalarFuncSig};
+#[cfg(test)]
+use tipb::ScalarFuncSig;
+use tipb::{Expr, ExprType, FieldType, Projection};
 
 use super::{
     binary::BinaryInput,
@@ -518,34 +521,85 @@ impl From<Error> for LowerError {
 
 type LowerResult<T> = std::result::Result<T, LowerError>;
 
+/// What a stage binds: an expression of the plan, or a column of the child as
+/// it is, by its offset.
+#[derive(Clone, Copy)]
+pub(crate) enum Operand<'a> {
+    Expr(&'a Expr),
+    Column(usize),
+}
+
+impl<'a> From<&'a Expr> for Operand<'a> {
+    fn from(expr: &'a Expr) -> Self {
+        Self::Expr(expr)
+    }
+}
+
+impl<'a> From<&'a Cow<'_, Expr>> for Operand<'a> {
+    fn from(expr: &'a Cow<'_, Expr>) -> Self {
+        Self::Expr(expr)
+    }
+}
+
+impl<'a> Operand<'a> {
+    /// The offset of the child column that this is.
+    fn column(self) -> Option<usize> {
+        match self {
+            Self::Expr(expr) => column_offset(expr),
+            Self::Column(offset) => Some(offset),
+        }
+    }
+
+    fn field(self, native: &'a [FieldType]) -> &'a FieldType {
+        match self {
+            Self::Expr(expr) => input_field(expr, native),
+            Self::Column(offset) => &native[offset],
+        }
+    }
+
+    fn children(self) -> &'a [Expr] {
+        match self {
+            Self::Expr(expr) => expr.get_children(),
+            Self::Column(_) => &[],
+        }
+    }
+}
+
 /// Bind one resolved expression with the shared tree walk; a Selection
-/// condition (`predicate`) also takes the SQL truth rule.
+/// condition also takes the SQL truth rule.
 fn lower(
-    expr: &Expr,
+    operand: Operand<'_>,
     input: LogicalSchema<'_>,
     columns: &[InputColumn],
-    predicate: bool,
+    role: Role,
     scope: &Scope<'_>,
 ) -> LowerResult<BoundExpression> {
-    call_declarations(expr)?;
     let id = scope.id;
     let statement = scope.statement.settings();
-    if let Some(sig) = unrenderable_call(expr) {
-        attempt(id);
-        record_reason(id, || format!("TiKV cannot render the failures of {sig}"));
-        return Err(LowerError::CatalogDeclined("K14".into()));
+    if let Operand::Expr(expr) = operand {
+        call_declarations(expr)?;
+        if let Some(sig) = unrenderable_call(expr) {
+            attempt(id);
+            record_reason(id, || format!("TiKV cannot render the failures of {sig}"));
+            return Err(LowerError::CatalogDeclined("K14".into()));
+        }
     }
     let mut tree = Resolved {
         input,
         columns,
         scope,
     };
+    let root = match role {
+        // A breaker takes its inputs as a call takes its arguments.
+        Role::Input => tree.argument(operand),
+        Role::Predicate | Role::Output => Node::from(operand),
+    };
     // TiKV offers no session services in a coprocessor batch.
     let services = SessionCapabilities::default();
-    let bound = if predicate {
-        host_binding().bind_predicate(&mut tree, expr, services, statement)
+    let bound = if role == Role::Predicate {
+        host_binding().bind_predicate(&mut tree, root, services, statement)
     } else {
-        host_binding().bind_tree(&mut tree, expr, services, statement)
+        host_binding().bind_tree(&mut tree, root, services, statement)
     };
     bound.map_err(|error| match error {
         // `on_decline` recorded the reason: the plan stays native.
@@ -585,56 +639,116 @@ struct Resolved<'a> {
     scope: &'a Scope<'a>,
 }
 
+/// One node of the walk.
+#[derive(Clone, Copy)]
+struct Node<'a> {
+    operand: Operand<'a>,
+    /// The `CastIntAsInt` around the column `operand`: see
+    /// [`Resolved::argument`].
+    cast: bool,
+}
+
+impl<'a> From<Operand<'a>> for Node<'a> {
+    fn from(operand: Operand<'a>) -> Self {
+        Self {
+            operand,
+            cast: false,
+        }
+    }
+}
+
+impl<'a> Resolved<'a> {
+    /// `operand` as an argument of a call. A slot that the upstream Projection
+    /// bound as a BOOLEAN is read through a cast to the BIGINT (or BIGINT
+    /// UNSIGNED) that the plan declares. A slot forwarded as an output stays
+    /// BOOLEAN; the fragment root writes it as 0/1.
+    fn argument(&self, operand: Operand<'a>) -> Node<'a> {
+        let slot = operand
+            .column()
+            .and_then(|offset| self.scope.physical(offset));
+        let boolean = |column: &InputColumn| column.boolean && Some(column.slot) == slot;
+        Node {
+            operand,
+            cast: self.columns.iter().any(boolean),
+        }
+    }
+}
+
 impl<'a> HostTree for Resolved<'a> {
-    type Node = &'a Expr;
+    type Node = Node<'a>;
     type Error = Error;
 
-    fn kind(&self, expr: &'a Expr) -> NodeKind {
-        node_kind(expr)
+    fn kind(&self, node: Node<'a>) -> NodeKind {
+        match node.operand {
+            _ if node.cast => NodeKind::Call(ScalarSig::CAST_INT_AS_INT),
+            Operand::Expr(expr) => node_kind(expr),
+            Operand::Column(_) => NodeKind::Column,
+        }
     }
 
-    fn child_count(&self, expr: &'a Expr) -> usize {
-        expr.get_children().len()
+    fn child_count(&self, node: Node<'a>) -> usize {
+        if node.cast {
+            1
+        } else {
+            node.operand.children().len()
+        }
     }
 
-    fn child(&self, expr: &'a Expr, index: usize) -> &'a Expr {
-        &expr.get_children()[index]
+    fn child(&self, node: Node<'a>, index: usize) -> Node<'a> {
+        if node.cast {
+            return node.operand.into();
+        }
+        self.argument((&node.operand.children()[index]).into())
     }
 
-    fn declared(&self, expr: &'a Expr) -> WireField<'_> {
-        wire(input_field(expr, self.scope.native))
+    fn declared(&self, node: Node<'a>) -> WireField<'_> {
+        wire(match node.operand {
+            // The type that the reading call was planned with.
+            Operand::Expr(expr) if node.cast => expr.get_field_type(),
+            operand => operand.field(self.scope.native),
+        })
     }
 
-    fn metadata(&self, expr: &'a Expr) -> CallMetadata<'_> {
-        CallMetadata::Raw(expr.get_val())
+    fn metadata(&self, node: Node<'a>) -> CallMetadata<'_> {
+        CallMetadata::Raw(match node.operand {
+            Operand::Expr(expr) if !node.cast => expr.get_val(),
+            _ => &[],
+        })
     }
 
-    fn leaf(&mut self, expr: &'a Expr) -> Result<BoundExpression> {
-        leaf(expr, self.input, self.columns, self.scope)
+    fn leaf(&mut self, node: Node<'a>) -> Result<BoundExpression> {
+        leaf(node.operand, self.input, self.columns, self.scope)
     }
 
-    fn constant_value(&self, expr: &'a Expr) -> Option<ConstantValue> {
+    fn constant_value(&self, node: Node<'a>) -> Option<ConstantValue> {
+        let Operand::Expr(expr) = node.operand else {
+            return None;
+        };
         constant(expr, self.scope.config)
             .ok()
             .and_then(Constant::diagnostic_value)
     }
 
-    fn on_attempt(&mut self, _: &'a Expr) {
+    fn on_attempt(&mut self, _: Node<'a>) {
         #[cfg(test)]
         crate::tiforth_construction_test::catalog_call();
         attempt(self.scope.id);
     }
 
-    fn on_decline(&mut self, _: &'a Expr, decline: &Decline) {
+    fn on_decline(&mut self, _: Node<'a>, decline: &Decline) {
         record_decline(self.scope.id, decline);
     }
 
     #[cfg(all(test, feature = "testexport"))]
-    fn on_bound(&mut self, node: &'a Expr, bound: &NodeBinding) -> Result<()> {
+    fn on_bound(&mut self, node: Node<'a>, bound: &NodeBinding) -> Result<()> {
+        let sig = match node.operand {
+            Operand::Expr(expr) if !node.cast => expr.get_sig(),
+            _ => ScalarFuncSig::CastIntAsInt,
+        };
         if let Some(observer) = crate::tiforth_projection_test::lookup(self.scope.id) {
             let arguments = bound.call.argument_types().iter();
             observer.lock().unwrap().resolved_arguments.push((
-                node.get_sig(),
+                sig,
                 arguments
                     .map(|argument| match argument.sql_type.kind {
                         SqlKind::Signed {
@@ -655,20 +769,24 @@ impl<'a> HostTree for Resolved<'a> {
 
 /// A column or a constant of a resolved expression.
 fn leaf(
-    expr: &Expr,
+    operand: Operand<'_>,
     input: LogicalSchema<'_>,
     columns: &[InputColumn],
     scope: &Scope<'_>,
 ) -> Result<BoundExpression> {
-    let field = input_field(expr, scope.native);
-    if expr.get_tp() != ExprType::ColumnRef {
-        return constant(expr, scope.config)?
-            .bind(&wire(field))
-            .map_err(diagnostic);
-    }
+    let field = operand.field(scope.native);
+    let column = match operand {
+        Operand::Expr(expr) if expr.get_tp() != ExprType::ColumnRef => {
+            return constant(expr, scope.config)?
+                .bind(&wire(field))
+                .map_err(diagnostic);
+        }
+        column => column,
+    };
     let ty = field_type(field)?;
-    let slot = column_offset(expr)
-        .and_then(|slot| scope.physical(slot))
+    let slot = column
+        .column()
+        .and_then(|offset| scope.physical(offset))
         .and_then(|slot| position(columns, slot, ty))
         .ok_or_else(|| diagnostic("unknown resolved column slot"))?;
     BoundExpression::column(slot, input).map_err(|e| diagnostic(format!("{e:?}")))
@@ -1239,19 +1357,21 @@ fn integer_input<T: IntegerWord>(
 /// The child column each reference in `expr` reads, with the type it is
 /// declared as, in the order of first use.
 fn referenced(
-    expr: &Expr,
+    expr: Operand<'_>,
     native: &[FieldType],
     columns: &mut SmallVec<[(usize, SqlType); 4]>,
 ) -> Result<()> {
-    if expr.get_tp() == ExprType::ColumnRef {
-        let slot = column_offset(expr).ok_or_else(|| diagnostic("invalid input column offset"))?;
-        let declared = (slot, field_type(input_field(expr, native))?);
+    if !matches!(expr, Operand::Expr(expr) if expr.get_tp() != ExprType::ColumnRef) {
+        let slot = expr
+            .column()
+            .ok_or_else(|| diagnostic("invalid input column offset"))?;
+        let declared = (slot, field_type(expr.field(native))?);
         if !columns.contains(&declared) {
             columns.push(declared);
         }
     }
-    for child in expr.get_children() {
-        referenced(child, native, columns)?;
+    for child in expr.children() {
+        referenced(child.into(), native, columns)?;
     }
     Ok(())
 }
@@ -1341,7 +1461,7 @@ impl InputColumns {
     /// Add the columns `expr` is the first to use. Native RPN visits the
     /// expressions in declaration order; only the columns within one
     /// expression are read by ascending offset.
-    fn reference(&mut self, expr: &Expr, scope: &Scope<'_>) -> Result<()> {
+    fn reference(&mut self, expr: Operand<'_>, scope: &Scope<'_>) -> Result<()> {
         let mut columns = SmallVec::new();
         referenced(expr, scope.native, &mut columns)?;
         columns.sort_by_key(|(slot, _)| *slot);
@@ -1399,44 +1519,38 @@ impl InputColumns {
 
     /// Bind the expressions of one stage. Every refusal runs in its order,
     /// and a refusal leaves the columns as they were.
-    pub(crate) fn bind(
+    pub(crate) fn bind<'a, E>(
         &mut self,
-        exprs: &[Expr],
+        exprs: E,
         scope: &Scope<'_>,
         role: Role,
-    ) -> Result<Binding<Vec<BoundExpression>>> {
+    ) -> Result<Binding<Vec<BoundExpression>>>
+    where
+        E: IntoIterator,
+        E::Item: Into<Operand<'a>>,
+        E::IntoIter: Clone,
+    {
         let before = self.len();
-        let bound = self.bind_stage(exprs, scope, role);
+        let bound = self.bind_stage(exprs.into_iter().map(Into::into), scope, role);
         if !matches!(bound, Ok(Binding::Bound(_))) {
             self.truncate(before);
         }
         bound
     }
 
-    fn bind_stage(
+    fn bind_stage<'a>(
         &mut self,
-        exprs: &[Expr],
+        exprs: impl Iterator<Item = Operand<'a>> + Clone,
         scope: &Scope<'_>,
         role: Role,
     ) -> Result<Binding<Vec<BoundExpression>>> {
         scope.statement.context()?;
-        for expr in exprs {
+        for expr in exprs.clone() {
             self.reference(expr, scope)?;
         }
-        let boolean: SmallVec<[usize; 4]> = self
-            .columns
-            .iter()
-            .filter(|column| column.boolean)
-            .map(|column| column.slot)
-            .collect();
-        let exprs = cast_boolean_arguments(exprs, &boolean, role == Role::Input);
         let schema = self.logical()?;
         let bound = exprs
-            .iter()
-            .map(|expr| {
-                let predicate = role == Role::Predicate;
-                lower(expr, schema, &self.columns, predicate, scope)
-            })
+            .map(|expr| lower(expr, schema, &self.columns, role, scope))
             .collect::<LowerResult<Vec<_>>>();
         match bound {
             Ok(bound) => Ok(Binding::Bound(bound)),
@@ -1533,74 +1647,6 @@ fn upstream_import(
             )));
         }
     })
-}
-
-/// Wrap each read of a BOOLEAN upstream slot that is a call's argument in
-/// an explicit `CastIntAsInt` to the reading column's declaration, so the
-/// call takes the BIGINT (or BIGINT UNSIGNED) it was planned with. A slot
-/// forwarded as an output stays BOOLEAN; the fragment root writes it as 0/1.
-/// An input of a breaker (`inputs`) is an argument itself.
-fn cast_boolean_arguments<'e>(exprs: &'e [Expr], slots: &[usize], inputs: bool) -> Cow<'e, [Expr]> {
-    fn reads(expr: &Expr, slots: &[usize]) -> bool {
-        column_offset(expr).is_some_and(|slot| slots.contains(&slot))
-    }
-    fn cast(column: &Expr) -> Expr {
-        let mut cast = Expr::default();
-        cast.set_tp(ExprType::ScalarFunc);
-        cast.set_sig(ScalarFuncSig::CastIntAsInt);
-        cast.set_field_type(column.get_field_type().clone());
-        cast.set_children(vec![column.clone()].into());
-        cast
-    }
-    fn wrap(expr: &Expr, slots: &[usize]) -> Option<Expr> {
-        if expr.get_tp() != ExprType::ScalarFunc {
-            return None;
-        }
-        let mut changed = false;
-        let children: Vec<_> = expr
-            .get_children()
-            .iter()
-            .map(|child| {
-                if reads(child, slots) {
-                    changed = true;
-                    cast(child)
-                } else if let Some(rewritten) = wrap(child, slots) {
-                    changed = true;
-                    rewritten
-                } else {
-                    child.clone()
-                }
-            })
-            .collect();
-        changed.then(|| {
-            let mut rewritten = expr.clone();
-            rewritten.set_children(children.into());
-            rewritten
-        })
-    }
-    if slots.is_empty() {
-        return Cow::Borrowed(exprs);
-    }
-    let rewritten: Vec<_> = exprs
-        .iter()
-        .map(|expr| {
-            if inputs && reads(expr, slots) {
-                Some(cast(expr))
-            } else {
-                wrap(expr, slots)
-            }
-        })
-        .collect();
-    if rewritten.iter().all(Option::is_none) {
-        return Cow::Borrowed(exprs);
-    }
-    Cow::Owned(
-        exprs
-            .iter()
-            .zip(rewritten)
-            .map(|(expr, rewritten)| rewritten.unwrap_or_else(|| expr.clone()))
-            .collect(),
-    )
 }
 
 /// One stage bound over a scan, as the tests inspect it.

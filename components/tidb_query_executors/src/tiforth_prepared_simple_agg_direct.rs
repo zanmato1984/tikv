@@ -202,13 +202,15 @@ fn integer_sum_and_avg_share_their_column_and_declare_native_fields() {
     let settings = crate::tiforth_resolved::statement_settings(&config).unwrap();
     let quota = OperatorMemory::from(Arc::new(MemoryQuota::new(1 << 20)));
     let mut builder = Builder::new(&columns, config.clone(), quota.host(), NonZeroUsize::MIN);
-    let (inputs, _, (declared, _)) = descriptor(&aggregation, &builder, &settings).unwrap();
+    let Descriptor {
+        exprs,
+        keys,
+        fields: declared,
+        ..
+    } = descriptor(&aggregation, &builder, &settings).unwrap();
     // Both calls read the one column, without a cast.
-    assert!(inputs.keys.is_empty());
-    assert_eq!(
-        inputs.arguments,
-        [ExprDefBuilder::column_ref(0, bigint()).build()]
-    );
+    assert_eq!((keys, exprs.len()), (0, 1));
+    assert_eq!(*exprs[0], ExprDefBuilder::column_ref(0, bigint()).build());
     let statement = crate::tiforth_resolved::RequestStatement::new(settings);
     let binding = builder
         .aggregate(
