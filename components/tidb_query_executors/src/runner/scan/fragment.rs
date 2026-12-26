@@ -303,7 +303,7 @@ fn a_sparse_index_resumes_after_the_scanned_batch_in_both_directions() {
 }
 
 #[test]
-fn every_limit_joins_the_fragment_of_its_scan() {
+fn every_limit_and_top_n_joins_the_fragment_of_its_scan() {
     // The rank at row 32 continues into the next batch. A partitioned
     // limit needs the same key as Selection even though the root does not.
     let fields = vec![field(FieldTypeTp::LongLong, 20, 0, FieldTypeFlag::empty()); 3];
@@ -315,6 +315,12 @@ fn every_limit_joins_the_fragment_of_its_scan() {
             (table::encode_index_seek_key(TABLE, INDEX, &key), vec![b'0'])
         })
         .collect();
+    let by = |slot, desc| {
+        let mut key = tipb::ByItem::default();
+        key.set_expr(column(slot, &fields));
+        key.set_desc(desc);
+        key
+    };
     let mut ordinary = Executor::default();
     ordinary.set_tp(ExecType::TypeLimit);
     ordinary.mut_limit().set_limit(32);
@@ -324,9 +330,12 @@ fn every_limit_joins_the_fragment_of_its_scan() {
         .push(column(0, &fields));
     let mut partition = ordinary.clone();
     partition.mut_limit().set_limit(9);
-    let mut key = tipb::ByItem::default();
-    key.set_expr(column(0, &fields));
-    partition.mut_limit().mut_partition_by().push(key);
+    partition.mut_limit().mut_partition_by().push(by(0, false));
+    let mut sorted = Executor::default();
+    sorted.set_tp(ExecType::TypeTopN);
+    sorted.mut_top_n().set_limit(9);
+    sorted.mut_top_n().mut_partition_by().push(by(0, false));
+    sorted.mut_top_n().mut_order_by().push(by(1, true));
     let filter = selection(vec![call(
         ScalarFuncSig::GeInt,
         column(0, &fields),
@@ -340,6 +349,7 @@ fn every_limit_joins_the_fragment_of_its_scan() {
         ("ordinary", ordinary, 32),
         ("rank", rank, 40),
         ("partition", partition, 27),
+        ("partition-sort", sorted, 27),
     ]
     .into_iter()
     .flat_map(|case| [(case.clone(), &filter), (case, &computed)])
@@ -347,7 +357,7 @@ fn every_limit_joins_the_fragment_of_its_scan() {
         let output = project(vec![column(2, &fields), column(1, &fields)]);
         // Native reads a partitioned input in batches of full size, and a
         // LIMIT returns the rows of a partition in no order.
-        let partitioned = id == "partition";
+        let partitioned = id.starts_with("partition");
         let encoding = [EncodeType::TypeChunk, EncodeType::TypeDefault][usize::from(partitioned)];
         let request = dag(
             vec![index_scan(&fields), below.clone(), middle, output],
