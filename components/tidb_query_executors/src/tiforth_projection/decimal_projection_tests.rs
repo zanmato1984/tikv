@@ -2112,8 +2112,10 @@ fn integer_to_decimal_casts_follow_go_with_tiforth_on_and_off() {
             .chain([None])
             .collect();
         let overflows = rows.iter().filter(|row| row.2).count();
-        // Go and TiForth write DECIMAL; TiKV's own message has Decimal.
-        for (arm, batch, name) in [("on", on, "DECIMAL"), ("off", off, "Decimal")] {
+        // Go and TiForth write DECIMAL. TiKV's own message has Decimal, and its
+        // warnings, unlike its errors, start with "evaluation failed: ".
+        let native_name = "evaluation failed: Decimal";
+        for (arm, batch, name) in [("on", on, "DECIMAL"), ("off", off, native_name)] {
             let actual: Vec<_> = decimals(&batch, 0)
                 .iter()
                 .map(|value| value.map(|value| value.to_string()))
