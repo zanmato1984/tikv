@@ -437,6 +437,9 @@ fn test_aggr_count() {
     let exp_len = exp.len();
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
     let mut results = spliter.collect::<Vec<Vec<Datum>>>();
+    // The two name:0 groups may arrive in either order. Stable sort by
+    // the secondary group key before sorting by name.
+    sort_by!(results, 2, I64);
     sort_by!(results, 1, Bytes);
     for (row, (gk_data, cnt)) in results.iter().zip(exp) {
         let mut expected_datum = vec![Datum::U64(cnt)];
