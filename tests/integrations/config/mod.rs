@@ -122,6 +122,8 @@ fn test_serde_custom_tikv_config() {
         end_point_enable_batch_if_possible: true,
         end_point_request_max_handle_duration: Some(ReadableDuration::secs(12)),
         end_point_max_concurrency: 10,
+        end_point_enable_tiforth: false,
+        end_point_tiforth_memory_quota: ReadableSize::mb(320),
         end_point_max_bg_concurrency: Some(3),
         end_point_perf_level: PerfLevel::EnableTime,
         snap_io_max_bytes_per_sec: ReadableSize::mb(10),
@@ -952,6 +954,16 @@ fn test_serde_custom_tikv_config() {
     let dump = toml::to_string_pretty(&load).unwrap();
     let load_from_dump = toml::from_str(&dump).unwrap();
     assert_eq_debug(&load, &load_from_dump);
+}
+
+#[test]
+fn test_tiforth_endpoint_switch() {
+    let defaults: TikvConfig = toml::from_str("").unwrap();
+    assert!(defaults.server.end_point_enable_tiforth);
+    let native: TikvConfig = toml::from_str("[server]\nend-point-enable-tiforth = false").unwrap();
+    let mut expected = defaults;
+    expected.server.end_point_enable_tiforth = false;
+    assert_eq!(native, expected);
 }
 
 #[test]
