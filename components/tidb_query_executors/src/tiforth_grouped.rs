@@ -548,7 +548,9 @@ impl Builder {
                 let bound = OrderedAgg::bind(schema.clone(), logical, plan, time_zone, page_rows)
                     .map_err(diagnostic)?;
                 let page = bound.output_schema().clone();
-                let pipe = bound.pipe(0, memory, || Ok(())).map_err(diagnostic)?;
+                let pipe = bound
+                    .pipe(0, head.tasks, memory, || Ok(()))
+                    .map_err(diagnostic)?;
                 self.consume(vec![(keys, None)], schema, None);
                 self.ordered(node, pipe, page, fields, head);
             }
