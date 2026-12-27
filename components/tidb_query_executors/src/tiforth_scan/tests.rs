@@ -175,7 +175,7 @@ fn scanned(
     let handle = DirectColumns::default();
     handle.enable(Claims {
         targets: vec![Some(target)],
-        root: false,
+        root: None,
     });
     let mut sink = handle.sink(memory, None).with_part_limit(part_limit);
     stage(&mut sink, cells.len(), cells).map_err(|(_, error)| error)?;
@@ -1090,7 +1090,7 @@ fn restore_replaces_the_staged_key_datum() {
     let handle = DirectColumns::default();
     handle.enable(Claims {
         targets: vec![ScanTarget::decode(&native, field.clone())],
-        root: false,
+        root: None,
     });
     let mut sink = handle.sink(memory(), None);
     sink.begin_page(2);
@@ -1122,7 +1122,7 @@ fn publish_records_the_in_receipt() {
     let handle = DirectColumns::default();
     handle.enable(Claims {
         targets: vec![ScanTarget::decode(&native, field)],
-        root: false,
+        root: None,
     });
     let capture = RouteCapture::new("scan".into(), "receipt".into());
     let mut sink = handle.sink(memory(), Some(capture.clone()));
@@ -1178,7 +1178,7 @@ fn a_selected_read_decodes_only_its_rows() {
     let handle = DirectColumns::default();
     handle.enable(Claims {
         targets: vec![Some(target)],
-        root: false,
+        root: None,
     });
     let (host, memory) = CountingHost::new(usize::MAX / 2);
     let capture = RouteCapture::new("scan".into(), "selected".into());
@@ -1303,7 +1303,7 @@ fn first_use_reads_only_the_claimed_page_and_never_the_native_slot() {
             ScanTarget::decode(&native, bound.inputs.arrow[0].clone()),
             None,
         ],
-        root: false,
+        root: None,
     });
     let mem = memory();
     let mut sink = handle.sink(mem.clone(), None);
@@ -1434,7 +1434,7 @@ fn sink_of(target: ScanTarget, memory: HostMemory) -> (DirectColumns, ScanSink) 
     let handle = DirectColumns::default();
     handle.enable(Claims {
         targets: vec![Some(target)],
-        root: false,
+        root: None,
     });
     let sink = handle.sink(memory, None);
     (handle, sink)
@@ -1931,7 +1931,7 @@ fn receipts_count_the_stored_bytes_of_word_cells() {
         let handle = DirectColumns::default();
         handle.enable(Claims {
             targets: vec![Some(decoded(&native, &config))],
-            root: false,
+            root: None,
         });
         let capture = RouteCapture::new("scan".into(), "word receipt".into());
         let mut sink = handle.sink(memory(), Some(capture.clone()));

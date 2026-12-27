@@ -34,9 +34,9 @@ use crate::{
 /// What the chain claims, by scan slot, bound once before the first page.
 pub(crate) struct Claims {
     pub(crate) targets: Vec<Option<ScanTarget>>,
-    /// The chain of Selections ends at the DAG root: the root hands the
-    /// page to the response encoder.
-    pub(crate) root: bool,
+    /// The slots of the response if the chain of Selections ends at the DAG
+    /// root: the root hands the page to the response encoder.
+    pub(crate) root: Option<Vec<usize>>,
 }
 
 #[derive(Default)]
@@ -76,7 +76,7 @@ impl DirectColumns {
     /// Whether the root of this chain hands the scan's page to the response
     /// encoder.
     pub fn at_root(&self) -> bool {
-        self.claims().is_some_and(|claims| claims.root)
+        self.claims().is_some_and(|claims| claims.root.is_some())
     }
 
     /// The root Selection of the chain hands the scan's pages to the
@@ -176,8 +176,13 @@ impl DirectPage {
             part.columns = offsets.iter().map(|&i| part.columns[i].take()).collect();
         }
         self.stored = offsets.iter().map(|&i| self.stored[i].clone()).collect();
+        let root = self.claims.root.as_ref();
         self.claims = Arc::new(Claims {
-            root: self.claims.root,
+            root: root.map(|root| {
+                let slots = offsets.iter().enumerate();
+                let read = slots.filter(|(_, slot)| root.contains(slot));
+                read.map(|(at, _)| at).collect()
+            }),
             targets: offsets
                 .iter()
                 .map(|&i| self.claims.targets[i].clone())
@@ -290,6 +295,12 @@ impl DirectPage {
         (row < part.start + part.len).then_some(part)
     }
 
+    /// Whether the response has the column of `slot`.
+    pub(crate) fn encodes(&self, slot: usize) -> bool {
+        let root = self.claims.root.as_ref();
+        root.is_some_and(|root| root.contains(&slot))
+    }
+
     /// The stored cells of a slot only the encoder reads.
     #[cfg(test)]
     pub fn stored(&self, slot: usize) -> Option<&Staged> {
@@ -339,16 +350,15 @@ impl DirectPage {
     }
 
     /// The response of a Selection at the DAG root: `rows`, the physical
-    /// rows it keeps, of every decoded slot, and the stored cells of the
-    /// slots only the encoder reads. One Arrow page per run of rows inside
-    /// one part.
+    /// rows it keeps, of every decoded slot the response has, and the stored
+    /// cells of the slots only the encoder reads. One Arrow page per run of
+    /// rows inside one part.
     pub fn output(&self, rows: &[usize]) -> Result<ArrowOutput> {
         let targets = &self.claims.targets;
         let decoded: Vec<usize> = (0..targets.len())
             .filter(|&slot| {
-                targets[slot]
-                    .as_ref()
-                    .is_some_and(|target| target.decode.is_some())
+                let target = targets[slot].as_ref();
+                self.encodes(slot) && target.is_some_and(|target| target.decode.is_some())
             })
             .collect();
         let mut permutation = vec![usize::MAX; targets.len()];
@@ -537,12 +547,12 @@ impl DirectChain {
         if self.state == ChainState::Passing {
             *self.handle.0.root.lock().unwrap() = Some(Claims {
                 targets,
-                root: true,
+                root: Some(outputs),
             });
         } else {
             self.handle.enable(Claims {
                 targets,
-                root: false,
+                root: None,
             });
         }
     }

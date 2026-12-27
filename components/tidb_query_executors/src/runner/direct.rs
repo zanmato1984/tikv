@@ -768,6 +768,35 @@ fn selection_root_hands_the_scan_page_to_the_encoder() {
     assert_eq!(watch.grants(DATUM_VALUES), 0);
 }
 
+/// A LIMIT with ties reads its keys only in the pages where it may end. In the
+/// others the scan decodes them only for a response that has them.
+#[test]
+fn a_limit_with_ties_decodes_its_keys_where_it_ends() {
+    let fields = fields();
+    let request = |count: u64, output: &[u32]| {
+        let mut limit = Executor::default();
+        limit.set_tp(ExecType::TypeLimit);
+        limit.mut_limit().set_limit(count);
+        let keys = limit.mut_limit().mut_truncate_key_expr();
+        keys.push(column(1, &fields));
+        dag(vec![scan(&fields), limit], output.to_vec())
+    };
+    let all = ROWS as u64 + 1;
+    let (every, watch) = both(request(all, &[5, 1]), 2, false);
+    assert_eq!(every.len(), ROWS as usize);
+    assert!(watch.grants(DIRECT) > 2);
+    let (rows, watch) = both(request(all, &[5]), 1, false);
+    assert_eq!((rows.len(), watch.grants(DIRECT)), (ROWS as usize, 0));
+    let (rows, watch) = both(request(200, &[5]), 1, false);
+    assert_eq!(rows.len(), 200);
+    let last = watch.grants(DIRECT);
+    // The native LIMIT decodes only the last key of the page it ends with and
+    // returns NULL for the others: compare with the rows of the whole scan.
+    let (rows, watch) = run(request(200, &[5, 1]), 2, true);
+    assert_eq!(rows, every[..200]);
+    assert!(0 < last && last < watch.unwrap().grants(DIRECT));
+}
+
 /// The single switch enables both nodes. A separate, explicitly constructed
 /// native reader above the Selection must still receive datum columns: a
 /// Selection the runner does not ask for Arrow pages claims nothing.

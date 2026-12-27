@@ -290,12 +290,16 @@ impl Source {
         Ok(())
     }
 
-    /// Decode what no stage read of the physical `rows` the host receives: a
+    /// Decode what no stage read of the physical `rows` in the response: a
     /// LIMIT with ties lets a page pass without its keys.
     pub(super) fn complete(&mut self, rows: &[usize]) -> Result<()> {
+        let Some(page) = &mut self.direct else {
+            return Ok(());
+        };
         for input in &self.inputs {
-            let direct = self.direct.as_mut();
-            self.reader.activate(input.slot, rows, direct)?;
+            if page.encodes(input.slot) {
+                self.reader.activate(input.slot, rows, Some(page))?;
+            }
         }
         Ok(())
     }

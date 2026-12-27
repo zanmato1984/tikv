@@ -4462,7 +4462,7 @@ mod tests {
         let handle = DirectColumns::default();
         handle.enable(Claims {
             targets: template.schema.iter().map(ScanTarget::stored).collect(),
-            root: true,
+            root: Some((0..template.schema.len()).collect()),
         });
         let quota = Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX / 2));
         let memory = crate::tiforth_memory::host_memory(quota.clone());
