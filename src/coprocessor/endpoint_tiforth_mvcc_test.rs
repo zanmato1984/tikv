@@ -1,0 +1,159 @@
+// Executes inside the pinned TiKV endpoint test module.
+#[test]
+#[ignore = "needs the original physical records and legal Go SQL controls"]
+fn tiforth_original_mvcc_records() {
+    use std::{env, fs};
+
+    use serde_json::{Value, json};
+    use tidb_query_datatype::codec::datum;
+    use tidb_query_executors::tiforth_projection_test::native_selections;
+    use tikv_kv::SnapContext;
+
+    use crate::storage::{
+        mvcc::SnapshotReader,
+        txn::tests::{must_commit, must_prewrite_put},
+    };
+
+    let definitions: Value = serde_json::from_slice(
+        &fs::read(env::var_os("TIFORTH_PHYSICAL_REQUESTS").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let mut output = serde_json::Map::new();
+    let bytes = |x: &Value| hex::decode(x.as_str().unwrap()).unwrap();
+    for (id, item) in definitions.as_object().unwrap() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let records = item["records"].as_array().unwrap();
+        for r in records {
+            let key = bytes(&r["key_hex"]);
+            must_prewrite_put(&mut engine, &key, &bytes(&r["value_hex"]), &key, 10);
+            must_commit(&mut engine, &key, 10, 20);
+        }
+        let mut reader = SnapshotReader::new(
+            100.into(),
+            engine.snapshot(SnapContext::default()).unwrap(),
+            true,
+        );
+        let mut readback = Vec::new();
+        for r in records {
+            let key = bytes(&r["key_hex"]);
+            let value = reader
+                .get(&Key::from_raw(&key), 100.into())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                value,
+                bytes(&r["value_hex"]),
+                "{id}: native MVCC prewrite or commit rewrote a physical record"
+            );
+            readback.push(json!({"key_hex":hex::encode(key),"value_hex":hex::encode(value)}));
+        }
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let mut result = json!({"readback":readback,"family":item["family"]});
+        for (arm, enabled) in [("off", false), ("on", true)] {
+            let config = Config {
+                end_point_enable_tiforth: enabled,
+                ..Config::default()
+            };
+            let copr = Endpoint::<RocksEngine>::new(
+                &config,
+                read_pool.handle(),
+                ConcurrencyManager::new_for_test(1.into()),
+                ResourceTagFactory::new_for_test(),
+                Arc::new(QuotaLimiter::default()),
+                None,
+            );
+            let mut plans = vec![
+                ("bare_scan", &item["bare_hex"], &item["ranges"]),
+                ("selection", &item["dag_hex"], &item["ranges"]),
+            ];
+            if let Some(historical) = item["historical_scans"].as_object() {
+                for (name, scan) in historical {
+                    plans.push((name.as_str(), &scan["dag_hex"], &scan["ranges"]));
+                }
+            }
+            for (name, plan, ranges) in plans {
+                let mut request = coppb::Request::default();
+                request
+                    .mut_context()
+                    .set_isolation_level(IsolationLevel::Si);
+                request.set_start_ts(100);
+                request.set_tp(REQ_TYPE_DAG);
+                request.set_data(bytes(plan));
+                let dag: DagRequest = protobuf::parse_from_bytes(request.get_data()).unwrap();
+                let width = dag.get_output_offsets().len();
+                for bounds in ranges.as_array().unwrap() {
+                    let mut kr = coppb::KeyRange::default();
+                    kr.set_start(bytes(&bounds[0]));
+                    kr.set_end(bytes(&bounds[1]));
+                    request.mut_ranges().push(kr);
+                }
+                let submitted = request.write_to_bytes().unwrap();
+                let observed = native_selections::observe(dag.get_executors());
+                let outer = block_on(copr.parse_and_handle_unary_request(request, None));
+                let stages = selection_observations(&dag, &observed);
+                if name == "selection" {
+                    assert_eq!(stages.len(), 1);
+                    assert_eq!(
+                        stages[0]["opens"],
+                        if enabled {
+                            json!(["selection"])
+                        } else {
+                            json!([])
+                        }
+                    );
+                    assert_eq!(stages[0]["native"], usize::from(!enabled));
+                } else {
+                    assert!(stages.is_empty());
+                }
+                assert!(
+                    !outer.has_region_error() && outer.get_other_error().is_empty(),
+                    "{id}/{arm}/{name}: {outer:?}"
+                );
+                let resp: tipb::SelectResponse =
+                    protobuf::parse_from_bytes(outer.get_data()).unwrap();
+                let mut rows = Vec::new();
+                for chunk in resp.get_chunks() {
+                    let mut data = chunk.get_rows_data();
+                    while !data.is_empty() {
+                        let mut row = Vec::new();
+                        for _ in 0..width {
+                            let (v, r) = datum::split_datum(data, false).unwrap();
+                            row.push(hex::encode(v));
+                            data = r;
+                        }
+                        rows.push(row);
+                    }
+                }
+                let condition =
+                    |err: &tipb::Error| json!({"code": err.get_code(), "message": err.get_msg()});
+                result[arm][name] = json!({
+                    "dag_hex": plan,
+                    "ranges": ranges,
+                    "datum_hex": rows,
+                    "outer_request_hex": hex::encode(submitted),
+                    "outer_response_hex": hex::encode(outer.write_to_bytes().unwrap()),
+                    "selection_stages": stages,
+                    "warning_count": resp.get_warning_count(),
+                    "warnings": resp.get_warnings().iter().map(condition).collect::<Vec<_>>(),
+                    "error": resp.has_error().then(|| condition(resp.get_error())),
+                    "packet_hex": hex::encode(outer.get_data()),
+                });
+            }
+        }
+        output.insert(id.clone(), result);
+    }
+    std::fs::write(
+        env::var_os("TIFORTH_PHYSICAL_REPORT").unwrap(),
+        serde_json::to_vec(&json!({
+            "harness": "Endpoint::parse_and_handle_unary_request",
+            "storage": "RocksEngine/MVCC",
+            "snapshot_ts": 100,
+            "cases": output,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}

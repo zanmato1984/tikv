@@ -2,4 +2,6 @@
 
 mod test_analyze;
 mod test_checksum;
+mod test_prepared_hash_agg;
 mod test_select;
+mod test_tiforth_count;
