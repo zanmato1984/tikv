@@ -1307,7 +1307,7 @@ checksum = "cfa8873f51c92e232f9bac4065cddef41b714152812bfc5f7672ba16d6ef8cd9"
 [[package]]
 name = "broken-pipeline"
 version = "0.2.0"
-source = "git+https://github.com/zanmato1984/broken-pipeline-rs?rev=44479ace5d5e44cdab6ce2aa371fe5a5a5ca0e32#44479ace5d5e44cdab6ce2aa371fe5a5a5ca0e32"
+source = "git+https://github.com/zanmato1984/broken-pipeline-rs?rev=f4e8720b758adf52e529da967217507d80dbdbbc#f4e8720b758adf52e529da967217507d80dbdbbc"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1316,7 +1316,7 @@ dependencies = [
 [[package]]
 name = "broken-pipeline-schedule"
 version = "0.2.0"
-source = "git+https://github.com/zanmato1984/broken-pipeline-rs?rev=44479ace5d5e44cdab6ce2aa371fe5a5a5ca0e32#44479ace5d5e44cdab6ce2aa371fe5a5a5ca0e32"
+source = "git+https://github.com/zanmato1984/broken-pipeline-rs?rev=f4e8720b758adf52e529da967217507d80dbdbbc#f4e8720b758adf52e529da967217507d80dbdbbc"
 dependencies = [
  "arrow-schema",
  "broken-pipeline",
