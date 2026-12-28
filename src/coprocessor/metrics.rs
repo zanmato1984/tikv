@@ -416,6 +416,22 @@ pub fn tls_collect_query(
 }
 
 pub fn register_coprocessor_memory_quota_metrics(source: Arc<MemoryQuota>) {
+    register_quota(
+        "tikv_coprocessor_memory_quota",
+        "Coprocessor request admission quota in bytes",
+        source,
+    );
+}
+
+pub fn register_tiforth_memory_quota_metrics(source: Arc<MemoryQuota>) {
+    register_quota(
+        "tikv_coprocessor_tiforth_memory_quota",
+        "TiForth operator memory quota in bytes",
+        source,
+    );
+}
+
+fn register_quota(name: &str, help: &str, source: Arc<MemoryQuota>) {
     struct MemoryQuotaCollector {
         gauges: IntGaugeVec,
         source: Arc<MemoryQuota>,
@@ -434,14 +450,7 @@ pub fn register_coprocessor_memory_quota_metrics(source: Arc<MemoryQuota>) {
             self.gauges.collect()
         }
     }
-    let gauges = IntGaugeVec::new(
-        Opts::new(
-            "tikv_coprocessor_memory_quota",
-            "Statistics of in_use and capacity of coprocessor memory quota",
-        ),
-        &["type"],
-    )
-    .unwrap();
+    let gauges = IntGaugeVec::new(Opts::new(name, help), &["type"]).unwrap();
     if let Err(e) =
         prometheus::default_registry().register(Box::new(MemoryQuotaCollector { gauges, source }))
     {
