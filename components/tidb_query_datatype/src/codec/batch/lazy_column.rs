@@ -15,8 +15,8 @@ use crate::{
     match_template_evaltype,
 };
 
-/// A container stores an array of datums, which can be either raw (not
-/// decoded), or decoded into the `VectorValue` type.
+/// A batch slot with raw or decoded values, or just the length when the
+/// values have a separate owner.
 ///
 /// TODO:
 /// Since currently the data format in response can be the same as in storage,
@@ -28,6 +28,9 @@ use crate::{
 pub enum LazyBatchColumn {
     Raw(BufferVec),
     Decoded(VectorValue),
+    /// The scan handed this column to an external reader. Keep its physical
+    /// row count for batch checks and truncation. No native datum exists.
+    External(usize),
 }
 
 impl From<VectorValue> for LazyBatchColumn {
@@ -38,6 +41,10 @@ impl From<VectorValue> for LazyBatchColumn {
 }
 
 impl LazyBatchColumn {
+    fn external_read() -> crate::codec::Error {
+        crate::codec::Error::Other("native read of an externally owned scan column".into())
+    }
+
     /// Creates a new `LazyBatchColumn::Raw` with specified capacity.
     #[inline]
     pub fn raw_with_capacity(capacity: usize) -> Self {
@@ -64,23 +71,18 @@ impl LazyBatchColumn {
         match self {
             LazyBatchColumn::Raw(_) => Self::raw_with_capacity(capacity),
             LazyBatchColumn::Decoded(v) => LazyBatchColumn::Decoded(v.clone_empty(capacity)),
+            Self::External(_) => Self::External(0),
         }
     }
 
     #[inline]
     pub fn is_raw(&self) -> bool {
-        match self {
-            LazyBatchColumn::Raw(_) => true,
-            LazyBatchColumn::Decoded(_) => false,
-        }
+        matches!(self, Self::Raw(_))
     }
 
     #[inline]
     pub fn is_decoded(&self) -> bool {
-        match self {
-            LazyBatchColumn::Raw(_) => false,
-            LazyBatchColumn::Decoded(_) => true,
-        }
+        matches!(self, Self::Decoded(_))
     }
 
     #[inline]
@@ -88,6 +90,7 @@ impl LazyBatchColumn {
         match self {
             LazyBatchColumn::Raw(_) => panic!("LazyBatchColumn is not decoded"),
             LazyBatchColumn::Decoded(v) => v,
+            Self::External(_) => panic!("{}", Self::external_read()),
         }
     }
 
@@ -96,6 +99,7 @@ impl LazyBatchColumn {
         match self {
             LazyBatchColumn::Raw(_) => panic!("LazyBatchColumn is not decoded"),
             LazyBatchColumn::Decoded(v) => v,
+            Self::External(_) => panic!("{}", Self::external_read()),
         }
     }
 
@@ -104,6 +108,7 @@ impl LazyBatchColumn {
         match self {
             LazyBatchColumn::Raw(v) => v,
             LazyBatchColumn::Decoded(_) => panic!("LazyBatchColumn is already decoded"),
+            Self::External(_) => panic!("{}", Self::external_read()),
         }
     }
 
@@ -112,6 +117,7 @@ impl LazyBatchColumn {
         match self {
             LazyBatchColumn::Raw(v) => v,
             LazyBatchColumn::Decoded(_) => panic!("LazyBatchColumn is already decoded"),
+            Self::External(_) => panic!("{}", Self::external_read()),
         }
     }
 
@@ -120,6 +126,7 @@ impl LazyBatchColumn {
         match self {
             LazyBatchColumn::Raw(v) => v.len(),
             LazyBatchColumn::Decoded(v) => v.len(),
+            Self::External(rows) => *rows,
         }
     }
 
@@ -128,6 +135,7 @@ impl LazyBatchColumn {
         match self {
             LazyBatchColumn::Raw(v) => v.truncate(len),
             LazyBatchColumn::Decoded(v) => v.truncate(len),
+            Self::External(rows) => *rows = (*rows).min(len),
         };
     }
 
@@ -136,6 +144,7 @@ impl LazyBatchColumn {
         match self {
             LazyBatchColumn::Raw(v) => v.clear(),
             LazyBatchColumn::Decoded(v) => v.clear(),
+            Self::External(rows) => *rows = 0,
         };
     }
 
@@ -149,6 +158,7 @@ impl LazyBatchColumn {
         match self {
             LazyBatchColumn::Raw(v) => v.capacity(),
             LazyBatchColumn::Decoded(v) => v.capacity(),
+            Self::External(rows) => *rows,
         }
     }
 
@@ -168,8 +178,10 @@ impl LazyBatchColumn {
         field_type: &FieldType,
         logical_rows: LogicalRows<'_>,
     ) -> Result<()> {
-        if self.is_decoded() {
-            return Ok(());
+        match self {
+            Self::Decoded(_) => return Ok(()),
+            Self::External(_) => return Err(Self::external_read()),
+            Self::Raw(_) => {}
         }
         let eval_type = box_try!(EvalType::try_from(field_type.as_accessor().tp()));
         let raw_vec = self.raw();
@@ -226,6 +238,8 @@ impl LazyBatchColumn {
         match self {
             LazyBatchColumn::Raw(v) => v.total_len(),
             LazyBatchColumn::Decoded(v) => v.maximum_encoded_size(logical_rows),
+            // Capacity hint only. Encoding rejects an external slot.
+            Self::External(_) => 0,
         }
     }
 
@@ -234,6 +248,8 @@ impl LazyBatchColumn {
         match self {
             LazyBatchColumn::Raw(v) => v.total_len() * 2,
             LazyBatchColumn::Decoded(v) => v.maximum_encoded_size_chunk(logical_rows),
+            // Capacity hint only. Encoding rejects an external slot.
+            Self::External(_) => 0,
         }
     }
 
@@ -247,6 +263,7 @@ impl LazyBatchColumn {
         output: &mut Vec<u8>,
     ) -> Result<()> {
         match self {
+            Self::External(_) => Err(Self::external_read()),
             LazyBatchColumn::Raw(v) => {
                 output.extend_from_slice(&v[row_index]);
                 Ok(())
@@ -265,6 +282,7 @@ impl LazyBatchColumn {
         output: &mut Vec<u8>,
     ) -> Result<()> {
         let column = match self {
+            Self::External(_) => return Err(Self::external_read()),
             LazyBatchColumn::Raw(v) => Column::from_raw_datums(field_type, v, logical_rows, ctx)?,
             LazyBatchColumn::Decoded(ref v) => {
                 Column::from_vector_value(field_type, v, logical_rows)?
