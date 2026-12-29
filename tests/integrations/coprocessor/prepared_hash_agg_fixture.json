@@ -1,0 +1,32 @@
+{
+  "source_revision": "6bddb26296eca7a37cfe5e9c0511a81a0b591a0e",
+  "source": "components/tidb_query_executors/src/util/aggr_executor.rs:444",
+  "polls": [
+    {
+      "physical_rows": [
+        [null, null, "", null, "áá"],
+        [null, 4.5, "HelloWorld", null, null],
+        [null, 1.0, "abc", 1, "aa"],
+        [-5.0, null, null, 10, "ááá"],
+        [7.0, 2.0, null, null, "aaa"]
+      ],
+      "logical_rows": [2, 4, 0, 1],
+      "drained": false
+    },
+    {
+      "physical_rows": [[null, -10.0, "foo", null, null]],
+      "logical_rows": [],
+      "drained": false
+    },
+    {
+      "physical_rows": [
+        [5.5, null, null, null, "áá"],
+        [1.5, 4.5, "aaaaa", 5, "ááá"]
+      ],
+      "logical_rows": [1],
+      "drained": true
+    }
+  ],
+  "computed_key_rows": [[3, 2, 0, null, null], [1, 1, 1, 1.5, 6.0], [1, 1, 1, 7.0, 9.0]],
+  "constant_key_rows": [[5, 4, 2, 8.5, 1]]
+}
