@@ -6984,6 +6984,19 @@ mod tests {
         assert_eq!(cap, ReadableSize::mb(32));
         cfg.server.end_point_memory_quota = ReadableSize::mb(32);
         assert_eq_debug(&cfg_controller.get_current(), &cfg);
+
+        cfg_controller
+            .update_config("server.end-point-tiforth-memory-quota", "64MB")
+            .unwrap();
+        let mut change = cop_rx.try_recv().unwrap();
+        assert!(!change.contains_key("end_point_memory_quota"));
+        let cap: ReadableSize = change
+            .remove("end_point_tiforth_memory_quota")
+            .unwrap()
+            .into();
+        assert_eq!(cap, ReadableSize::mb(64));
+        cfg.server.end_point_tiforth_memory_quota = cap;
+        assert_eq_debug(&cfg_controller.get_current(), &cfg);
     }
 
     #[test]
@@ -7632,6 +7645,8 @@ mod tests {
         cfg.server.end_point_max_concurrency = default_cfg.server.end_point_max_concurrency;
         cfg.server.end_point_max_bg_concurrency = default_cfg.server.end_point_max_bg_concurrency;
         cfg.server.end_point_memory_quota = default_cfg.server.end_point_memory_quota;
+        cfg.server.end_point_tiforth_memory_quota =
+            default_cfg.server.end_point_tiforth_memory_quota;
         cfg.storage.scheduler_worker_pool_size = default_cfg.storage.scheduler_worker_pool_size;
         cfg.rocksdb.max_background_jobs = default_cfg.rocksdb.max_background_jobs;
         cfg.rocksdb.max_background_flushes = default_cfg.rocksdb.max_background_flushes;
